@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+agent/data/
+backend/data/
+*.db
+
+# Local databases
+*.sqlite
+*.sqlite3
+*.db
