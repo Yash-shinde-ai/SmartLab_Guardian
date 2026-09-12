@@ -1,0 +1,26 @@
+# Privacy And Monitoring
+
+SmartLab Guardian does not capture raw keystrokes. SmartLab Guardian does not record passwords. SmartLab Guardian does not capture screenshots. SmartLab Guardian does not upload file contents.
+
+The activity monitor records only combined Windows last-user-interaction time and idle duration. File monitoring records operation and path metadata only, is disabled by default, and watches only configured directories. It never opens, hashes, copies, or uploads file contents.
+
+Web monitoring detects supported browser processes. Safe real-time URL extraction is not provided by the Windows process APIs used here; therefore the default adapter reports browser metadata with empty domain/path fields. No HTTPS interception, root certificate, cookie, token, form, password, or credential access is used. URL-capable browser adapters must remain separate and privacy-reviewed.
+
+Administrator mode remains a UI selection only until a later authentication phase. Monitoring data is correlated to a workstation device session, never to student identity.
+
+## Privacy Policy Matrix
+
+| Category | Status | Data | Default | Sensitivity |
+| --- | --- | --- | --- | --- |
+| Application | Enabled | Process/application session metadata | Enabled | Activity metadata |
+| Activity | Enabled | Last user interaction and idle duration | Enabled | Activity metadata |
+| URL | Limited | Browser presence; domain/path unavailable in the default adapter | Disabled | Activity metadata |
+| File access | Limited | Configured-path operation and path metadata | Disabled | Activity metadata |
+| Typed content | Disabled pending approval | No content collected | Disabled | Content data |
+| Screenshot | Disabled | None | Disabled | Content data |
+| Camera | Disabled | None | Disabled | Content data |
+| Microphone | Disabled | None | Disabled | Content data |
+
+Operational telemetry includes CPU, memory, disk, network counters, and uptime. Activity metadata describes application, browser, file-operation, and idle state events without content. Content data, including typed text and document contents, is not collected.
+
+FILE_OPEN is not emitted by the current watchdog adapter. Reliable open auditing with process attribution would require a separate Windows audit/integration design and is not implemented here. The current file event process attribution is `null` unless a future adapter can establish it reliably; the monitor never guesses.

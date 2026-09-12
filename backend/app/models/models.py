@@ -1,0 +1,232 @@
+from datetime import date, datetime, time
+
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Time, UniqueConstraint, func
+from sqlalchemy.orm import Mapped, mapped_column
+
+from ..core.database import Base
+
+
+class Lab(Base):
+    __tablename__ = "labs"
+    lab_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    description: Mapped[str | None] = mapped_column(String(1000))
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class Device(Base):
+    __tablename__ = "devices"
+    device_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    pc_number: Mapped[str] = mapped_column(String(100), nullable=False)
+    device_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    lab_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    lab_id: Mapped[str | None] = mapped_column(ForeignKey("labs.lab_id"), index=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class DeviceSession(Base):
+    __tablename__ = "device_sessions"
+    session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    mode: Mapped[str] = mapped_column(String(50), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_seconds: Mapped[float | None] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(30), default="active", nullable=False)
+
+
+class ApplicationUsage(Base):
+    __tablename__ = "application_usage"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    device_session_id: Mapped[str | None] = mapped_column(ForeignKey("device_sessions.session_id"), nullable=True)
+    process_name: Mapped[str] = mapped_column(String(255))
+    application_name: Mapped[str | None] = mapped_column(String(255))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_seconds: Mapped[float | None] = mapped_column(Float)
+
+
+class PCTelemetry(Base):
+    __tablename__ = "pc_telemetry"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    collected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    cpu_percent: Mapped[float] = mapped_column(Float)
+    memory_percent: Mapped[float] = mapped_column(Float)
+    disk_percent: Mapped[float] = mapped_column(Float)
+    bytes_sent: Mapped[int] = mapped_column(Integer)
+    bytes_received: Mapped[int] = mapped_column(Integer)
+    uptime_seconds: Mapped[float] = mapped_column(Float)
+
+
+class WorkstationStateHistory(Base):
+    __tablename__ = "workstation_state_history"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_user_interaction: Mapped[float | None] = mapped_column(Float)
+    last_interaction: Mapped[float | None] = mapped_column(Float)
+    idle_seconds: Mapped[float | None] = mapped_column(Float)
+
+
+class WebActivity(Base):
+    __tablename__ = "web_activity"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    device_session_id: Mapped[str] = mapped_column(ForeignKey("device_sessions.session_id"), index=True)
+    browser: Mapped[str] = mapped_column(String(50), nullable=False)
+    domain: Mapped[str | None] = mapped_column(String(255))
+    url_path: Mapped[str | None] = mapped_column(String(2048))
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class FileActivity(Base):
+    __tablename__ = "file_activity"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    device_session_id: Mapped[str] = mapped_column(ForeignKey("device_sessions.session_id"), index=True)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    operation: Mapped[str] = mapped_column(String(30), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_extension: Mapped[str] = mapped_column(String(50), nullable=False)
+    directory: Mapped[str] = mapped_column(String(2048), nullable=False)
+    process_name: Mapped[str | None] = mapped_column(String(255))
+
+
+class AdminAccount(Base):
+    __tablename__ = "admin_accounts"
+    admin_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    username: Mapped[str] = mapped_column(String(150), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
+    role: Mapped[str] = mapped_column(String(30), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class AdminSession(Base):
+    __tablename__ = "admin_sessions"
+    admin_session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    admin_id: Mapped[str] = mapped_column(ForeignKey("admin_accounts.admin_id"), index=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    role: Mapped[str] = mapped_column(String(30), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE")
+
+
+class AdminAccessEvent(Base):
+    __tablename__ = "admin_access_events"
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    pc_number: Mapped[str] = mapped_column(String(100), nullable=False)
+    lab_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    attempted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    authorization_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    admin_id: Mapped[str | None] = mapped_column(ForeignKey("admin_accounts.admin_id"))
+    role: Mapped[str | None] = mapped_column(String(30))
+
+
+class LabSchedule(Base):
+    __tablename__ = "lab_schedules"
+    schedule_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    lab_id: Mapped[str] = mapped_column(ForeignKey("labs.lab_id"), index=True)
+    schedule_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(1000))
+    weekday: Mapped[int | None] = mapped_column(Integer)
+    schedule_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    start_time: Mapped[time] = mapped_column(Time, nullable=False)
+    end_time: Mapped[time] = mapped_column(Time, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class MonitoringPolicy(Base):
+    __tablename__ = "monitoring_policies"
+    policy_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    lab_id: Mapped[str | None] = mapped_column(ForeignKey("labs.lab_id"), index=True)
+    policy_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    effective_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    idle_threshold_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    minimum_confidence: Mapped[float | None] = mapped_column(Float)
+    warning_duration_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    allowed_shutdown_start: Mapped[time | None] = mapped_column(Time)
+    allowed_shutdown_end: Mapped[time | None] = mapped_column(Time)
+    protected_workloads: Mapped[str] = mapped_column(String(2000), nullable=False, default="")
+    presence_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_by: Mapped[str] = mapped_column(String(36), ForeignKey("admin_accounts.admin_id"), nullable=False)
+
+
+class WorkstationOverride(Base):
+    __tablename__ = "workstation_overrides"
+    override_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(100), ForeignKey("devices.device_id"), index=True)
+    admin_session_id: Mapped[str] = mapped_column(String(36), ForeignKey("admin_sessions.admin_session_id"), nullable=False)
+    reason: Mapped[str] = mapped_column(String(1000), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE")
+
+
+class DecisionEvent(Base):
+    __tablename__ = "decision_events"
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(100), ForeignKey("devices.device_id"), index=True)
+    device_session_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("device_sessions.session_id"), index=True)
+    state: Mapped[str] = mapped_column(String(40), nullable=False)
+    decision: Mapped[str] = mapped_column(String(40), nullable=False)
+    reason: Mapped[str] = mapped_column(String(2000), nullable=False)
+    policy_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("monitoring_policies.policy_id"))
+    policy_version: Mapped[int | None] = mapped_column(Integer)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AdminLabAssignment(Base):
+    __tablename__ = "admin_lab_assignments"
+    __table_args__ = (UniqueConstraint("admin_id", "lab_id", name="uq_admin_lab_assignment"),)
+    assignment_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    admin_id: Mapped[str] = mapped_column(ForeignKey("admin_accounts.admin_id"), index=True)
+    lab_id: Mapped[str] = mapped_column(ForeignKey("labs.lab_id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class AuthorizationAuditEvent(Base):
+    __tablename__ = "authorization_audit_events"
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    admin_id: Mapped[str] = mapped_column(ForeignKey("admin_accounts.admin_id"), nullable=False, index=True)
+    resource_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    resource_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    resource_lab_id: Mapped[str] = mapped_column(ForeignKey("labs.lab_id"), nullable=False)
+    result: Mapped[str] = mapped_column(String(20), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ShutdownEvent(Base):
+    __tablename__ = "shutdown_events"
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(100), ForeignKey("devices.device_id"), index=True)
+    device_session_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("device_sessions.session_id"), index=True)
+    candidate_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    warning_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    countdown_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(40), nullable=False)
+    reason: Mapped[str] = mapped_column(String(2000), nullable=False)
+    policy_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("monitoring_policies.policy_id"))
+    policy_version: Mapped[int | None] = mapped_column(Integer)
+    cancellation_reason: Mapped[str | None] = mapped_column(String(100))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -1,0 +1,17 @@
+export const designTokens = {
+    background: '#070b12',
+    backgroundAlt: '#0f1724',
+    surface: '#111b2b',
+    surfaceStrong: '#182639',
+    panel: '#0d1622',
+    border: 'rgba(148, 163, 184, 0.18)',
+    text: '#e2e8f0',
+    textMuted: '#94a3b8',
+    cyan: '#67e8f9',
+    blue: '#60a5fa',
+    violet: '#8b5cf6',
+    amber: '#fbbf24',
+    emerald: '#34d399',
+    red: '#fb7185',
+    shadow: '0 18px 50px rgba(2, 6, 23, 0.55)',
+};
