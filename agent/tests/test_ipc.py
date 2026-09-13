@@ -329,3 +329,65 @@ def test_ipc_reconnect_returns_current_state(server):
     # Simulate disconnect + reconnect
     resp2 = _call(server, make_request(IPCCommand.GET_STATUS))
     assert resp2["data"]["mode_state"] == "USER"
+
+
+# ---------------------------------------------------------------------------
+# Test: Windows named-pipe DACL
+# ---------------------------------------------------------------------------
+
+def test_named_pipe_dacl_has_exact_local_permissions():
+    """The named pipe DACL allows local users/system and denies network access."""
+    import agent.app.ipc.server as srv_mod
+
+    if not srv_mod._HAS_WIN32:
+        pytest.skip("pywin32 is required for named-pipe DACL tests")
+
+    import win32security
+
+    descriptor = srv_mod._build_pipe_dacl()
+    assert descriptor is not None
+    dacl = descriptor.GetSecurityDescriptorDacl()
+    assert dacl is not None
+    assert dacl.GetAceCount() == 3
+
+    expected = {
+        (0, win32security.WinBuiltinUsersSid),
+        (0, win32security.WinLocalSystemSid),
+        (1, win32security.WinNetworkSid),
+    }
+    actual = set()
+    for index in range(dacl.GetAceCount()):
+        ace_type = dacl.GetAce(index)[0][0]
+        ace_sid = dacl.GetAce(index)[2]
+        for sid_type, expected_sid_type in expected:
+            expected_sid = win32security.CreateWellKnownSid(expected_sid_type, None)
+            if (
+                ace_type == sid_type
+                and win32security.ConvertSidToStringSid(ace_sid)
+                == win32security.ConvertSidToStringSid(expected_sid)
+            ):
+                actual.add((sid_type, expected_sid_type))
+                break
+
+    assert actual == expected
+
+
+def test_named_pipe_dacl_does_not_allow_everyone():
+    """The named pipe DACL must not introduce a broad Everyone/World allow ACE."""
+    import agent.app.ipc.server as srv_mod
+
+    if not srv_mod._HAS_WIN32:
+        pytest.skip("pywin32 is required for named-pipe DACL tests")
+
+    import win32security
+
+    descriptor = srv_mod._build_pipe_dacl()
+    dacl = descriptor.GetSecurityDescriptorDacl()
+    world_sid = win32security.CreateWellKnownSid(win32security.WinWorldSid, None)
+    for index in range(dacl.GetAceCount()):
+        ace_type, ace_sid = dacl.GetAce(index)[0][0], dacl.GetAce(index)[2]
+        assert not (
+            ace_type == 0
+            and win32security.ConvertSidToStringSid(ace_sid)
+            == win32security.ConvertSidToStringSid(world_sid)
+        )

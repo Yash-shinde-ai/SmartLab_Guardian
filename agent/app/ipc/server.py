@@ -288,18 +288,18 @@ def _build_pipe_dacl() -> Any:
     denying NETWORK SID so the pipe is only reachable locally."""
     if not _HAS_WIN32:
         return None
-    sd = win32security.CreateSecurityDescriptor()
+    sd = win32security.SECURITY_DESCRIPTOR()
     dacl = win32security.ACL()
     # BUILTIN\Users — interactive sessions
-    users_sid = win32security.CreateWellKnownSid(ntsecuritycon.WinBuiltinUsersSid, None)
+    users_sid = win32security.CreateWellKnownSid(win32security.WinBuiltinUsersSid, None)
     dacl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, users_sid)
     # NT AUTHORITY\SYSTEM — service account
-    system_sid = win32security.CreateWellKnownSid(ntsecuritycon.WinLocalSystemSid, None)
+    system_sid = win32security.CreateWellKnownSid(win32security.WinLocalSystemSid, None)
     dacl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, system_sid)
     # NETWORK — deny remote access
-    network_sid = win32security.CreateWellKnownSid(ntsecuritycon.WinNetworkSid, None)
+    network_sid = win32security.CreateWellKnownSid(win32security.WinNetworkSid, None)
     dacl.AddAccessDeniedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, network_sid)
-    win32security.SetSecurityDescriptorDacl(sd, True, dacl, False)
+    sd.SetSecurityDescriptorDacl(1, dacl, 0)
     return sd
 
 
