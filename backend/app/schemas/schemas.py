@@ -16,6 +16,33 @@ class DeviceResponse(DeviceRegister):
     lab_id: str | None = None
 
 
+class DeviceTelemetryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    event_id: str
+    collected_at: datetime
+    cpu_percent: float
+    memory_percent: float
+    disk_percent: float
+    bytes_sent: int
+    bytes_received: int
+    uptime_seconds: float
+
+
+class DeviceActivityResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    event_id: str
+    recorded_at: datetime
+    idle_seconds: float | None = None
+
+
+class DeviceDashboardResponse(DeviceResponse):
+    state: str
+    telemetry: DeviceTelemetryResponse | None = None
+    activity: DeviceActivityResponse | None = None
+
+
 class TelemetryCreate(BaseModel):
     event_id: str
     device_id: str

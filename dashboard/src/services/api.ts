@@ -1,3 +1,5 @@
+import type { DashboardDevice } from '../types/models';
+
 const API_BASE = '/api/v1';
 
 export class ApiClient {
@@ -8,27 +10,27 @@ export class ApiClient {
   private static async request<T>(path: string, options: RequestInit = {}): Promise<T> {
     const token = this.getToken();
     const headers = new Headers(options.headers);
-    
+
     if (token) {
       headers.set('Authorization', `Bearer ${token}`);
     }
-    
+
     if (!headers.has('Content-Type') && options.body) {
       headers.set('Content-Type', 'application/json');
     }
-    
+
     const response = await fetch(`${API_BASE}${path}`, {
       ...options,
       headers,
     });
-    
+
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
       throw new Error(error.detail || `HTTP Error ${response.status}`);
     }
-    
+
     if (response.status === 204) return {} as T;
-    
+
     return response.json();
   }
 
@@ -36,7 +38,7 @@ export class ApiClient {
   static async login(payload: any) {
     const event_id = "WEB-LOGIN-" + Date.now();
     const device_id = "WEB_DASHBOARD";
-    
+
     // Ensure dashboard device is registered
     await this.request<any>('/devices/register', {
       method: 'POST',
@@ -46,7 +48,7 @@ export class ApiClient {
         device_name: "Web Dashboard Client",
         lab_name: "Admin Office"
       }),
-    }).catch(() => {});
+    }).catch(() => { });
 
     // Create access attempt
     await this.request<any>('/admin/access-attempt', {
@@ -72,7 +74,7 @@ export class ApiClient {
     }
     return res;
   }
-  
+
   static logout() {
     localStorage.removeItem('access_token');
     localStorage.removeItem('role');
@@ -83,18 +85,18 @@ export class ApiClient {
   static async getDeviceState(deviceId: string) {
     return this.request<any>(`/devices/${deviceId}/state`);
   }
-  
+
   static async getShutdownStatus(deviceId: string) {
     return this.request<any>(`/devices/${deviceId}/shutdown-status`);
   }
-  
+
   static async cancelShutdown(deviceId: string, reason: string) {
     return this.request<any>(`/devices/${deviceId}/shutdown/cancel`, {
       method: 'POST',
       body: JSON.stringify({ reason })
     });
   }
-  
+
   // Dashboard Overviews (Gaps in backend, returning mocks or failing gracefully)
   static async getLabs() {
     return this.request<any[]>('/labs').catch(() => {
@@ -102,11 +104,8 @@ export class ApiClient {
       return [{ lab_id: "L1", lab_name: "Demo Lab" }];
     });
   }
-  
-  static async getDevices() {
-    return this.request<any[]>('/devices').catch(() => {
-      console.warn("API Gap: GET /devices missing. Returning mock.");
-      return [{ device_id: "D1", pc_number: "PC-01", status: "ONLINE", lab_name: "Demo Lab" }];
-    });
+
+  static async getDevices(): Promise<DashboardDevice[]> {
+    return this.request<DashboardDevice[]>('/devices');
   }
 }

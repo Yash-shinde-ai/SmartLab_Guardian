@@ -274,7 +274,6 @@ export default function UsersPage() {
     const [users] = useState<WorkstationUser[]>(DEMO_USERS);
     const [search, setSearch] = useState('');
     const [statusFilter, setStatusFilter] = useState('All');
-    const [workstationFilter, setWorkstationFilter] = useState('All');
     const [sessionFilter, setSessionFilter] = useState('All');
     const [selectedUser, setSelectedUser] = useState<WorkstationUser | null>(null);
 
@@ -302,12 +301,11 @@ export default function UsersPage() {
 
             return matchesSearch && matchesStatus && matchesSession;
         });
-    }, [users, search, statusFilter, sessionFilter, workstationFilter]);
+    }, [users, search, statusFilter, sessionFilter]);
 
     const clearFilters = () => {
         setSearch('');
         setStatusFilter('All');
-        setWorkstationFilter('All');
         setSessionFilter('All');
     };
 

@@ -1,41 +1,8 @@
 import { Activity, AlertTriangle, Bell, Check, Clock3, MonitorSmartphone, Sparkles, TriangleAlert, Zap } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-
-const workstationData = [
-    { id: 'PC-01', state: 'ACTIVE', cpu: 65, ram: 62 },
-    { id: 'PC-02', state: 'ACTIVE', cpu: 72, ram: 62 },
-    { id: 'PC-03', state: 'IDLE', cpu: 18, ram: 71 },
-    { id: 'PC-04', state: 'ACTIVE', cpu: 55, ram: 58 },
-    { id: 'PC-05', state: 'ABSENT', cpu: 0, ram: 0 },
-    { id: 'PC-06', state: 'IDLE', cpu: 25, ram: 34 },
-    { id: 'PC-07', state: 'ACTIVE', cpu: 68, ram: 64 },
-    { id: 'PC-08', state: 'OFFLINE', cpu: 0, ram: 0 },
-    { id: 'PC-09', state: 'IDLE', cpu: 31, ram: 45 },
-    { id: 'PC-10', state: 'ACTIVE', cpu: 45, ram: 50 },
-    { id: 'PC-11', state: 'ABSENT', cpu: 0, ram: 0 },
-    { id: 'PC-12', state: 'PROTECTED', cpu: 42, ram: 51 },
-    { id: 'PC-13', state: 'ACTIVE', cpu: 63, ram: 60 },
-    { id: 'PC-14', state: 'IDLE', cpu: 20, ram: 27 },
-    { id: 'PC-15', state: 'ACTIVE', cpu: 56, ram: 54 },
-    { id: 'PC-16', state: 'ACTIVE', cpu: 58, ram: 61 },
-    { id: 'PC-17', state: 'IDLE', cpu: 15, ram: 24 },
-    { id: 'PC-18', state: 'ABSENT', cpu: 0, ram: 0 },
-    { id: 'PC-19', state: 'IDLE', cpu: 27, ram: 31 },
-    { id: 'PC-20', state: 'ACTIVE', cpu: 71, ram: 58 },
-    { id: 'PC-21', state: 'ACTIVE', cpu: 67, ram: 68 },
-    { id: 'PC-22', state: 'OFFLINE', cpu: 0, ram: 0 },
-    { id: 'PC-23', state: 'IDLE', cpu: 18, ram: 23 },
-    { id: 'PC-24', state: 'ABSENT', cpu: 0, ram: 0 },
-];
-
-const kpiCards = [
-    { label: 'TOTAL WORKSTATIONS', value: '48', tone: 'cyan', icon: <MonitorSmartphone size={17} /> },
-    { label: 'ACTIVE', value: '16', tone: 'green', icon: <Activity size={17} /> },
-    { label: 'IDLE', value: '18', tone: 'amber', icon: <Clock3 size={17} /> },
-    { label: 'ABSENT / OFF', value: '10', tone: 'red', icon: <AlertTriangle size={17} /> },
-    { label: 'ENERGY SAVED TODAY', value: '12.45 kWh', tone: 'cyan', icon: <Zap size={17} /> },
-    { label: 'CO₂ REDUCED', value: '9.32 kg', tone: 'green', icon: <Sparkles size={17} /> },
-];
+import { startTransition, useCallback, useEffect, useState } from 'react';
+import { ApiClient } from '../services/api';
+import type { DashboardDevice } from '../types/models';
 
 const energyTrend = [
     { time: '12A', value: 4 },
@@ -89,11 +56,46 @@ const getStateClass = (state: string) => {
         case 'PROTECTED':
             return 'pc-card-protected';
         default:
-            return 'pc-card-active';
+            return 'pc-card-offline';
     }
 };
 
 export default function DashboardPage() {
+    const [devices, setDevices] = useState<DashboardDevice[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+
+    const loadDevices = useCallback(async () => {
+        try {
+            setDevices(await ApiClient.getDevices());
+        } catch (loadError) {
+            setDevices([]);
+            setError(loadError instanceof Error ? loadError.message : 'Unable to reach the backend.');
+        } finally {
+            startTransition(() => setLoading(false));
+        }
+    }, []);
+
+    useEffect(() => {
+        void loadDevices();
+    }, [loadDevices]);
+
+    const retryLoadDevices = () => {
+        setLoading(true);
+        setError(null);
+        void loadDevices();
+    };
+
+    const countByState = (state: string) => devices.filter((device) => device.state === state).length;
+    const kpiCards = [
+        { label: 'TOTAL WORKSTATIONS', value: String(devices.length), tone: 'cyan', icon: <MonitorSmartphone size={17} /> },
+        { label: 'ACTIVE', value: String(countByState('ACTIVE')), tone: 'green', icon: <Activity size={17} /> },
+        { label: 'IDLE', value: String(countByState('IDLE')), tone: 'amber', icon: <Clock3 size={17} /> },
+        { label: 'ABSENT / OFF', value: String(countByState('ABSENT') + countByState('OFFLINE')), tone: 'red', icon: <AlertTriangle size={17} /> },
+        { label: 'ENERGY SAVED TODAY', value: 'N/A', tone: 'cyan', icon: <Zap size={17} /> },
+        { label: 'CO₂ REDUCED', value: 'N/A', tone: 'green', icon: <Sparkles size={17} /> },
+    ];
+
     return (
         <div className="dashboard-page">
             <div className="page-header-row">
@@ -102,11 +104,6 @@ export default function DashboardPage() {
                     <div className="page-subtitle">Real-time overview of all laboratories and systems</div>
                 </div>
                 <button className="export-button">Export Report</button>
-            </div>
-
-            <div className="demo-pill">
-                <span className="demo-pill__dot" />
-                DEMO ENVIRONMENT
             </div>
 
             <div className="kpi-row">
@@ -148,16 +145,19 @@ export default function DashboardPage() {
                     </div>
 
                     <div className="workstation-grid">
-                        {workstationData.map((pc) => (
-                            <button key={pc.id} className={`pc-card ${getStateClass(pc.state)}`}>
+                        {loading && <div className="empty-state"><MonitorSmartphone size={28} /><h3>Loading workstations</h3><p>Requesting current device data from the backend.</p></div>}
+                        {!loading && error && <div className="empty-state"><TriangleAlert size={28} /><h3>Backend unavailable</h3><p>{error}</p><button className="empty-action-btn" onClick={retryLoadDevices}>Retry</button></div>}
+                        {!loading && !error && devices.length === 0 && <div className="empty-state"><MonitorSmartphone size={28} /><h3>No workstations registered</h3><p>Register a workstation and start the agent to see live telemetry here.</p></div>}
+                        {!loading && !error && devices.map((device) => (
+                            <button key={device.device_id} className={`pc-card ${getStateClass(device.state)}`}>
                                 <div className="pc-card__top">
-                                    <div className="pc-name">{pc.id}</div>
+                                    <div className="pc-name">{device.pc_number}</div>
                                     <div className="pc-monitor"><MonitorSmartphone size={12} /></div>
                                 </div>
-                                <div className="pc-state">{pc.state}</div>
+                                <div className="pc-state">{device.state}</div>
                                 <div className="pc-metrics">
-                                    <div><span>CPU</span><strong>{pc.cpu}%</strong></div>
-                                    <div><span>RAM</span><strong>{pc.ram}%</strong></div>
+                                    <div><span>CPU</span><strong>{device.telemetry ? `${device.telemetry.cpu_percent}%` : 'N/A'}</strong></div>
+                                    <div><span>RAM</span><strong>{device.telemetry ? `${device.telemetry.memory_percent}%` : 'N/A'}</strong></div>
                                 </div>
                             </button>
                         ))}

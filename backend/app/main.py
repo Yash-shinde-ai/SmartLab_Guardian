@@ -1,16 +1,20 @@
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, HTTPException
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .core.database import SessionLocal
-from .models.models import ApplicationUsage, Device, DeviceSession, Lab, PCTelemetry, WorkstationStateHistory
+from .models.models import ApplicationUsage, AdminAccount, AdminLabAssignment, DecisionEvent, Device, DeviceSession, Lab, PCTelemetry, WorkstationStateHistory
 from .schemas.device_sessions import DeviceSessionCreate, DeviceSessionEnd
 from .schemas.schemas import (
     ActivityCreate,
     ApplicationSessionCreate,
+    DeviceActivityResponse,
+    DeviceDashboardResponse,
     DeviceRegister,
     DeviceResponse,
+    DeviceTelemetryResponse,
     TelemetryCreate,
 )
 from .api.monitoring import router as monitoring_router
@@ -103,6 +107,39 @@ def receive_telemetry(payload: TelemetryCreate, db: Session = Depends(get_db)) -
     db.add(PCTelemetry(**values))
     db.commit()
     return {"status": "accepted"}
+
+
+@app.get("/api/v1/devices", response_model=list[DeviceDashboardResponse])
+def list_devices(db: Session = Depends(get_db), session=Depends(require_session)) -> list[dict[str, object]]:
+    if session.role == "SUPER_ADMIN":
+        devices = db.query(Device).order_by(Device.pc_number).all()
+    elif session.role in {"LAB_ADMIN", "FACULTY"}:
+        lab_ids = select(AdminLabAssignment.lab_id).where(AdminLabAssignment.admin_id == session.admin_id, AdminLabAssignment.active.is_(True))
+        devices = db.query(Device).filter(Device.lab_id.in_(lab_ids)).order_by(Device.pc_number).all()
+    else:
+        raise HTTPException(status_code=403, detail="Insufficient role")
+
+    response: list[dict[str, object]] = []
+    for device in devices:
+        telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
+        activity = db.query(WorkstationStateHistory).filter_by(device_id=device.device_id).order_by(WorkstationStateHistory.recorded_at.desc()).first()
+        decision = db.query(DecisionEvent).filter_by(device_id=device.device_id).order_by(DecisionEvent.recorded_at.desc()).first()
+        response.append({
+            "device_id": device.device_id,
+            "pc_number": device.pc_number,
+            "device_name": device.device_name,
+            "lab_name": device.lab_name,
+            "lab_id": device.lab_id,
+            "last_seen_at": device.last_seen_at,
+            "state": decision.state if decision else "UNKNOWN",
+            "telemetry": DeviceTelemetryResponse.model_validate(telemetry) if telemetry else None,
+            "activity": DeviceActivityResponse(
+                event_id=activity.event_id,
+                recorded_at=activity.recorded_at,
+                idle_seconds=activity.idle_seconds,
+            ) if activity else None,
+        })
+    return response
 
 
 @app.post("/api/v1/activity", status_code=202)

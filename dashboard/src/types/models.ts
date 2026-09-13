@@ -1,12 +1,33 @@
 export interface Device {
   device_id: string;
   pc_number: string;
-  lab_id: string;
+  device_name: string;
   lab_name: string;
-  os_info: string;
-  agent_version: string;
-  status: string;
-  last_seen: string;
+  lab_id: string | null;
+  last_seen_at: string | null;
+}
+
+export interface DeviceTelemetry {
+  event_id: string;
+  collected_at: string;
+  cpu_percent: number;
+  memory_percent: number;
+  disk_percent: number;
+  bytes_sent: number;
+  bytes_received: number;
+  uptime_seconds: number;
+}
+
+export interface DeviceActivity {
+  event_id: string;
+  recorded_at: string;
+  idle_seconds: number | null;
+}
+
+export interface DashboardDevice extends Device {
+  state: string;
+  telemetry: DeviceTelemetry | null;
+  activity: DeviceActivity | null;
 }
 
 export interface Lab {

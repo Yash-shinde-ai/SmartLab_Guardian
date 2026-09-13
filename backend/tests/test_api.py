@@ -9,7 +9,7 @@ import uuid
 # gets a unique SQLite database and does not share a fixed temporary file.
 from backend.app.main import app
 from backend.app.core.database import SessionLocal, engine
-from backend.app.models.models import AdminAccount, AdminSession
+from backend.app.models.models import AdminAccount, AdminLabAssignment, AdminSession, Lab
 from backend.app.services.auth import AuthService
 
 # This module intentionally relies on the pytest-scoped temp DB configured by
@@ -82,6 +82,15 @@ def test_admin_access_authentication_rbac_and_logout():
     login = request("POST", "/api/v1/auth/admin/login", json={"event_id": event_id, "device_id": "TEST-PC", "username": "phase3-admin", "password": "correct horse battery staple"})
     assert login.status_code == 200
     token = login.json()["access_token"]
+    with SessionLocal() as db:
+        account = db.query(AdminAccount).filter_by(username="phase3-admin").one()
+        lab = db.query(Lab).filter_by(name="TEST-LAB").one()
+        db.add(AdminLabAssignment(assignment_id=str(uuid.uuid4()), admin_id=account.admin_id, lab_id=lab.lab_id, active=True))
+        db.commit()
+    devices = request("GET", "/api/v1/devices", headers={"Authorization": f"Bearer {token}"})
+    assert devices.status_code == 200
+    assert devices.json()[0]["device_id"] == "TEST-PC"
+    assert devices.json()[0]["telemetry"]["cpu_percent"] == 20
     assert request("GET", "/api/v1/admin/super-admin-check", headers={"Authorization": f"Bearer {token}"}).status_code == 403
     assert request("POST", "/api/v1/auth/admin/logout", headers={"Authorization": f"Bearer {token}"}).json() == {"status": "LOGGED_OUT"}
     assert request("GET", "/api/v1/admin/super-admin-check", headers={"Authorization": f"Bearer {token}"}).status_code == 401
