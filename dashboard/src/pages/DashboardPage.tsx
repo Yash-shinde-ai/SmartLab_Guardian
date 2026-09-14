@@ -1,8 +1,10 @@
 import { Activity, AlertTriangle, Bell, Check, Clock3, MonitorSmartphone, Sparkles, TriangleAlert, Zap } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { startTransition, useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ApiClient } from '../services/api';
+import { useWebSocket } from '../hooks/useWebSocket';
 import type { DashboardDevice } from '../types/models';
+import type { WSEvent } from '../types/events';
 
 const energyTrend = [
     { time: '12A', value: 4 },
@@ -72,13 +74,91 @@ export default function DashboardPage() {
             setDevices([]);
             setError(loadError instanceof Error ? loadError.message : 'Unable to reach the backend.');
         } finally {
-            startTransition(() => setLoading(false));
+            setLoading(false);
         }
     }, []);
 
     useEffect(() => {
         void loadDevices();
     }, [loadDevices]);
+
+    const handleWSEvent = useCallback((event: WSEvent) => {
+        const targetDeviceId = event.device_id || event.data?.device_id;
+        if (!targetDeviceId) return;
+
+        setDevices((prevDevices) => {
+            if (event.type === 'telemetry.updated' && event.data?.telemetry) {
+                return prevDevices.map((d) =>
+                    d.device_id === targetDeviceId
+                        ? {
+                              ...d,
+                              telemetry: event.data.telemetry,
+                              last_seen_at: event.data.last_seen_at ?? d.last_seen_at,
+                          }
+                        : d
+                );
+            }
+            if (event.type === 'state.changed' && event.data?.state) {
+                return prevDevices.map((d) =>
+                    d.device_id === targetDeviceId
+                        ? {
+                              ...d,
+                              state: event.data.state,
+                          }
+                        : d
+                );
+            }
+            if (event.type === 'activity.updated' && event.data?.activity) {
+                return prevDevices.map((d) =>
+                    d.device_id === targetDeviceId
+                        ? {
+                              ...d,
+                              activity: event.data.activity,
+                              last_seen_at: event.data.last_seen_at ?? d.last_seen_at,
+                          }
+                        : d
+                );
+            }
+            if (event.type === 'device.offline') {
+                return prevDevices.map((d) =>
+                    d.device_id === targetDeviceId
+                        ? {
+                              ...d,
+                              state: 'OFFLINE',
+                          }
+                        : d
+                );
+            }
+            if (event.type === 'device.online') {
+                const existing = prevDevices.find((d) => d.device_id === targetDeviceId);
+                if (existing) {
+                    return prevDevices.map((d) =>
+                        d.device_id === targetDeviceId
+                            ? {
+                                  ...d,
+                                  last_seen_at: event.data.last_seen_at ?? d.last_seen_at,
+                              }
+                            : d
+                    );
+                }
+                const newDevice: DashboardDevice = {
+                    device_id: event.data.device_id,
+                    pc_number: event.data.pc_number || event.data.device_id,
+                    device_name: event.data.device_name || event.data.device_id,
+                    lab_name: event.data.lab_name || '',
+                    lab_id: event.data.lab_id || null,
+                    last_seen_at: event.data.last_seen_at || null,
+                    state: 'ACTIVE',
+                    telemetry: null,
+                    activity: null,
+                };
+                return [...prevDevices, newDevice];
+            }
+            return prevDevices;
+        });
+    }, []);
+
+    const { connectionStatus } = useWebSocket(handleWSEvent);
 
     const retryLoadDevices = () => {
         setLoading(true);
@@ -100,7 +180,13 @@ export default function DashboardPage() {
         <div className="dashboard-page">
             <div className="page-header-row">
                 <div className="page-heading">
-                    <h1>Dashboard</h1>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                        <h1>Dashboard</h1>
+                        <div className="ws-status-badge" title={`Real-time Status: ${connectionStatus}`}>
+                            <span className={`ws-status-dot ws-status-${connectionStatus.toLowerCase()}`} />
+                            <span className="ws-status-text">{connectionStatus}</span>
+                        </div>
+                    </div>
                     <div className="page-subtitle">Real-time overview of all laboratories and systems</div>
                 </div>
                 <button className="export-button">Export Report</button>

@@ -15,8 +15,6 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: './src/test/setup.ts',
-    pool: 'forks',
-    maxWorkers: 1,
-    fileParallelism: false,
+    pool: 'threads',
   },
 });

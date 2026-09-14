@@ -21,12 +21,15 @@ from .api.monitoring import router as monitoring_router
 from .api.auth import require_lab_access, require_session, router as auth_router
 from .api.decision import router as decision_router
 from .api.shutdown import router as shutdown_router
+from .api.ws import router as ws_router
+from .services.connection_manager import manager
 
 app = FastAPI(title="SmartLab Guardian API", version="0.1.0")
 app.include_router(monitoring_router)
 app.include_router(auth_router)
 app.include_router(decision_router)
 app.include_router(shutdown_router)
+app.include_router(ws_router)
 
 
 def get_db():
@@ -43,7 +46,7 @@ def health() -> dict[str, str]:
 
 
 @app.post("/api/v1/devices/register", response_model=DeviceResponse)
-def register_device(payload: DeviceRegister, db: Session = Depends(get_db)) -> Device:
+async def register_device(payload: DeviceRegister, db: Session = Depends(get_db)) -> Device:
     lab = db.get(Lab, payload.lab_name) or db.query(Lab).filter_by(name=payload.lab_name).first()
     if lab is None:
         lab = Lab(lab_id=payload.lab_name, name=payload.lab_name)
@@ -60,6 +63,23 @@ def register_device(payload: DeviceRegister, db: Session = Depends(get_db)) -> D
     device.last_seen_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(device)
+
+    # Broadcast device.online event
+    await manager.broadcast({
+        "type": "device.online",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "device_id": device.device_id,
+        "lab_id": device.lab_id,
+        "data": {
+            "device_id": device.device_id,
+            "pc_number": device.pc_number,
+            "device_name": device.device_name,
+            "lab_name": device.lab_name,
+            "lab_id": device.lab_id,
+            "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
+        }
+    }, lab_id=device.lab_id)
+
     return device
 
 
@@ -97,15 +117,30 @@ def end_device_session(session_id: str, payload: DeviceSessionEnd, db: Session =
 
 
 @app.post("/api/v1/telemetry", status_code=202)
-def receive_telemetry(payload: TelemetryCreate, db: Session = Depends(get_db)) -> dict[str, str]:
-    ensure_device(db, payload.device_id)
+async def receive_telemetry(payload: TelemetryCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+    device = ensure_device(db, payload.device_id)
     values = payload.model_dump()
     values["collected_at"] = datetime.fromtimestamp(values["collected_at"], timezone.utc)
     existing = db.query(PCTelemetry).filter_by(event_id=payload.event_id).first()
     if existing is not None:
         return {"status": "already_accepted"}
-    db.add(PCTelemetry(**values))
+    telemetry_record = PCTelemetry(**values)
+    db.add(telemetry_record)
     db.commit()
+    db.refresh(telemetry_record)
+
+    # Broadcast telemetry.updated event
+    await manager.broadcast({
+        "type": "telemetry.updated",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "device_id": device.device_id,
+        "lab_id": device.lab_id,
+        "data": {
+            "telemetry": DeviceTelemetryResponse.model_validate(telemetry_record).model_dump(mode="json"),
+            "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
+        }
+    }, lab_id=device.lab_id)
+
     return {"status": "accepted"}
 
 
@@ -143,11 +178,30 @@ def list_devices(db: Session = Depends(get_db), session=Depends(require_session)
 
 
 @app.post("/api/v1/activity", status_code=202)
-def receive_activity(payload: ActivityCreate, db: Session = Depends(get_db)) -> dict[str, str]:
-    ensure_device(db, payload.device_id)
+async def receive_activity(payload: ActivityCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+    device = ensure_device(db, payload.device_id)
     if db.query(WorkstationStateHistory).filter_by(event_id=payload.event_id).first() is None:
-        db.add(WorkstationStateHistory(**payload.model_dump(), recorded_at=datetime.now(timezone.utc)))
-    db.commit()
+        activity_record = WorkstationStateHistory(**payload.model_dump(), recorded_at=datetime.now(timezone.utc))
+        db.add(activity_record)
+        db.commit()
+        db.refresh(activity_record)
+
+        await manager.broadcast({
+            "type": "activity.updated",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "device_id": device.device_id,
+            "lab_id": device.lab_id,
+            "data": {
+                "activity": {
+                    "event_id": activity_record.event_id,
+                    "recorded_at": activity_record.recorded_at.isoformat(),
+                    "idle_seconds": activity_record.idle_seconds,
+                },
+                "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
+            }
+        }, lab_id=device.lab_id)
+    else:
+        db.commit()
     return {"status": "accepted"}
 
 

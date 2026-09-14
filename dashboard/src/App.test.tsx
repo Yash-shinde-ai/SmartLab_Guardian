@@ -7,10 +7,14 @@ describe('SmartLab Guardian dashboard', () => {
     beforeEach(() => {
         window.localStorage.clear();
         window.history.pushState({}, '', '/dashboard');
-        fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify([]), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-        }));
+        fetchMock = vi.fn<typeof fetch>().mockImplementation(() =>
+            Promise.resolve(
+                new Response(JSON.stringify([]), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                })
+            )
+        );
         vi.spyOn(globalThis, 'fetch').mockImplementation(fetchMock);
     });
 

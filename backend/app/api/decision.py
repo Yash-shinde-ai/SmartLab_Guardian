@@ -169,12 +169,31 @@ def cancel_override(override_id: str, db: Session = Depends(get_db), _session=De
 
 
 @router.post("/decisions", status_code=202)
-def record_decision(payload: DecisionCreate, db: Session = Depends(get_db)):
-    _device(db, payload.device_id)
+async def record_decision(payload: DecisionCreate, db: Session = Depends(get_db)):
+    device = _device(db, payload.device_id)
     if db.get(DecisionEvent, payload.event_id) is not None:
         return {"status": "already_accepted"}
-    db.add(DecisionEvent(**payload.model_dump()))
+    decision_event = DecisionEvent(**payload.model_dump())
+    db.add(decision_event)
     db.commit()
+    db.refresh(decision_event)
+
+    from ..services.connection_manager import manager
+    await manager.broadcast({
+        "type": "state.changed",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "device_id": device.device_id,
+        "lab_id": device.lab_id,
+        "data": {
+            "state": decision_event.state,
+            "decision": decision_event.decision,
+            "reason": decision_event.reason,
+            "policy_id": decision_event.policy_id,
+            "policy_version": decision_event.policy_version,
+            "recorded_at": decision_event.recorded_at.isoformat() if decision_event.recorded_at else None,
+        }
+    }, lab_id=device.lab_id)
+
     return {"status": "accepted"}
 
 

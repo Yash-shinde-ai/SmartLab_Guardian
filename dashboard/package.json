@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "vitest run --pool=forks --maxWorkers=1 --no-file-parallelism",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
