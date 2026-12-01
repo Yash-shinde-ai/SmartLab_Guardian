@@ -62,6 +62,8 @@ class AgentCore:
         self,
         config: AgentConfig,
         client: BackendClient | None = None,
+        presence_provider: PresenceProvider | None = None,
+        webcam_diagnostics_provider: Any = None,
     ) -> None:
         self.config = config
         self.identity = DeviceIdentity.from_config(config)
@@ -74,9 +76,30 @@ class AgentCore:
         self.state = LifecycleState.STOPPED
         self.device_session_id = str(uuid.uuid4())
         self.sessions = ApplicationSessionManager()
-        self.presence_provider: PresenceProvider = SimulatedPresenceProvider()
+
+        if presence_provider is not None:
+            self.presence_provider = presence_provider
+        else:
+            self.presence_provider = SimulatedPresenceProvider()
+
+        # Isolated diagnostics-only webcam presence provider (strictly not approved for shutdown)
+        if webcam_diagnostics_provider is not None:
+            self.webcam_diagnostics_provider = webcam_diagnostics_provider
+        elif getattr(config, "webcam_presence_enabled", False):
+            from ..monitoring.mediapipe_presence import MediaPipePresenceDiagnosticsProvider
+            self.webcam_diagnostics_provider = MediaPipePresenceDiagnosticsProvider(
+                camera_index=getattr(config, "webcam_index", 0),
+                enabled=True,
+            )
+        else:
+            self.webcam_diagnostics_provider = None
+
         self.workstation_state = WorkstationStateEngine(DecisionEngine())
-        self.shutdown_controller = ShutdownController(self.config, self.client)
+        self.shutdown_controller = ShutdownController(
+            self.config,
+            self.client,
+            presence_provider=self.presence_provider,
+        )
         self.file_activity: FileActivityMonitor | None = None
         self.ipc_server = IPCServer(self._build_ipc_handlers())
 
@@ -197,6 +220,13 @@ class AgentCore:
             "device_id": self.identity.device_id,
             "mode": str(self.mode_manager.agent_mode),
         })
+        if hasattr(self.client, "send_heartbeat"):
+            self.client.send_heartbeat({
+                "device_id": self.identity.device_id,
+                "pc_number": self.identity.pc_number,
+                "status": "active",
+                "timestamp": time.time(),
+            })
         self.file_activity = FileActivityMonitor(
             self.config.file_monitor_enabled,
             self.config.file_monitor_paths,
@@ -207,6 +237,12 @@ class AgentCore:
         )
         self.file_activity.start()
         self.ipc_server.start()
+        if hasattr(self.presence_provider, "start"):
+            try:
+                self.presence_provider.start()
+            except Exception as e:
+                import logging
+                logging.getLogger("agent.core").warning(f"Could not start presence provider: {e}")
         self.state = LifecycleState.RUNNING
 
     def run(self) -> None:
@@ -217,6 +253,13 @@ class AgentCore:
         web_activity = WebActivityMonitor(self.config.web_monitor_enabled)
         try:
             while not self.stop_event.is_set():
+                if hasattr(self.client, "send_heartbeat"):
+                    self.client.send_heartbeat({
+                        "device_id": self.identity.device_id,
+                        "pc_number": self.identity.pc_number,
+                        "status": "active",
+                        "timestamp": time.time(),
+                    })
                 snapshot = telemetry.collect()
                 self.client.send_telemetry({
                     "device_id": self.identity.device_id,
@@ -236,28 +279,61 @@ class AgentCore:
                 web_event = web_activity.collect(self.identity.device_id, self.device_session_id)
                 if web_event:
                     self.client.send_web_activity(web_event.as_dict())
-                # Evaluate Decision Engine and Shutdown Controller
-                if self.config.shutdown_enabled:
-                    # In a real implementation, workload, schedule, policy would be synced from backend
-                    # For now, we simulate default known states to allow testing
-                    context_kwargs = {
-                        "presence": self.presence_provider.get_presence(),
-                        "idle_seconds": state.idle_seconds if state else None,
-                        "cpu_percent": snapshot.cpu_percent,
-                        "memory_percent": snapshot.memory_percent,
-                        "disk_percent": snapshot.disk_percent,
-                    }
+
+                # Collect presence and evaluate Workstation Intelligence
+                try:
+                    reading = self.presence_provider.read_presence()
+                except Exception:
+                    from ..monitoring.presence import PresenceState, SensorHealthStatus, PresenceReading, PresenceProviderType
+                    reading = PresenceReading(
+                        state=PresenceState.UNKNOWN,
+                        timestamp=datetime.now(timezone.utc),
+                        confidence=None,
+                        provider_name="unknown",
+                        provider_type=PresenceProviderType.UNKNOWN,
+                        health_status=SensorHealthStatus.UNAVAILABLE,
+                        is_real_sensor=False,
+                    )
+                self.shutdown_controller.set_latest_presence_reading(reading)
+                context_kwargs = {
+                    "presence": reading.state,
+                    "presence_provider": reading.provider_name,
+                    "idle_seconds": state.idle_seconds if state else None,
+                    "cpu_percent": snapshot.cpu_percent,
+                    "memory_percent": snapshot.memory_percent,
+                    "disk_percent": snapshot.disk_percent,
+                }
+                try:
+                    from .decision import WorkstationContext
+                    context = WorkstationContext(**context_kwargs)
+                    result = self.evaluate_workstation(context)
+                    if hasattr(self.client, 'send_decision'):
+                        decision_payload = {
+                            "device_id": self.identity.device_id,
+                            "device_session_id": self.device_session_id,
+                            "state": result.state.value if hasattr(result.state, "value") else str(result.state),
+                            "decision": result.decision.value if hasattr(result.decision, "value") else str(result.decision),
+                            "reason": ",".join(result.reasons) if result.reasons else "NONE",
+                            "policy_id": result.policy_id,
+                            "policy_version": result.policy_version,
+                            "recorded_at": result.timestamp.isoformat(),
+                        }
+                        self.client.send_decision(decision_payload)
+                except Exception as e:
+                    import logging
+                    logging.getLogger("agent.core").error(f"Failed to evaluate workstation: {e}")
+                
+                # Isolated diagnostics-only webcam presence evaluation (metadata only)
+                if self.webcam_diagnostics_provider is not None and getattr(self.config, "webcam_presence_enabled", False):
                     try:
-                        from .decision import WorkstationContext
-                        context = WorkstationContext(**context_kwargs)
-                        result = self.evaluate_workstation(context)
-                        # We might also want to send the decision result to backend
-                        if hasattr(self.client, 'send_decision'):
-                            self.client.send_decision(result.as_dict())
+                        diag_result = self.webcam_diagnostics_provider.evaluate_diagnostics()
+                        diag_payload = diag_result.to_dict()
+                        diag_payload["device_id"] = self.identity.device_id
+                        self.client.send_presence_diagnostics(diag_payload)
                     except Exception as e:
                         import logging
-                        logging.getLogger("agent.core").error(f"Failed to evaluate workstation: {e}")
-                
+                        logging.getLogger("agent.core").warning(f"Webcam presence diagnostics evaluation failed: {e}")
+
                 self.client.flush()
                 self.stop_event.wait(self.config.telemetry_interval)
         except Exception:
@@ -272,6 +348,18 @@ class AgentCore:
         self.state = LifecycleState.STOPPING
         self.stop_event.set()
         self.ipc_server.stop()
+        if self.webcam_diagnostics_provider is not None:
+            try:
+                self.webcam_diagnostics_provider.close()
+            except Exception as e:
+                import logging
+                logging.getLogger("agent.core").debug(f"Exception closing webcam diagnostics provider: {e}")
+        if hasattr(self.presence_provider, "stop"):
+            try:
+                self.presence_provider.stop()
+            except Exception as e:
+                import logging
+                logging.getLogger("agent.core").debug(f"Exception stopping presence provider: {e}")
         if self.file_activity:
             self.file_activity.stop()
         closed = self.sessions.finish(time.time())

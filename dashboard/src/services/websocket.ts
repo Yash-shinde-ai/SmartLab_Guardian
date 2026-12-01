@@ -51,15 +51,23 @@ export class WebSocketService {
     if (this.customUrl) {
       return this.customUrl;
     }
+    const configuredUrl = import.meta.env.VITE_WS_BASE_URL;
+    if (configuredUrl) {
+      if (this.useQueryFallback && token) {
+        return `${configuredUrl}?token=${encodeURIComponent(token)}`;
+      }
+      return configuredUrl;
+    }
     const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
     const host = typeof window !== 'undefined' && window.location.host ? window.location.host : 'localhost:8000';
     const protocol = isHttps ? 'wss:' : 'ws:';
     const base = `${protocol}//${host}/api/v1/ws`;
 
+    const baseWithSnapshot = base.includes('?') ? `${base}&snapshot=true` : `${base}?snapshot=true`;
     if (this.useQueryFallback && token) {
-      return `${base}?token=${encodeURIComponent(token)}`;
+      return `${baseWithSnapshot}&token=${encodeURIComponent(token)}`;
     }
-    return base;
+    return baseWithSnapshot;
   }
 
   public connect(): void {
@@ -89,6 +97,7 @@ export class WebSocketService {
       this.ws.onopen = () => {
         this.backoffMs = 1000;
         this.setStatus('LIVE');
+        this.send('snapshot');
       };
 
       this.ws.onmessage = (event) => {
@@ -142,7 +151,7 @@ export class WebSocketService {
   }
 
   public send(data: string | object): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && typeof this.ws.send === 'function' && this.ws.readyState === WebSocket.OPEN) {
       const payload = typeof data === 'string' ? data : JSON.stringify(data);
       this.ws.send(payload);
     }

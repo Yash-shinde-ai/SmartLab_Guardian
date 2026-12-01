@@ -8,6 +8,7 @@ import {
   FileText,
   Gauge,
   History,
+  Eye,
   KeyRound,
   LayoutDashboard,
   Menu,
@@ -15,12 +16,14 @@ import {
   Server,
   Settings,
   ShieldCheck,
+  Sparkles,
   User,
   Zap,
 } from 'lucide-react';
 
 const navItems = [
   { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} /> },
+  { name: 'SmartLab Intelligence', path: '/assistant', icon: <Sparkles size={17} /> },
   { name: 'Lab View', path: '/lab-view', icon: <Server size={17} /> },
   { name: 'Workstations', path: '/computers', icon: <Monitor size={17} /> },
   { name: 'Energy Analytics', path: '/energy-analytics', icon: <Zap size={17} /> },
@@ -30,6 +33,7 @@ const navItems = [
   { name: 'Reports', path: '/reports', icon: <FileText size={17} /> },
   { name: 'Overrides', path: '/overrides', icon: <KeyRound size={17} /> },
   { name: 'System Health', path: '/system-health', icon: <Gauge size={17} /> },
+  { name: 'Presence Diagnostics', path: '/presence-diagnostics', icon: <Eye size={17} /> },
   { name: 'Settings', path: '/settings', icon: <Settings size={17} /> },
   { name: 'Users', path: '/users', icon: <User size={17} /> },
   { name: 'Audit Logs', path: '/audit-logs', icon: <History size={17} /> },

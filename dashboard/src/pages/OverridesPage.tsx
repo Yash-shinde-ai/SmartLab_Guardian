@@ -47,25 +47,18 @@ interface AuditLogEntry {
   result: string;
 }
 
-const LABS = ['All Laboratories', 'AI/ML Laboratory', 'Data Science Lab', 'Computer Lab 1', 'Computer Lab 2', 'Networking Lab'];
+const LABS = ['All Laboratories', 'AI/ML Laboratory'];
 const WORKSTATIONS: Workstation[] = [
-  { id: 'PC-001', lab: 'Computer Lab 1', status: 'ONLINE', currentPolicy: 'Idle Shutdown Enabled', lastActivity: '2 mins ago', currentUser: 'student_01' },
-  { id: 'PC-002', lab: 'Computer Lab 1', status: 'ONLINE', currentPolicy: 'Idle Shutdown Enabled', lastActivity: '5 mins ago', currentUser: 'student_02' },
-  { id: 'PC-003', lab: 'Computer Lab 1', status: 'IDLE', currentPolicy: 'Idle Shutdown Enabled', lastActivity: '15 mins ago' },
-  { id: 'PC-004', lab: 'Computer Lab 1', status: 'ONLINE', currentPolicy: 'Protected (Session Active)', lastActivity: '1 min ago', currentUser: 'faculty_01' },
-  { id: 'PC-005', lab: 'AI/ML Laboratory', status: 'ONLINE', currentPolicy: 'High CPU Protection', lastActivity: '3 mins ago', currentUser: 'researcher_01' },
-  { id: 'PC-006', lab: 'AI/ML Laboratory', status: 'OFFLINE', currentPolicy: 'Standard', lastActivity: '2 hours ago' },
-  { id: 'PC-007', lab: 'Data Science Lab', status: 'ONLINE', currentPolicy: 'Idle Shutdown Enabled', lastActivity: '8 mins ago', currentUser: 'student_03' },
-  { id: 'PC-008', lab: 'Data Science Lab', status: 'IDLE', currentPolicy: 'Idle Shutdown Enabled', lastActivity: '20 mins ago' },
+  { id: 'PC-01', lab: 'AI/ML Laboratory', status: 'ONLINE', currentPolicy: 'Protected (Session Active)', lastActivity: 'Just now', currentUser: 'admin' },
 ];
 
 const ACTIVE_OVERRIDES: Override[] = [
   {
     id: 'OVR-001',
     type: 'PREVENT_SHUTDOWN',
-    targetType: 'MULTIPLE',
-    targets: ['PC-001', 'PC-002', 'PC-003'],
-    lab: 'Computer Lab 1',
+    targetType: 'WORKSTATION',
+    targets: ['PC-01'],
+    lab: 'AI/ML Laboratory',
     status: 'ACTIVE',
     startedAt: '05:30 PM',
     expiresAt: '06:00 PM',
@@ -73,27 +66,15 @@ const ACTIVE_OVERRIDES: Override[] = [
     reason: 'Extended practical session',
     notes: 'Faculty requested additional time for ML training'
   },
-  {
-    id: 'OVR-002',
-    type: 'PAUSE_MONITORING',
-    targetType: 'WORKSTATION',
-    targets: ['PC-005'],
-    lab: 'AI/ML Laboratory',
-    status: 'EXPIRING_SOON',
-    startedAt: '04:45 PM',
-    expiresAt: '05:15 PM',
-    requestedBy: 'Lab Manager',
-    reason: 'System maintenance',
-  },
 ];
 
 const SCHEDULED_OVERRIDES: Override[] = [
   {
-    id: 'OVR-003',
+    id: 'OVR-002',
     type: 'DISABLE_POLICY',
-    targetType: 'LAB',
-    targets: ['Computer Lab 1'],
-    lab: 'Computer Lab 1',
+    targetType: 'WORKSTATION',
+    targets: ['PC-01'],
+    lab: 'AI/ML Laboratory',
     status: 'SCHEDULED',
     startedAt: '09:00 AM',
     expiresAt: '05:00 PM',
@@ -108,7 +89,7 @@ const AUDIT_LOG: AuditLogEntry[] = [
     timestamp: '08:42 PM',
     administrator: 'Administrator',
     action: 'Prevent Shutdown',
-    target: 'Lab 1 / PC-004',
+    target: 'AI/ML Lab / PC-01',
     previousPolicyState: 'Shutdown Enabled',
     overrideState: 'Shutdown Prevented',
     duration: '30 min',
@@ -120,7 +101,7 @@ const AUDIT_LOG: AuditLogEntry[] = [
     timestamp: '07:15 PM',
     administrator: 'Lab Manager',
     action: 'Pause Monitoring',
-    target: 'AI/ML Lab / PC-005',
+    target: 'AI/ML Lab / PC-01',
     previousPolicyState: 'Monitoring Active',
     overrideState: 'Monitoring Paused',
     duration: '15 min',
@@ -132,7 +113,7 @@ const AUDIT_LOG: AuditLogEntry[] = [
     timestamp: '06:30 PM',
     administrator: 'Administrator',
     action: 'Revoke Override',
-    target: 'Lab 1 / PC-001',
+    target: 'AI/ML Lab / PC-01',
     previousPolicyState: 'Override Active',
     overrideState: 'Policy Restored',
     duration: 'N/A',

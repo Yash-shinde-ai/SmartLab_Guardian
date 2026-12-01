@@ -1,56 +1,289 @@
-import { useMemo, useState } from 'react';
-import {
-    Activity, AlertTriangle, BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight,
-    Clock3, Cpu, Eye, Filter, HardDrive, LayoutGrid, List, LockKeyhole, MemoryStick,
-    MessageSquare, MonitorSmartphone, MoreHorizontal, Power, Search, Send, ShieldCheck,
-    UserRound, X,
-} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Activity, AlertTriangle, ChevronDown, Check, Eye, LayoutGrid, List, MonitorSmartphone, Search, X } from 'lucide-react';
+import { ApiClient } from '../services/api';
+import { useWebSocket } from '../hooks/useWebSocket';
+import { formatIdleSeconds } from '../utils/formatIdleSeconds';
+import type { DashboardDevice } from '../types/models';
+import type { WSEvent } from '../types/events';
 
-type WorkstationState = 'ACTIVE' | 'IDLE' | 'ABSENT' | 'OFFLINE' | 'PROTECTED';
-type ResourceTab = 'CPU' | 'MEMORY' | 'DISK';
-interface Workstation { id: string; lab: string; state: WorkstationState; cpu: number; ram: number; disk: number; idleMinutes: number; presence: 'Detected' | 'Not Detected' | 'Unknown'; lastSeen: string; }
-
-const LABS = ['AI/ML Laboratory', 'Data Science Lab', 'Computer Lab 1', 'Computer Lab 2', 'Networking Lab'];
-const STATES: WorkstationState[] = ['ACTIVE', 'IDLE', 'ABSENT', 'OFFLINE', 'PROTECTED'];
-const WORKSTATIONS: Workstation[] = Array.from({ length: 120 }, (_, index) => {
-    const number = index + 1;
-    const state: WorkstationState = number <= 27 ? 'ACTIVE' : number <= 59 ? 'IDLE' : number <= 81 ? 'ABSENT' : number <= 103 ? 'OFFLINE' : 'PROTECTED';
-    const unavailable = state === 'ABSENT' || state === 'OFFLINE';
-    const cpu = unavailable ? 0 : number <= 8 ? 82 + (number % 11) : state === 'IDLE' ? 12 + (number % 18) : state === 'PROTECTED' ? 40 + (number % 28) : 34 + (number % 38);
-    const ram = unavailable ? 0 : state === 'IDLE' ? 24 + (number % 22) : 30 + (number % 39);
-    return { id: `PC-${String(number).padStart(3, '0')}`, lab: LABS[index % LABS.length], state, cpu, ram, disk: unavailable ? 0 : 25 + (number % 48), idleMinutes: state === 'IDLE' ? 5 + (number % 26) : state === 'ABSENT' ? 30 + (number % 28) : 0, presence: state === 'OFFLINE' ? 'Unknown' : state === 'ABSENT' ? 'Not Detected' : 'Detected', lastSeen: state === 'OFFLINE' ? 'Unavailable' : `08:${String(47 - (number % 12)).padStart(2, '0')}:${String(number % 60).padStart(2, '0')} PM` };
-});
-const stateMeta: Record<WorkstationState, { label: string; className: string }> = { ACTIVE: { label: 'Active', className: 'workstation-active' }, IDLE: { label: 'Idle', className: 'workstation-idle' }, ABSENT: { label: 'Absent', className: 'workstation-absent' }, OFFLINE: { label: 'Offline', className: 'workstation-offline' }, PROTECTED: { label: 'Protected', className: 'workstation-protected' } };
+type ResourceFilter = 'Resource: All' | 'High CPU' | 'High Memory' | 'High Disk';
+const states = ['All Status', 'ACTIVE', 'IDLE', 'ABSENT', 'OFFLINE', 'PROTECTED'];
 
 function CustomSelect({ value, options, onChange }: { value: string; options: string[]; onChange: (value: string) => void }) {
     const [open, setOpen] = useState(false);
-    return <div className="workstation-select"><button type="button" className="workstation-select__button" onClick={() => setOpen((current) => !current)}><span>{value}</span><ChevronDown size={14} /></button>{open && <div className="workstation-select__menu">{options.map((option) => <button type="button" key={option} onClick={() => { onChange(option); setOpen(false); }}>{option}{option === value && <Check size={14} />}</button>)}</div>}</div>;
+    return (
+        <div className="workstation-select">
+            <button type="button" className="workstation-select__button" onClick={() => setOpen((current) => !current)}>
+                <span>{value}</span><ChevronDown size={14} />
+            </button>
+            {open && <div className="workstation-select__menu">
+                {options.map((option) => <button type="button" key={option} onClick={() => { onChange(option); setOpen(false); }}>{option}{option === value && <Check size={14} />}</button>)}
+            </div>}
+        </div>
+    );
 }
-function ProgressBar({ value, tone = 'blue' }: { value: number; tone?: string }) { return <div className={`resource-bar resource-bar--${tone}`}><span style={{ width: `${Math.min(100, Math.max(0, value))}%` }} /></div>; }
-function WorkstationCard({ workstation, onDetails }: { workstation: Workstation; onDetails: (workstation: Workstation) => void }) {
-    const meta = stateMeta[workstation.state];
-    const presence = workstation.presence === 'Detected' ? 'Presence Detected' : workstation.presence === 'Not Detected' ? 'Presence Missing' : 'Telemetry Unavailable';
-    return <article className={`workstation-card ${meta.className}`}><div className="workstation-card__header"><div className="workstation-card__identity"><span className="workstation-card__icon"><MonitorSmartphone size={16} /></span><strong>{workstation.id}</strong></div><button type="button" className="card-more" aria-label={`Actions for ${workstation.id}`}><MoreHorizontal size={17} /></button></div><div className="workstation-card__state"><span className="state-pulse" />{meta.label}{workstation.state === 'PROTECTED' && <ShieldCheck size={13} />}</div><div className="workstation-card__lab">{workstation.lab}</div><div className="workstation-metrics"><div className="workstation-metric"><div><span>CPU</span><strong>{workstation.cpu}%</strong></div><ProgressBar value={workstation.cpu} tone={workstation.cpu > 80 ? 'warning' : 'blue'} /></div><div className="workstation-metric"><div><span>RAM</span><strong>{workstation.ram}%</strong></div><ProgressBar value={workstation.ram} tone="purple" /></div><div className="workstation-metric"><div><span>Disk</span><strong>{workstation.disk}%</strong></div><ProgressBar value={workstation.disk} tone="cyan" /></div></div><div className="workstation-card__presence"><UserRound size={13} /> {presence}</div><div className="workstation-card__updated">Updated {workstation.lastSeen}</div><div className="workstation-card__actions"><button type="button" onClick={() => onDetails(workstation)}><Eye size={13} /> View Details</button><button type="button"><MessageSquare size={13} /> Message</button></div></article>;
+
+function getEffectiveState(device: DashboardDevice): string {
+    return (device.state || 'UNKNOWN').toUpperCase();
 }
-function WorkstationStats({ total, counts }: { total: number; counts: Record<string, number> }) {
-    const items = [{ label: 'Total Workstations', value: total, detail: 'Across 5 laboratories', icon: <MonitorSmartphone size={18} />, tone: 'cyan' }, { label: 'Active', value: counts.ACTIVE, detail: `${((counts.ACTIVE / total) * 100).toFixed(1)}% of total`, icon: <Activity size={18} />, tone: 'green' }, { label: 'Idle', value: counts.IDLE, detail: `${((counts.IDLE / total) * 100).toFixed(1)}% of total`, icon: <Clock3 size={18} />, tone: 'amber' }, { label: 'Absent / Offline', value: counts.ABSENT + counts.OFFLINE, detail: `${(((counts.ABSENT + counts.OFFLINE) / total) * 100).toFixed(1)}% of total`, icon: <Power size={18} />, tone: 'red' }, { label: 'Protected', value: counts.PROTECTED, detail: 'Policy Lock Enabled', icon: <ShieldCheck size={18} />, tone: 'blue' }, { label: 'High Resource Usage', value: WORKSTATIONS.filter((workstation) => workstation.cpu > 80 || workstation.ram > 80 || workstation.disk > 80).length, detail: 'Requires attention', icon: <AlertTriangle size={18} />, tone: 'warning' }];
-    return <div className="workstation-stats">{items.map((item) => <div className={`workstation-stat workstation-stat--${item.tone}`} key={item.label}><div className="workstation-stat__top"><span>{item.label}</span><span className="workstation-stat__icon">{item.icon}</span></div><strong>{item.value}</strong><small>{item.detail}</small></div>)}</div>;
+
+function isTelemetryStale(device: DashboardDevice): boolean {
+    if (device.telemetry?.is_stale) return true;
+    if (getEffectiveState(device) === 'OFFLINE') return true;
+    return false;
 }
-function WorkstationStatusPanel({ counts, total }: { counts: Record<string, number>; total: number }) {
-    const statusTotal = counts.ABSENT + counts.OFFLINE; const activeStop = counts.ACTIVE / total * 100; const idleStop = (counts.ACTIVE + counts.IDLE) / total * 100; const offlineStop = (counts.ACTIVE + counts.IDLE + statusTotal) / total * 100;
-    const items = [{ key: 'ACTIVE', label: 'Active', value: counts.ACTIVE }, { key: 'IDLE', label: 'Idle', value: counts.IDLE }, { key: 'ABSENT_OFFLINE', label: 'Absent / Offline', value: statusTotal }, { key: 'PROTECTED', label: 'Protected', value: counts.PROTECTED }];
-    return <section className="monitor-panel"><div className="monitor-panel__title">Workstation Status <BarChart3 size={16} /></div><div className="status-donut" style={{ background: `conic-gradient(#4ade80 0 ${activeStop}%, #fbbf24 ${activeStop}% ${idleStop}%, #f87171 ${idleStop}% ${offlineStop}%, #60a5fa ${offlineStop}% 100%)` }}><div><strong>{total}</strong><span>PCs</span></div></div><div className="status-list">{items.map((item) => { const percentage = item.value / total * 100; return <div className="status-list__item" key={item.key}><span className={`legend-dot legend-dot--${item.key.toLowerCase()}`} /><span>{item.label}</span><strong>{item.value}</strong><small>{percentage.toFixed(1)}%</small><ProgressBar value={percentage} tone={item.key.toLowerCase()} /></div>; })}</div></section>;
+
+function ProgressBar({ value }: { value: number | null }) {
+    return <div className="resource-bar resource-bar--blue"><span style={{ width: value === null ? '0%' : `${Math.min(100, Math.max(0, value))}%` }} /></div>;
 }
-function ResourceUsagePanel({ workstations }: { workstations: Workstation[] }) {
-    const [tab, setTab] = useState<ResourceTab>('CPU'); const metric = tab === 'CPU' ? 'cpu' : tab === 'MEMORY' ? 'ram' : 'disk'; const top = [...workstations].sort((a, b) => b[metric] - a[metric]).slice(0, 5);
-    return <section className="monitor-panel resource-panel"><div className="monitor-panel__title"><span>Top Resource Usage</span><div className="resource-tabs">{(['CPU', 'MEMORY', 'DISK'] as ResourceTab[]).map((item) => <button type="button" className={tab === item ? 'active' : ''} key={item} onClick={() => setTab(item)}>{item}</button>)}</div></div><div className="resource-list">{top.map((workstation) => <div className="resource-list__item" key={workstation.id}><div><strong>{workstation.id}</strong><span>{workstation.lab}</span></div><b>{workstation[metric]}%</b><ProgressBar value={workstation[metric]} tone={tab === 'CPU' ? 'blue' : tab === 'MEMORY' ? 'purple' : 'cyan'} /></div>)}</div></section>;
+
+function Metric({ label, value, isStale }: { label: string; value: number | null; isStale?: boolean }) {
+    const displayValue = value === null ? 'Unavailable' : isStale ? `${value}% (stale)` : `${value}%`;
+    return (
+        <div className="workstation-metric">
+            <div>
+                <span>{label}</span>
+                <strong style={isStale ? { color: '#94a3b8', fontStyle: 'italic' } : undefined}>{displayValue}</strong>
+            </div>
+            <ProgressBar value={isStale ? null : value} />
+        </div>
+    );
 }
-function RecentActivity() { const events = [{ time: '10:30 AM', pc: 'PC-023', text: 'High CPU usage detected', lab: 'AI/ML Laboratory', icon: <Cpu size={14} />, tone: 'warning' }, { time: '10:24 AM', pc: 'PC-007', text: 'Presence detected', lab: 'Data Science Laboratory', icon: <UserRound size={14} />, tone: 'success' }, { time: '10:18 AM', pc: 'PC-015', text: 'Workstation went offline', lab: 'Computer Laboratory 1', icon: <Power size={14} />, tone: 'danger' }]; return <section className="monitor-panel activity-panel"><div className="monitor-panel__title">Recent Activity <Activity size={16} /></div><div className="activity-list">{events.map((event) => <div className="activity-item" key={event.time}><div className={`activity-item__icon activity-item__icon--${event.tone}`}>{event.icon}</div><div><time>{event.time}</time><strong>{event.pc}</strong><p>{event.text}</p><small>{event.lab}</small></div></div>)}</div></section>; }
+
+function DeviceCard({ device, onDetails }: { device: DashboardDevice; onDetails: (device: DashboardDevice) => void }) {
+    const telemetry = device.telemetry;
+    const activity = device.activity;
+    const effectiveState = getEffectiveState(device);
+    const isOffline = effectiveState === 'OFFLINE';
+    const stale = isTelemetryStale(device);
+
+    return (
+        <article className={`workstation-card workstation-${effectiveState.toLowerCase()}`}>
+            <div className="workstation-card__header"><div className="workstation-card__identity"><span className="workstation-card__icon"><MonitorSmartphone size={16} /></span><strong>{device.pc_number}</strong></div><button type="button" className="card-more" aria-label={`View ${device.pc_number}`} onClick={() => onDetails(device)}><Eye size={15} /></button></div>
+            <div className="workstation-card__state"><span className="state-pulse" />{effectiveState}</div>
+            <div className="workstation-card__lab">{device.lab_name || 'Laboratory unavailable'}</div>
+            <div className="workstation-metrics">
+                <Metric label="CPU" value={telemetry?.cpu_percent ?? null} isStale={stale} />
+                <Metric label="RAM" value={telemetry?.memory_percent ?? null} isStale={stale} />
+                <Metric label="Disk" value={telemetry?.disk_percent ?? null} isStale={stale} />
+            </div>
+            {device.intelligence?.explanation && (
+                <div style={{ fontSize: '11px', marginTop: '6px', color: '#cbd5e1', lineHeight: '1.3' }} title={device.intelligence.reason}>
+                    {device.intelligence.explanation}
+                </div>
+            )}
+            <div className="workstation-card__presence" style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px' }}>
+                <span><Activity size={13} style={{ display: 'inline', marginRight: '3px' }} /> Idle: {isOffline ? 'Unavailable' : formatIdleSeconds(activity?.idle_seconds)}</span>
+                <span>Presence: {isOffline ? 'UNKNOWN' : (device.intelligence?.presence || 'UNKNOWN')}</span>
+            </div>
+            <div className="workstation-card__updated" style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px' }}>
+                <span>Workload: {isOffline ? 'UNKNOWN' : (device.intelligence?.workload_status || 'UNKNOWN')}</span>
+                <span>Seen: {device.last_seen_at ? new Date(device.last_seen_at).toLocaleTimeString() : 'Unavailable'}</span>
+            </div>
+        </article>
+    );
+}
 
 export default function Computers() {
-    const [search, setSearch] = useState(''); const [lab, setLab] = useState('All Laboratories'); const [status, setStatus] = useState('All Status'); const [resource, setResource] = useState('Resource: All'); const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid'); const [page, setPage] = useState(1); const [selected, setSelected] = useState<Workstation | null>(null); const total = WORKSTATIONS.length;
-    const counts = useMemo(() => WORKSTATIONS.reduce<Record<string, number>>((result, workstation) => { result[workstation.state] = (result[workstation.state] || 0) + 1; return result; }, {}), []);
-    const filtered = useMemo(() => WORKSTATIONS.filter((workstation) => { const matchesSearch = `${workstation.id} ${workstation.lab}`.toLowerCase().includes(search.toLowerCase()); const matchesLab = lab === 'All Laboratories' || workstation.lab === lab; const matchesStatus = status === 'All Status' || workstation.state === status; const matchesResource = resource === 'Resource: All' || (resource === 'High CPU' && workstation.cpu > 80) || (resource === 'High Memory' && workstation.ram > 80) || (resource === 'High Disk' && workstation.disk > 80); return matchesSearch && matchesLab && matchesStatus && matchesResource; }), [lab, resource, search, status]);
-    const perPage = viewMode === 'grid' ? 18 : 12; const totalPages = Math.max(1, Math.ceil(filtered.length / perPage)); const visible = filtered.slice((page - 1) * perPage, page * perPage); const changeFilter = (setter: (value: string) => void, value: string) => { setter(value); setPage(1); };
-    return <div className="workstations-page"><div className="workstations-page__header"><div><div className="workstations-page__eyebrow"><span className="live-dot" /> Live fleet monitoring</div><h1>Workstations</h1><p>Monitor, analyze and manage laboratory workstations in real-time</p></div><div className="workstations-page__actions"><span className="demo-badge"><span /> Demo Data</span><button type="button" className="export-button"><Send size={14} /> Export Report</button></div></div><WorkstationStats total={total} counts={counts} /><div className="workstations-content"><section className="fleet-panel"><div className="fleet-panel__header"><div><h2>Workstation Fleet</h2><p>Real-time status and resource utilization across all laboratory PCs</p></div><span className="fleet-count">{filtered.length} machines</span></div><div className="workstation-filters"><div className="workstation-search"><Search size={16} /><input value={search} onChange={(event) => changeFilter(setSearch, event.target.value)} placeholder="Search workstation..." /></div><CustomSelect value={lab} options={['All Laboratories', ...LABS]} onChange={(value) => changeFilter(setLab, value)} /><CustomSelect value={status} options={['All Status', ...STATES]} onChange={(value) => changeFilter(setStatus, value)} /><CustomSelect value={resource} options={['Resource: All', 'High CPU', 'High Memory', 'High Disk']} onChange={(value) => changeFilter(setResource, value)} /><div className="view-toggle"><button type="button" className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} aria-label="Grid view"><LayoutGrid size={16} /></button><button type="button" className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')} aria-label="List view"><List size={16} /></button></div><button type="button" className="filter-action"><Filter size={15} /> Filter</button></div>{visible.length === 0 ? <div className="empty-fleet"><MonitorSmartphone size={42} /><strong>No workstations found</strong><span>Try adjusting your search or filters.</span></div> : viewMode === 'grid' ? <div className="workstation-grid-premium">{visible.map((workstation) => <WorkstationCard key={workstation.id} workstation={workstation} onDetails={setSelected} />)}</div> : <div className="workstation-list-premium">{visible.map((workstation) => <WorkstationCard key={workstation.id} workstation={workstation} onDetails={setSelected} />)}</div>}<div className="workstations-pagination"><span>Showing <b>{filtered.length ? (page - 1) * perPage + 1 : 0}-{Math.min(page * perPage, filtered.length)}</b> of <b>{filtered.length}</b> workstations</span><div><button type="button" disabled={page === 1} onClick={() => setPage((value) => value - 1)}><ChevronLeft size={15} /></button>{Array.from({ length: Math.min(4, totalPages) }, (_, index) => <button type="button" className={page === index + 1 ? 'active' : ''} key={index + 1} onClick={() => setPage(index + 1)}>{index + 1}</button>)}<button type="button" disabled={page === totalPages} onClick={() => setPage((value) => value + 1)}><ChevronRight size={15} /></button></div></div></section><aside className="workstation-monitoring"><WorkstationStatusPanel counts={counts} total={total} /><ResourceUsagePanel workstations={WORKSTATIONS} /><RecentActivity /></aside></div>{selected && <div className="workstation-drawer-backdrop" onClick={() => setSelected(null)}><aside className="workstation-drawer" onClick={(event) => event.stopPropagation()}><button type="button" className="drawer-close" onClick={() => setSelected(null)}><X size={18} /></button><div className="drawer-kicker">Workstation details</div><h2><MonitorSmartphone size={22} /> {selected.id}</h2><p>{selected.lab}</p><div className={`drawer-state ${stateMeta[selected.state].className}`}><span className="state-pulse" />{stateMeta[selected.state].label}</div><div className="drawer-metrics"><div><span><Cpu size={14} /> CPU</span><strong>{selected.cpu}%</strong><ProgressBar value={selected.cpu} /></div><div><span><MemoryStick size={14} /> Memory</span><strong>{selected.ram}%</strong><ProgressBar value={selected.ram} tone="purple" /></div><div><span><HardDrive size={14} /> Disk</span><strong>{selected.disk}%</strong><ProgressBar value={selected.disk} tone="cyan" /></div></div><button type="button" className="drawer-action"><LockKeyhole size={15} /> Apply Policy</button></aside></div>}</div>;
+    const [devices, setDevices] = useState<DashboardDevice[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+    const [search, setSearch] = useState('');
+    const [status, setStatus] = useState('All Status');
+    const [resource, setResource] = useState<ResourceFilter>('Resource: All');
+    const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+    const [selected, setSelected] = useState<DashboardDevice | null>(null);
+
+    const loadDevices = useCallback(async () => {
+        setLoading(true);
+        setError(null);
+        try {
+            const all = await ApiClient.getDevices();
+            setDevices(all.filter((d) => d.device_id !== 'WEB_DASHBOARD'));
+        }
+        catch (loadError) { setDevices([]); setError(loadError instanceof Error ? loadError.message : 'Unable to load workstations.'); }
+        finally { setLoading(false); }
+    }, []);
+
+    useEffect(() => {
+        void loadDevices();
+        const interval = setInterval(() => {
+            void loadDevices();
+        }, 10000);
+        return () => clearInterval(interval);
+    }, [loadDevices]);
+
+    const handleWSEvent = useCallback((event: WSEvent) => {
+        const targetDeviceId = event.device_id || event.data?.device_id;
+        if (!targetDeviceId) return;
+        setDevices((current) => {
+            if (event.type === 'device.offline') {
+                return current.map((device) => device.device_id === targetDeviceId ? { ...device, state: 'OFFLINE' } : device);
+            }
+            if (event.type === 'status.snapshot') {
+                return current.map((device) => device.device_id === targetDeviceId ? {
+                    ...device,
+                    state: event.data?.state || device.state,
+                    intelligence: event.data?.intelligence ?? device.intelligence,
+                    last_seen_at: event.data?.last_seen_at ?? device.last_seen_at,
+                } : device);
+            }
+            if (event.type === 'device.online') {
+                return current.map((device) => device.device_id === targetDeviceId ? {
+                    ...device,
+                    state: event.data?.state || (device.state === 'OFFLINE' ? 'ACTIVE' : device.state),
+                    intelligence: event.data?.intelligence ?? device.intelligence,
+                    last_seen_at: event.data?.last_seen_at ?? device.last_seen_at
+                } : device);
+            }
+            return current.map((device) => {
+                if (device.device_id !== targetDeviceId) return device;
+                if (event.type === 'telemetry.updated' && event.data?.telemetry) {
+                    return {
+                        ...device,
+                        state: device.state === 'OFFLINE' ? 'ACTIVE' : device.state,
+                        telemetry: event.data.telemetry,
+                        last_seen_at: event.data.last_seen_at ?? device.last_seen_at
+                    };
+                }
+                if (event.type === 'activity.updated' && event.data?.activity) {
+                    return {
+                        ...device,
+                        state: device.state === 'OFFLINE' ? 'ACTIVE' : device.state,
+                        activity: event.data.activity,
+                        last_seen_at: event.data.last_seen_at ?? device.last_seen_at
+                    };
+                }
+                if (event.type === 'state.changed' && event.data?.state) {
+                    return {
+                        ...device,
+                        state: event.data.state,
+                        intelligence: event.data.intelligence ?? (device.intelligence ? { ...device.intelligence, state: event.data.state, explanation: event.data.explanation ?? event.data.reason } : null)
+                    };
+                }
+                return device;
+            });
+        });
+    }, []);
+
+    useWebSocket(handleWSEvent);
+
+    const filtered = useMemo(() => devices.filter((device) => {
+        const effectiveState = getEffectiveState(device);
+        const text = `${device.pc_number} ${device.device_name} ${device.lab_name}`.toLowerCase();
+        const telemetry = device.telemetry;
+        const matchesResource = resource === 'Resource: All'
+            || (resource === 'High CPU' && (telemetry?.cpu_percent ?? -1) > 80)
+            || (resource === 'High Memory' && (telemetry?.memory_percent ?? -1) > 80)
+            || (resource === 'High Disk' && (telemetry?.disk_percent ?? -1) > 80);
+        return text.includes(search.toLowerCase()) && (status === 'All Status' || effectiveState === status) && matchesResource;
+    }), [devices, resource, search, status]);
+
+    const counts = devices.reduce<Record<string, number>>((result, device) => {
+        const effectiveState = getEffectiveState(device);
+        result[effectiveState] = (result[effectiveState] || 0) + 1;
+        return result;
+    }, {});
+    const highResource = devices.filter((device) => (device.telemetry?.cpu_percent ?? -1) > 80 || (device.telemetry?.memory_percent ?? -1) > 80 || (device.telemetry?.disk_percent ?? -1) > 80).length;
+
+    return <div className="workstations-page">
+        <div className="workstations-page__header"><div><div className="workstations-page__eyebrow"><span className="live-dot" /> Backend device data</div><h1>Workstations</h1><p>Current device and telemetry data from SmartLab Guardian.</p></div></div>
+        <div className="workstation-stats">
+            {[['Total Workstations', devices.length], ['Active', counts.ACTIVE || 0], ['Idle', counts.IDLE || 0], ['Absent / Offline', (counts.ABSENT || 0) + (counts.OFFLINE || 0)], ['Protected', counts.PROTECTED || 0], ['High Resource Usage', highResource]].map(([label, value]) => <div className="workstation-stat workstation-stat--cyan" key={label as string}><div className="workstation-stat__top"><span>{label}</span><MonitorSmartphone size={18} /></div><strong>{value}</strong><small>Reported by backend</small></div>)}
+        </div>
+        <section className="fleet-panel"><div className="fleet-panel__header"><div><h2>Workstation Fleet</h2><p>Only registered devices returned by the backend are shown.</p></div><span className="fleet-count">{filtered.length} machines</span></div>
+            <div className="workstation-filters"><div className="workstation-search"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search workstation..." /></div><CustomSelect value={status} options={states} onChange={setStatus} /><CustomSelect value={resource} options={['Resource: All', 'High CPU', 'High Memory', 'High Disk']} onChange={(value) => setResource(value as ResourceFilter)} /><div className="view-toggle"><button type="button" className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} aria-label="Grid view"><LayoutGrid size={16} /></button><button type="button" className={viewMode === 'list' ? 'active' : ''} onClick={() => setViewMode('list')} aria-label="List view"><List size={16} /></button></div></div>
+            {loading && <div className="empty-fleet"><MonitorSmartphone size={42} /><strong>Loading workstations...</strong></div>}
+            {!loading && error && <div className="empty-fleet"><AlertTriangle size={42} /><strong>Unable to load workstations</strong><p>{error}</p><button type="button" className="empty-action-btn" onClick={() => void loadDevices()}>Retry</button></div>}
+            {!loading && !error && filtered.length === 0 && <div className="empty-fleet"><MonitorSmartphone size={42} /><strong>No matching workstations</strong><p>No backend device data matches the current filters.</p></div>}
+            {!loading && !error && filtered.length > 0 && <div className={viewMode === 'grid' ? 'workstation-grid' : 'workstation-list'}>{filtered.map((device) => <DeviceCard key={device.device_id} device={device} onDetails={setSelected} />)}</div>}
+        </section>
+        {selected && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true">
+                <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-slate-900 p-6 text-slate-100 shadow-2xl">
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                        <div className="flex items-center gap-2">
+                            <MonitorSmartphone className="text-cyan-400" size={20} />
+                            <h2 className="text-lg font-bold text-white">{selected.pc_number} - {selected.device_name}</h2>
+                        </div>
+                        <button type="button" onClick={() => setSelected(null)} className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white" aria-label="Close dialog">
+                            <X size={18} />
+                        </button>
+                    </div>
+
+                    <div className="mt-4 space-y-3 text-sm">
+                        <div className="grid grid-cols-2 gap-2 rounded-lg bg-slate-800/60 p-3">
+                            <div><span className="text-slate-400 text-xs">Device ID:</span> <div className="font-semibold text-slate-200">{selected.device_id}</div></div>
+                            <div><span className="text-slate-400 text-xs">Laboratory:</span> <div className="font-semibold text-slate-200">{selected.lab_name}</div></div>
+                            <div><span className="text-slate-400 text-xs">Status:</span> <div className="font-semibold text-emerald-400">{getEffectiveState(selected)}</div></div>
+                            <div><span className="text-slate-400 text-xs">Last Seen:</span> <div className="font-semibold text-slate-200">{selected.last_seen_at ? new Date(selected.last_seen_at).toLocaleTimeString() : 'Unavailable'}</div></div>
+                        </div>
+
+                        {/* Explainable Intelligence & Safety Decision */}
+                        <div className="rounded-lg bg-indigo-950/40 border border-indigo-800/40 p-3 space-y-2">
+                            <div className="text-xs font-bold uppercase tracking-wider text-indigo-300">Explainable Workstation Intelligence</div>
+                            <div className="flex justify-between items-center text-xs">
+                                <span className="text-slate-400">Calculated State</span>
+                                <strong className="text-cyan-300">{getEffectiveState(selected)}</strong>
+                            </div>
+                            <div className="flex justify-between items-center text-xs">
+                                <span className="text-slate-400">Safety Decision</span>
+                                <strong className="text-emerald-300">{selected.intelligence?.decision || 'KEEP_ON'}</strong>
+                            </div>
+                            <div className="text-xs">
+                                <span className="text-slate-400">Reason / Explanation:</span>
+                                <div className="text-slate-200 mt-0.5 p-1.5 bg-slate-900/60 rounded border border-slate-800 leading-relaxed">
+                                    {selected.intelligence?.explanation || selected.intelligence?.reason || 'Workstation status active.'}
+                                </div>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2 text-xs pt-1 border-t border-slate-800/60">
+                                <div>
+                                    <span className="text-slate-400">Presence Status:</span>
+                                    <div className="font-medium text-slate-300">{getEffectiveState(selected) === 'OFFLINE' ? 'UNKNOWN' : (selected.intelligence?.presence || 'UNKNOWN')}</div>
+                                </div>
+                                <div>
+                                    <span className="text-slate-400">Workload:</span>
+                                    <div className="font-medium text-slate-300">{getEffectiveState(selected) === 'OFFLINE' ? 'UNKNOWN' : (selected.intelligence?.workload_status || 'UNKNOWN')}</div>
+                                </div>
+                                <div>
+                                    <span className="text-slate-400">Confidence Score:</span>
+                                    <div className="font-medium text-slate-400">Unavailable (not fabricated)</div>
+                                </div>
+                                <div>
+                                    <span className="text-slate-400">Missing / Unverified:</span>
+                                    <div className="font-medium text-slate-400">{selected.intelligence?.missing_signals?.length ? selected.intelligence.missing_signals.join(', ') : 'None'}</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="rounded-lg bg-slate-800/60 p-3 space-y-2">
+                            <div className="text-xs font-bold uppercase tracking-wider text-slate-400">Live Hardware Metrics</div>
+                            <div className="flex justify-between items-center">
+                                <span>CPU Usage</span>
+                                <strong className="text-cyan-400">{selected.telemetry?.cpu_percent != null ? (isTelemetryStale(selected) ? `${selected.telemetry.cpu_percent}% (stale)` : `${selected.telemetry.cpu_percent}%`) : 'Unavailable'}</strong>
+                            </div>
+                            <div className="flex justify-between items-center">
+                                <span>RAM Usage</span>
+                                <strong className="text-blue-400">{selected.telemetry?.memory_percent != null ? (isTelemetryStale(selected) ? `${selected.telemetry.memory_percent}% (stale)` : `${selected.telemetry.memory_percent}%`) : 'Unavailable'}</strong>
+                            </div>
+                            <div className="flex justify-between items-center">
+                                <span>Disk Usage</span>
+                                <strong className="text-indigo-400">{selected.telemetry?.disk_percent != null ? (isTelemetryStale(selected) ? `${selected.telemetry.disk_percent}% (stale)` : `${selected.telemetry.disk_percent}%`) : 'Unavailable'}</strong>
+                            </div>
+                            <div className="flex justify-between items-center">
+                                <span>User Idle Time</span>
+                                <strong className="text-amber-400">{getEffectiveState(selected) === 'OFFLINE' ? 'Unavailable' : formatIdleSeconds(selected.activity?.idle_seconds)}</strong>
+                            </div>
+                            <div className="flex justify-between items-center">
+                                <span>System Uptime</span>
+                                <strong className="text-slate-200">{selected.telemetry?.uptime_seconds != null ? `${(selected.telemetry.uptime_seconds / 3600).toFixed(1)} hours` : 'Unavailable'}</strong>
+                            </div>
+                        </div>
+                    </div>
+
+                    <button type="button" className="empty-action-btn mt-5 w-full" onClick={() => setSelected(null)}>Close</button>
+                </div>
+            </div>
+        )}
+    </div>;
 }

@@ -25,6 +25,10 @@ class MockWebSocket {
     this.onclose?.();
   }
 
+  send(data: string) {
+    // mock send implementation
+  }
+
   simulateOpen() {
     this.readyState = WebSocket.OPEN;
     this.onopen?.();

@@ -1,26 +1,864 @@
-import { useMemo, useState, type ReactNode } from 'react';
-import { AlertTriangle, Bell, CalendarClock, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Download, Eye, Filter, Gauge, Info, MemoryStick, MonitorSmartphone, MoreHorizontal, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, UserRound, X, Zap } from 'lucide-react';
-import { Area, AreaChart, CartesianGrid, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Eye,
+  Gauge,
+  Info,
+  MemoryStick,
+  MonitorSmartphone,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  UserRound,
+  X,
+  Zap,
+} from 'lucide-react';
+import { ApiClient } from '../services/api';
+import { useWebSocket } from '../hooks/useWebSocket';
+import type { Alert, AlertCategory, AlertSeverity, AlertStatus, AlertSummary, Lab } from '../types/models';
+import type { WSEvent } from '../types/events';
 
-type Severity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'; type AlertStatus = 'OPEN' | 'ACKNOWLEDGED' | 'INVESTIGATING' | 'RESOLVED' | 'DISMISSED'; type AlertCategory = 'Security' | 'Workstation' | 'Resource Usage' | 'Energy' | 'Presence' | 'Policy' | 'System' | 'Schedule';
-interface Alert { id: string; title: string; description: string; severity: Severity; category: AlertCategory; status: AlertStatus; workstation: string; lab: string; time: string; timestamp: string; source: string; aiAssessment: string; systemDecision: string; }
-const LABS = ['All Laboratories', 'AI/ML Laboratory', 'Data Science Lab', 'Computer Lab 1', 'Computer Lab 2', 'Networking Lab']; const SEVERITIES = ['All Severity', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW']; const STATUSES = ['All Status', 'OPEN', 'ACKNOWLEDGED', 'INVESTIGATING', 'RESOLVED', 'DISMISSED'];
-const ALERTS: Alert[] = [
-    { id: 'ALR-2025-0047', title: 'Unauthorized Access Attempt', description: 'Multiple unauthorized administrator access attempts were detected on PC-007.', severity: 'CRITICAL', category: 'Security', status: 'OPEN', workstation: 'PC-007', lab: 'Data Science Lab', time: '10:25 AM', timestamp: '10:25:12 AM', source: 'Security Agent', aiAssessment: 'Potential unauthorized access event.', systemDecision: 'ACCESS BLOCKED' },
-    { id: 'ALR-2025-0046', title: 'High CPU Usage', description: 'CPU utilization exceeded the configured 90% threshold.', severity: 'HIGH', category: 'Resource Usage', status: 'OPEN', workstation: 'PC-023', lab: 'AI/ML Laboratory', time: '09:58 AM', timestamp: '09:58:03 AM', source: 'PC Agent', aiAssessment: 'Heavy computational workload detected.', systemDecision: 'MONITORING' },
-    { id: 'ALR-2025-0045', title: 'Workstation Offline', description: 'Workstation stopped reporting telemetry and heartbeat signals.', severity: 'HIGH', category: 'Workstation', status: 'INVESTIGATING', workstation: 'PC-015', lab: 'Computer Lab 2', time: '09:30 AM', timestamp: '09:30:47 AM', source: 'Heartbeat Monitor', aiAssessment: 'Likely unexpected shutdown or network disconnection.', systemDecision: 'ALERT RAISED' },
-    { id: 'ALR-2025-0044', title: 'High Memory Usage', description: 'RAM utilization exceeded the configured policy threshold.', severity: 'MEDIUM', category: 'Resource Usage', status: 'OPEN', workstation: 'PC-012', lab: 'AI/ML Laboratory', time: '09:15 AM', timestamp: '09:15:29 AM', source: 'Resource Monitor', aiAssessment: 'Memory pressure from active data processing.', systemDecision: 'MONITORING' },
-    { id: 'ALR-2025-0043', title: 'Prolonged Idle Detected', description: 'Workstation idle for 48 minutes with no presence detected.', severity: 'MEDIUM', category: 'Presence', status: 'ACKNOWLEDGED', workstation: 'PC-009', lab: 'Computer Lab 1', time: '09:02 AM', timestamp: '09:02:14 AM', source: 'IoT Sensor', aiAssessment: 'No occupant detected. Idle shutdown candidate.', systemDecision: 'SHUTDOWN CANDIDATE' },
-    { id: 'ALR-2025-0042', title: 'Scheduled Shutdown', description: 'Energy optimization policy triggered scheduled shutdown of PC-005.', severity: 'LOW', category: 'Schedule', status: 'RESOLVED', workstation: 'PC-005', lab: 'Networking Lab', time: '08:45 AM', timestamp: '08:45:00 AM', source: 'Policy Engine', aiAssessment: 'Routine scheduled action. No anomaly detected.', systemDecision: 'SHUTDOWN COMPLETED' },
-];
-const categoryIcons: Record<AlertCategory, ReactNode> = { Security: <ShieldAlert size={14} />, Workstation: <MonitorSmartphone size={14} />, 'Resource Usage': <Gauge size={14} />, Energy: <Zap size={14} />, Presence: <UserRound size={14} />, Policy: <ShieldCheck size={14} />, System: <SlidersHorizontal size={14} />, Schedule: <CalendarClock size={14} /> }; const severityIcons: Record<Severity, ReactNode> = { CRITICAL: <ShieldAlert size={18} />, HIGH: <AlertTriangle size={18} />, MEDIUM: <MemoryStick size={18} />, LOW: <Info size={18} /> };
-const trend = [{ time: '12 AM', total: 1, critical: 0 }, { time: '4 AM', total: 3, critical: 0 }, { time: '8 AM', total: 12, critical: 1 }, { time: '12 PM', total: 24, critical: 2 }, { time: '4 PM', total: 34, critical: 2 }, { time: '8 PM', total: 42, critical: 3 }, { time: '12 AM', total: 47, critical: 3 }];
-function SelectControl({ value, options, onChange }: { value: string; options: string[]; onChange: (value: string) => void }) { return <label className="alerts-control-select"><select value={value} onChange={(event) => onChange(event.target.value)}>{options.map((option) => <option key={option}>{option}</option>)}</select><ChevronDown size={14} /></label>; }
-function Badge({ children, className = '' }: { children: ReactNode; className?: string }) { return <span className={`alerts-badge ${className}`}>{children}</span>; }
-function AlertRow({ alert, onSelect }: { alert: Alert; onSelect: (alert: Alert) => void }) { return <article className={`alert-command-row alert-command-row--${alert.severity.toLowerCase()}`}><div className="alert-command-icon">{severityIcons[alert.severity]}</div><div className="alert-command-body"><div className="alert-command-title"><div><strong>{alert.title}</strong><span className="alert-category">{categoryIcons[alert.category]} {alert.category}</span></div><time>{alert.time}</time></div><div className="alert-context">{alert.workstation}<i />{alert.lab}</div><p>{alert.description}</p><div className="alert-command-footer"><Badge className={`severity-${alert.severity.toLowerCase()}`}>{alert.severity}</Badge><Badge className={`status-${alert.status.toLowerCase()}`}><i />{alert.status}</Badge><button type="button" onClick={() => onSelect(alert)}><Eye size={13} /> View Details</button></div></div><button type="button" className="alert-more" aria-label={`More actions for ${alert.id}`}><MoreHorizontal size={18} /></button></article>; }
-function AlertStats() { const stats = [{ label: 'Total Alerts', value: '47', detail: 'Today', icon: <Bell size={18} />, tone: 'blue' }, { label: 'Critical', value: '3', detail: 'Requires immediate attention', icon: <ShieldAlert size={18} />, tone: 'critical' }, { label: 'High', value: '8', detail: 'Requires attention', icon: <AlertTriangle size={18} />, tone: 'high' }, { label: 'Medium', value: '21', detail: 'Monitoring required', icon: <Gauge size={18} />, tone: 'medium' }, { label: 'Low', value: '15', detail: 'Informational', icon: <Info size={18} />, tone: 'low' }, { label: 'Resolved Today', value: '32', detail: '68% resolution rate', icon: <CheckCircle2 size={18} />, tone: 'resolved' }]; return <div className="alerts-stat-grid">{stats.map((stat) => <div className={`alerts-stat-card alerts-stat-card--${stat.tone}`} key={stat.label}><div><span>{stat.label}</span><i>{stat.icon}</i></div><strong>{stat.value}</strong><small>{stat.detail}</small></div>)}</div>; }
-function AlertInsights({ onSelect }: { onSelect: (alert: Alert) => void }) { const sources = [['PC-023', 8], ['PC-007', 6], ['PC-012', 5], ['PC-015', 4], ['PC-005', 3]]; return <aside className="alerts-insights"><section className="alerts-panel"><div className="alerts-panel-heading"><h2>Alert Distribution</h2><p>Today's severity mix</p></div><div className="alerts-donut"><div><strong>47</strong><span>Total Alerts</span></div></div><div className="alerts-legend">{[['Critical', 3, 'critical'], ['High', 8, 'high'], ['Medium', 21, 'medium'], ['Low', 15, 'low']].map(([label, value, tone]) => <div key={String(label)}><i className={`dot-${tone}`} /><span>{label}</span><b>{value}</b><small>{(Number(value) / 47 * 100).toFixed(1)}%</small></div>)}</div></section><section className="alerts-panel"><div className="alerts-panel-heading"><h2>Alert Trend</h2><p>Hourly activity across the last 24 hours</p></div><div className="alerts-trend-chart"><ResponsiveContainer width="100%" height="100%"><AreaChart data={trend}><defs><linearGradient id="alertsTrend" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#60a5fa" stopOpacity={.32} /><stop offset="100%" stopColor="#60a5fa" stopOpacity={.02} /></linearGradient></defs><CartesianGrid stroke="#1b3347" strokeDasharray="3 5" vertical={false} /><XAxis dataKey="time" tick={{ fill: '#8195a8', fontSize: 9 }} axisLine={false} tickLine={false} /><YAxis tick={{ fill: '#8195a8', fontSize: 9 }} axisLine={false} tickLine={false} /><Tooltip /><Area dataKey="total" name="Total Alerts" stroke="#60a5fa" fill="url(#alertsTrend)" strokeWidth={2.5} /><Line dataKey="critical" name="Critical Events" stroke="#f87171" strokeWidth={2} dot={{ r: 3 }} /></AreaChart></ResponsiveContainer></div></section><section className="alerts-panel"><div className="alerts-panel-heading"><h2>Top Alert Sources</h2><p>Most active workstations</p></div><div className="alert-sources">{sources.map(([source, value]) => <div key={String(source)}><div><strong>{source}</strong><span>{value} alerts</span></div><div className="source-bar"><span style={{ width: `${Number(value) / 8 * 100}%` }} /></div></div>)}</div></section><section className="alerts-panel monitoring-status-panel"><div className="alerts-panel-heading"><h2>Alert Monitoring Status</h2></div>{[['Alert Engine', 'Online'], ['PC Agents', '120/120 Connected'], ['Security Monitor', 'Online'], ['IoT Gateway', 'Online']].map(([label, value]) => <div key={label}><i /> <span>{label}</span><b>{value}</b></div>)}</section><section className="alerts-panel critical-attention"><div className="alerts-panel-heading"><h2>Critical Attention Required</h2><p>Unresolved priority events</p></div>{ALERTS.filter((alert) => alert.severity === 'CRITICAL' || alert.severity === 'HIGH').slice(0, 3).map((alert) => <button type="button" key={alert.id} onClick={() => onSelect(alert)}><span className={`attention-dot attention-${alert.severity.toLowerCase()}`} /> <span><strong>{alert.title}</strong><small>{alert.workstation} · {alert.lab}</small></span><ChevronRight size={14} /></button>)}</section></aside>; }
-function Timeline() { return <section className="alerts-panel timeline-panel"><div className="alerts-panel-heading"><h2>Alert Activity Timeline</h2><p>Most recent event history</p></div><div className="alert-timeline">{ALERTS.slice(0, 5).map((alert) => <div key={alert.id}><span className={`timeline-dot timeline-${alert.severity.toLowerCase()}`}>{severityIcons[alert.severity]}</span><span><time>{alert.time}</time><strong>{alert.title}</strong><small>{alert.workstation} · {alert.lab}</small></span></div>)}</div></section>; }
-function AlertDrawer({ alert, onClose }: { alert: Alert; onClose: () => void }) { return <div className="alert-drawer-backdrop" onClick={onClose}><aside className="alert-drawer" onClick={(event) => event.stopPropagation()}><button type="button" className="alert-drawer-close" onClick={onClose}><X size={18} /></button><div className="policy-eyebrow">Alert Details</div><h2>{alert.title}</h2><p className="alert-drawer-description">{alert.description}</p><div className="drawer-badge-row"><Badge className={`severity-${alert.severity.toLowerCase()}`}>{alert.severity}</Badge><Badge className={`status-${alert.status.toLowerCase()}`}><i />{alert.status}</Badge></div><div className="alert-detail-grid">{[['Alert ID', alert.id], ['Workstation', alert.workstation], ['Laboratory', alert.lab], ['Detected', alert.timestamp], ['Category', alert.category], ['Detection Source', alert.source]].map(([label, value]) => <div key={label}><span>{label}</span><b>{value}</b></div>)}</div><div className="alert-assessment"><span>AI Assessment</span><p>{alert.aiAssessment}</p><span>System Decision</span><b>{alert.systemDecision}</b><small>Decision Authority: Security Policy Engine</small></div><div className="alert-drawer-actions"><button type="button">Investigate Alert</button><button type="button">Send Message</button><button type="button">Mark Resolved</button></div></aside></div>; }
+const categoryIcons: Record<string, ReactNode> = {
+  Security: <ShieldAlert size={14} aria-hidden="true" />,
+  Workstation: <MonitorSmartphone size={14} aria-hidden="true" />,
+  'Resource Usage': <Gauge size={14} aria-hidden="true" />,
+  Energy: <Zap size={14} aria-hidden="true" />,
+  Presence: <UserRound size={14} aria-hidden="true" />,
+  Policy: <ShieldCheck size={14} aria-hidden="true" />,
+  System: <SlidersHorizontal size={14} aria-hidden="true" />,
+  Schedule: <Clock size={14} aria-hidden="true" />,
+};
 
-export default function AlertsPage() { const [lab, setLab] = useState(LABS[0]); const [severity, setSeverity] = useState(SEVERITIES[0]); const [status, setStatus] = useState(STATUSES[0]); const [search, setSearch] = useState(''); const [tab, setTab] = useState('All'); const [selected, setSelected] = useState<Alert | null>(null); const filtered = useMemo(() => ALERTS.filter((alert) => `${alert.title} ${alert.workstation} ${alert.lab} ${alert.category} ${alert.description}`.toLowerCase().includes(search.toLowerCase()) && (lab === LABS[0] || alert.lab === lab) && (severity === SEVERITIES[0] || alert.severity === severity) && (status === STATUSES[0] || alert.status === status) && (tab === 'All' || (tab === 'Resolved' ? alert.status === 'RESOLVED' : alert.severity === tab.toUpperCase()))), [lab, search, severity, status, tab]); return <div className="alerts-command-page"><div className="alerts-command-header"><div><div className="policy-eyebrow"><span /> Live alert stream · Demo Data</div><h1>Alerts</h1><p>Monitor, investigate and manage laboratory security, workstation and system alerts in real-time.</p></div><div className="alerts-command-actions"><span className="alerts-live-state"><i /> Live</span><button type="button"><CheckCircle2 size={14} /> Mark All as Read</button><button type="button" className="alerts-export"><Download size={14} /> Export Report</button></div></div><div className="alerts-filter-bar"><SelectControl value={lab} options={LABS} onChange={setLab} /><SelectControl value={severity} options={SEVERITIES} onChange={setSeverity} /><SelectControl value={status} options={STATUSES} onChange={setStatus} /><div className="alerts-search-field"><Search size={15} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search alerts..." /></div><button type="button"><Filter size={14} /> Filter</button><span>DEMO DATA</span></div><AlertStats /><div className="alerts-command-grid"><section className="alerts-panel recent-alerts-panel"><div className="alerts-panel-heading"><div><h2>Recent Alerts</h2><p>Real-time laboratory monitoring events</p></div><span>{filtered.length} events</span></div><div className="alert-tabs">{['All', 'Critical', 'High', 'Medium', 'Low', 'Resolved'].map((item) => <button type="button" className={tab === item ? 'active' : ''} key={item} onClick={() => setTab(item)}>{item}</button>)}</div><div className="alert-command-list">{filtered.map((alert) => <AlertRow key={alert.id} alert={alert} onSelect={setSelected} />)}</div><div className="alerts-pagination"><span>Showing <b>{filtered.length}</b> of <b>47</b> alerts</span><div><button type="button"><ChevronLeft size={15} /></button><button type="button" className="active">1</button><button type="button">2</button><button type="button">3</button><button type="button"><ChevronRight size={15} /></button></div></div></section><AlertInsights onSelect={setSelected} /></div><Timeline />{selected && <AlertDrawer alert={selected} onClose={() => setSelected(null)} />}</div>; }
+const severityIcons: Record<string, ReactNode> = {
+  CRITICAL: <ShieldAlert size={18} aria-hidden="true" />,
+  HIGH: <AlertTriangle size={18} aria-hidden="true" />,
+  WARNING: <AlertTriangle size={18} aria-hidden="true" />,
+  MEDIUM: <MemoryStick size={18} aria-hidden="true" />,
+  LOW: <Info size={18} aria-hidden="true" />,
+  INFO: <Info size={18} aria-hidden="true" />,
+};
+
+function formatAlertTime(dateString: string): string {
+  try {
+    const d = new Date(dateString);
+    if (isNaN(d.getTime())) return dateString;
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return dateString;
+  }
+}
+
+function formatAlertDate(dateString: string): string {
+  try {
+    const d = new Date(dateString);
+    if (isNaN(d.getTime())) return dateString;
+    return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return dateString;
+  }
+}
+
+function Badge({ children, className = '' }: { children: ReactNode; className?: string }) {
+  return <span className={`alerts-badge ${className}`}>{children}</span>;
+}
+
+function SelectControl({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+}: {
+  value: string;
+  options: string[];
+  onChange: (value: string) => void;
+  ariaLabel: string;
+}) {
+  return (
+    <label className="alerts-control-select">
+      <select value={value} onChange={(e) => onChange(e.target.value)} aria-label={ariaLabel}>
+        {options.map((opt) => (
+          <option key={opt} value={opt}>
+            {opt}
+          </option>
+        ))}
+      </select>
+      <ChevronDown size={14} aria-hidden="true" />
+    </label>
+  );
+}
+
+interface AlertRowProps {
+  alert: Alert;
+  onSelect: (alert: Alert) => void;
+  onAcknowledge: (alert: Alert) => void;
+  onResolve: (alert: Alert) => void;
+  actionInProgress: string | null;
+}
+
+function AlertRow({ alert, onSelect, onAcknowledge, onResolve, actionInProgress }: AlertRowProps) {
+  const isPending = actionInProgress === alert.alert_id;
+  const severityClass = alert.severity.toLowerCase();
+  const icon = severityIcons[alert.severity.toUpperCase()] || <Info size={18} aria-hidden="true" />;
+  const catIcon = categoryIcons[alert.category] || <SlidersHorizontal size={14} aria-hidden="true" />;
+
+  return (
+    <article className={`alert-command-row alert-command-row--${severityClass}`} data-testid={`alert-row-${alert.alert_id}`}>
+      <div className="alert-command-icon">{icon}</div>
+      <div className="alert-command-body">
+        <div className="alert-command-title">
+          <div>
+            <strong>{alert.title}</strong>
+            <span className="alert-category">
+              {catIcon} {alert.category}
+            </span>
+          </div>
+          <time dateTime={alert.created_at}>{formatAlertTime(alert.created_at)}</time>
+        </div>
+        <div className="alert-context">
+          <span>{alert.pc_number || alert.device_id || 'System Wide'}</span>
+          <i />
+          <span>{alert.lab_name || alert.lab_id || 'General'}</span>
+        </div>
+        <p>{alert.description}</p>
+        <div className="alert-command-footer">
+          <Badge className={`severity-${severityClass}`}>
+            {icon}
+            <span className="sr-only">Severity: </span>
+            {alert.severity}
+          </Badge>
+          <Badge className={`status-${alert.status.toLowerCase()}`}>
+            <i />
+            <span className="sr-only">Status: </span>
+            {alert.status}
+          </Badge>
+          <button
+            type="button"
+            onClick={() => onSelect(alert)}
+            className="alert-action-view"
+            aria-label={`View details for ${alert.title}`}
+          >
+            <Eye size={13} aria-hidden="true" /> View Details
+          </button>
+          {alert.status === 'OPEN' && (
+            <button
+              type="button"
+              onClick={() => onAcknowledge(alert)}
+              disabled={isPending}
+              className="alert-action-ack"
+              aria-label={`Acknowledge ${alert.title}`}
+            >
+              <Clock size={13} aria-hidden="true" />
+              {isPending ? 'Updating...' : 'Acknowledge'}
+            </button>
+          )}
+          {alert.status !== 'RESOLVED' && (
+            <button
+              type="button"
+              onClick={() => onResolve(alert)}
+              disabled={isPending}
+              className="alert-action-resolve"
+              aria-label={`Resolve ${alert.title}`}
+            >
+              <CheckCircle2 size={13} aria-hidden="true" />
+              {isPending ? 'Resolving...' : 'Resolve'}
+            </button>
+          )}
+        </div>
+      </div>
+    </article>
+  );
+}
+
+interface AlertDrawerProps {
+  alert: Alert;
+  onClose: () => void;
+  onAcknowledge: (alert: Alert) => void;
+  onResolve: (alert: Alert) => void;
+  actionInProgress: string | null;
+}
+
+function AlertDrawer({ alert, onClose, onAcknowledge, onResolve, actionInProgress }: AlertDrawerProps) {
+  const isPending = actionInProgress === alert.alert_id;
+  const severityClass = alert.severity.toLowerCase();
+
+  return (
+    <div className="alert-drawer-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="Alert Details">
+      <aside className="alert-drawer" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className="alert-drawer-close" onClick={onClose} aria-label="Close details">
+          <X size={18} aria-hidden="true" />
+        </button>
+        <div className="policy-eyebrow">Alert Investigation</div>
+        <h2>{alert.title}</h2>
+        <p className="alert-drawer-description">{alert.description}</p>
+        <div className="drawer-badge-row">
+          <Badge className={`severity-${severityClass}`}>{alert.severity}</Badge>
+          <Badge className={`status-${alert.status.toLowerCase()}`}>
+            <i />
+            {alert.status}
+          </Badge>
+        </div>
+        <div className="alert-detail-grid">
+          <div>
+            <span>Alert ID</span>
+            <b>{alert.alert_id}</b>
+          </div>
+          <div>
+            <span>Workstation</span>
+            <b>{alert.pc_number || alert.device_id || 'System'}</b>
+          </div>
+          <div>
+            <span>Laboratory</span>
+            <b>{alert.lab_name || alert.lab_id || 'All'}</b>
+          </div>
+          <div>
+            <span>Detected At</span>
+            <b>{formatAlertDate(alert.created_at)}</b>
+          </div>
+          <div>
+            <span>Category</span>
+            <b>{alert.category}</b>
+          </div>
+          <div>
+            <span>Detection Source</span>
+            <b>{alert.source}</b>
+          </div>
+          {alert.acknowledged_by && (
+            <div>
+              <span>Acknowledged By</span>
+              <b>
+                {alert.acknowledged_by} ({alert.acknowledged_at ? formatAlertDate(alert.acknowledged_at) : ''})
+              </b>
+            </div>
+          )}
+          {alert.resolved_by && (
+            <div>
+              <span>Resolved By</span>
+              <b>
+                {alert.resolved_by} ({alert.resolved_at ? formatAlertDate(alert.resolved_at) : ''})
+              </b>
+            </div>
+          )}
+        </div>
+        {(alert.ai_assessment || alert.aiAssessment) && (
+          <div className="alert-assessment">
+            <span>AI Assessment</span>
+            <p>{alert.ai_assessment || alert.aiAssessment}</p>
+            {(alert.system_decision || alert.systemDecision) && (
+              <>
+                <span>System Decision</span>
+                <b>{alert.system_decision || alert.systemDecision}</b>
+              </>
+            )}
+            <small>Authority: Security & Workstation Policy Engine</small>
+          </div>
+        )}
+        <div className="alert-drawer-actions">
+          {alert.status === 'OPEN' && (
+            <button
+              type="button"
+              onClick={() => onAcknowledge(alert)}
+              disabled={isPending}
+              className="drawer-btn-ack"
+            >
+              <Clock size={14} aria-hidden="true" />
+              {isPending ? 'Updating...' : 'Acknowledge Alert'}
+            </button>
+          )}
+          {alert.status !== 'RESOLVED' && (
+            <button
+              type="button"
+              onClick={() => onResolve(alert)}
+              disabled={isPending}
+              className="drawer-btn-resolve"
+            >
+              <CheckCircle2 size={14} aria-hidden="true" />
+              {isPending ? 'Updating...' : 'Mark Resolved'}
+            </button>
+          )}
+          <button type="button" onClick={onClose} className="drawer-btn-close">
+            Dismiss Details
+          </button>
+        </div>
+      </aside>
+    </div>
+  );
+}
+
+export default function AlertsPage() {
+  const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [summary, setSummary] = useState<AlertSummary>({
+    critical_count: 0,
+    warning_count: 0,
+    info_count: 0,
+    unresolved_count: 0,
+    total_count: 0,
+  });
+  const [labs, setLabs] = useState<Lab[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionInProgress, setActionInProgress] = useState<string | null>(null);
+  const [lastSync, setLastSync] = useState<Date | null>(null);
+
+  // Filters
+  const [selectedLab, setSelectedLab] = useState('All Laboratories');
+  const [selectedSeverity, setSelectedSeverity] = useState('All Severity');
+  const [selectedStatus, setSelectedStatus] = useState('All Status');
+  const [search, setSearch] = useState('');
+  const [activeTab, setActiveTab] = useState('All');
+  const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
+
+  // Pagination
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 15;
+
+  const loadAlerts = useCallback(async (isBackground = false) => {
+    if (!isBackground) setLoading(true);
+    setError(null);
+    try {
+      const [alertsRes, labsRes] = await Promise.all([
+        ApiClient.getAlerts(),
+        ApiClient.getLabs().catch(() => [] as Lab[]),
+      ]);
+      setAlerts(alertsRes.alerts);
+      setSummary(alertsRes.summary);
+      if (labsRes.length > 0) {
+        setLabs(labsRes);
+      }
+      setLastSync(new Date());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load laboratory alerts from server.');
+    } finally {
+      if (!isBackground) setLoading(false);
+    }
+  }, []);
+
+  // Handle incoming real-time events
+  const handleWSEvent = useCallback((event: WSEvent) => {
+    if (event.type === 'alert.created' && event.data) {
+      const newAlert = event.data as Alert;
+      setAlerts((current) => {
+        // Prevent duplicate events
+        if (current.some((a) => a.alert_id === newAlert.alert_id)) {
+          return current;
+        }
+        return [newAlert, ...current];
+      });
+      setSummary((prev) => {
+        const isCritical = newAlert.severity.toUpperCase() === 'CRITICAL';
+        const isWarning = ['WARNING', 'HIGH'].includes(newAlert.severity.toUpperCase());
+        const isInfo = ['INFO', 'LOW'].includes(newAlert.severity.toUpperCase());
+        return {
+          ...prev,
+          critical_count: isCritical ? prev.critical_count + 1 : prev.critical_count,
+          warning_count: isWarning ? prev.warning_count + 1 : prev.warning_count,
+          info_count: isInfo ? prev.info_count + 1 : prev.info_count,
+          unresolved_count: prev.unresolved_count + 1,
+          total_count: prev.total_count + 1,
+        };
+      });
+      setLastSync(new Date());
+    } else if (event.type === 'alert.updated' && event.data) {
+      const updatedAlert = event.data as Alert;
+      setAlerts((current) =>
+        current.map((a) => (a.alert_id === updatedAlert.alert_id ? updatedAlert : a))
+      );
+      setSelectedAlert((current) =>
+        current && current.alert_id === updatedAlert.alert_id ? updatedAlert : current
+      );
+      // Recalculate summary totals accurately
+      setAlerts((freshAlerts) => {
+        const openOrAck = freshAlerts.filter((a) => ['OPEN', 'ACKNOWLEDGED'].includes(a.status.toUpperCase()));
+        setSummary({
+          critical_count: openOrAck.filter((a) => a.severity.toUpperCase() === 'CRITICAL').length,
+          warning_count: openOrAck.filter((a) => ['WARNING', 'HIGH'].includes(a.severity.toUpperCase())).length,
+          info_count: openOrAck.filter((a) => ['INFO', 'LOW'].includes(a.severity.toUpperCase())).length,
+          unresolved_count: openOrAck.length,
+          total_count: freshAlerts.length,
+        });
+        return freshAlerts;
+      });
+      setLastSync(new Date());
+    }
+  }, []);
+
+  const { connectionStatus } = useWebSocket(handleWSEvent);
+  const prevConnectionStatus = useRef(connectionStatus);
+
+  // Re-synchronize snapshot upon reconnect
+  useEffect(() => {
+    if (prevConnectionStatus.current !== 'LIVE' && connectionStatus === 'LIVE') {
+      void loadAlerts(true);
+    }
+    prevConnectionStatus.current = connectionStatus;
+  }, [connectionStatus, loadAlerts]);
+
+  // Initial load
+  useEffect(() => {
+    void loadAlerts();
+  }, [loadAlerts]);
+
+  // Acknowledge handler
+  const handleAcknowledge = async (alert: Alert) => {
+    setActionError(null);
+    setActionInProgress(alert.alert_id);
+    try {
+      const updated = await ApiClient.acknowledgeAlert(alert.alert_id);
+      setAlerts((prev) => prev.map((a) => (a.alert_id === updated.alert_id ? updated : a)));
+      if (selectedAlert?.alert_id === alert.alert_id) {
+        setSelectedAlert(updated);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to acknowledge alert.');
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  // Resolve handler
+  const handleResolve = async (alert: Alert) => {
+    setActionError(null);
+    setActionInProgress(alert.alert_id);
+    try {
+      const updated = await ApiClient.resolveAlert(alert.alert_id);
+      setAlerts((prev) => prev.map((a) => (a.alert_id === updated.alert_id ? updated : a)));
+      if (selectedAlert?.alert_id === alert.alert_id) {
+        setSelectedAlert(updated);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to resolve alert.');
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  // Lab options for dropdown
+  const labOptions = useMemo(() => {
+    const list = ['All Laboratories'];
+    labs.forEach((l) => {
+      if (!list.includes(l.name)) list.push(l.name);
+    });
+    // Also include any lab names found in current alerts
+    alerts.forEach((a) => {
+      if (a.lab_name && !list.includes(a.lab_name)) list.push(a.lab_name);
+    });
+    return list;
+  }, [labs, alerts]);
+
+  // Filtered alerts
+  const filteredAlerts = useMemo(() => {
+    return alerts.filter((alert) => {
+      const matchesSearch =
+        !search ||
+        `${alert.title} ${alert.description} ${alert.pc_number || ''} ${alert.device_id || ''} ${alert.lab_name || ''} ${alert.category}`
+          .toLowerCase()
+          .includes(search.toLowerCase());
+
+      const matchesLab =
+        selectedLab === 'All Laboratories' ||
+        alert.lab_name === selectedLab ||
+        alert.lab_id === selectedLab;
+
+      const matchesSeverity =
+        selectedSeverity === 'All Severity' ||
+        alert.severity.toUpperCase() === selectedSeverity.toUpperCase();
+
+      const matchesStatus =
+        selectedStatus === 'All Status' ||
+        alert.status.toUpperCase() === selectedStatus.toUpperCase();
+
+      let matchesTab = true;
+      if (activeTab === 'Critical') {
+        matchesTab = alert.severity.toUpperCase() === 'CRITICAL';
+      } else if (activeTab === 'Warning') {
+        matchesTab = ['WARNING', 'HIGH'].includes(alert.severity.toUpperCase());
+      } else if (activeTab === 'Info') {
+        matchesTab = ['INFO', 'LOW'].includes(alert.severity.toUpperCase());
+      } else if (activeTab === 'Resolved') {
+        matchesTab = alert.status.toUpperCase() === 'RESOLVED';
+      }
+
+      return matchesSearch && matchesLab && matchesSeverity && matchesStatus && matchesTab;
+    });
+  }, [alerts, search, selectedLab, selectedSeverity, selectedStatus, activeTab]);
+
+  // Paginated alerts
+  const totalPages = Math.max(1, Math.ceil(filteredAlerts.length / pageSize));
+  const paginatedAlerts = useMemo(() => {
+    const start = (currentPage - 1) * pageSize;
+    return filteredAlerts.slice(start, start + pageSize);
+  }, [filteredAlerts, currentPage, pageSize]);
+
+  return (
+    <div className="alerts-command-page">
+      {/* Header */}
+      <div className="alerts-command-header">
+        <div>
+          <div className="policy-eyebrow">
+            <span /> Real-Time Laboratory Alert Center
+          </div>
+          <h1>System Alerts</h1>
+          <p>Real-time security incidents, workstation thresholds, and system health alerts.</p>
+        </div>
+        <div className="alerts-command-actions">
+          {connectionStatus === 'LIVE' ? (
+            <span className="alerts-live-state" aria-live="polite">
+              <i aria-hidden="true" /> Live
+            </span>
+          ) : connectionStatus === 'CONNECTING' || connectionStatus === 'RECONNECTING' ? (
+            <span className="alerts-live-state alerts-live-state--reconnecting" aria-live="polite">
+              <i aria-hidden="true" /> Reconnecting...
+            </span>
+          ) : (
+            <span className="alerts-live-state alerts-live-state--offline" aria-live="polite">
+              <i aria-hidden="true" /> Disconnected
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void loadAlerts()}
+            disabled={loading}
+            aria-label="Refresh alerts data"
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* Disconnection / Stale Data Banner */}
+      {connectionStatus !== 'LIVE' && (
+        <div
+          role="status"
+          style={{
+            margin: '14px 0',
+            padding: '10px 16px',
+            borderRadius: '8px',
+            background: 'rgba(239, 68, 68, 0.15)',
+            border: '1px solid rgba(239, 68, 68, 0.35)',
+            color: '#fca5a5',
+            fontSize: '12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span>
+              Real-time WebSocket stream is {connectionStatus.toLowerCase()}. Showing snapshot from{' '}
+              {lastSync ? formatAlertTime(lastSync.toISOString()) : 'cache'}.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadAlerts()}
+            style={{
+              background: 'transparent',
+              border: '1px solid #fca5a5',
+              borderRadius: '4px',
+              color: '#fca5a5',
+              padding: '2px 8px',
+              fontSize: '10px',
+              cursor: 'pointer',
+            }}
+          >
+            Retry Now
+          </button>
+        </div>
+      )}
+
+      {/* Operation error banner */}
+      {actionError && (
+        <div
+          role="alert"
+          style={{
+            margin: '10px 0',
+            padding: '10px 16px',
+            borderRadius: '8px',
+            background: 'rgba(220, 38, 38, 0.2)',
+            border: '1px solid #ef4444',
+            color: '#fecaca',
+            fontSize: '12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}
+        >
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            style={{ background: 'transparent', border: 0, color: '#fecaca', cursor: 'pointer' }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Filter Bar */}
+      <div className="alerts-filter-bar">
+        <SelectControl
+          value={selectedLab}
+          options={labOptions}
+          onChange={(val) => {
+            setSelectedLab(val);
+            setCurrentPage(1);
+          }}
+          ariaLabel="Filter by laboratory"
+        />
+        <SelectControl
+          value={selectedSeverity}
+          options={['All Severity', 'CRITICAL', 'HIGH', 'MEDIUM', 'LOW']}
+          onChange={(val) => {
+            setSelectedSeverity(val);
+            setCurrentPage(1);
+          }}
+          ariaLabel="Filter by severity"
+        />
+        <SelectControl
+          value={selectedStatus}
+          options={['All Status', 'OPEN', 'ACKNOWLEDGED', 'RESOLVED']}
+          onChange={(val) => {
+            setSelectedStatus(val);
+            setCurrentPage(1);
+          }}
+          ariaLabel="Filter by status"
+        />
+        <div className="alerts-search-field">
+          <Search size={15} aria-hidden="true" />
+          <input
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setCurrentPage(1);
+            }}
+            placeholder="Search alerts by workstation, title, or lab..."
+            aria-label="Search alerts"
+          />
+        </div>
+      </div>
+
+      {/* Summary Stat Grid */}
+      <div className="alerts-stat-grid">
+        <div className="alerts-stat-card alerts-stat-card--critical">
+          <div>
+            <span>Critical</span>
+            <i aria-hidden="true">
+              <ShieldAlert size={18} />
+            </i>
+          </div>
+          <strong>{summary.critical_count}</strong>
+          <small>Requires immediate attention</small>
+        </div>
+        <div className="alerts-stat-card alerts-stat-card--high">
+          <div>
+            <span>Warning</span>
+            <i aria-hidden="true">
+              <AlertTriangle size={18} />
+            </i>
+          </div>
+          <strong>{summary.warning_count}</strong>
+          <small>Monitoring required</small>
+        </div>
+        <div className="alerts-stat-card alerts-stat-card--low">
+          <div>
+            <span>Informational</span>
+            <i aria-hidden="true">
+              <Info size={18} />
+            </i>
+          </div>
+          <strong>{summary.info_count}</strong>
+          <small>Standard telemetry notices</small>
+        </div>
+        <div className="alerts-stat-card alerts-stat-card--medium">
+          <div>
+            <span>Unresolved</span>
+            <i aria-hidden="true">
+              <Bell size={18} />
+            </i>
+          </div>
+          <strong>{summary.unresolved_count}</strong>
+          <small>Open or investigating</small>
+        </div>
+        <div className="alerts-stat-card alerts-stat-card--resolved">
+          <div>
+            <span>Total Logged</span>
+            <i aria-hidden="true">
+              <CheckCircle2 size={18} />
+            </i>
+          </div>
+          <strong>{summary.total_count}</strong>
+          <small>
+            {lastSync ? `Updated ${formatAlertTime(lastSync.toISOString())}` : 'Synchronizing...'}
+          </small>
+        </div>
+      </div>
+
+      {/* Content Area */}
+      {loading ? (
+        <div
+          style={{
+            padding: '60px 20px',
+            textAlign: 'center',
+            color: '#94a3b8',
+            fontSize: '14px',
+          }}
+          role="status"
+        >
+          <RefreshCw size={24} className="animate-spin" style={{ margin: '0 auto 12px' }} />
+          <p>Loading real-time laboratory alerts...</p>
+        </div>
+      ) : error ? (
+        <div
+          role="alert"
+          style={{
+            padding: '40px 20px',
+            textAlign: 'center',
+            background: 'rgba(239, 68, 68, 0.1)',
+            border: '1px solid rgba(239, 68, 68, 0.25)',
+            borderRadius: '12px',
+            margin: '20px 0',
+          }}
+        >
+          <AlertTriangle size={28} color="#f87171" style={{ margin: '0 auto 12px' }} />
+          <h3 style={{ color: '#f87171', margin: '0 0 6px' }}>Failed to Load Alerts</h3>
+          <p style={{ color: '#cbd5e1', fontSize: '13px', margin: '0 0 16px' }}>{error}</p>
+          <button
+            type="button"
+            onClick={() => void loadAlerts()}
+            style={{
+              padding: '8px 16px',
+              borderRadius: '6px',
+              background: '#2563eb',
+              color: '#fff',
+              border: 0,
+              fontSize: '12px',
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            Retry Connection
+          </button>
+        </div>
+      ) : (
+        <section className="alerts-panel recent-alerts-panel" style={{ width: '100%' }}>
+          <div className="alerts-panel-heading">
+            <div>
+              <h2>Active Alerts Feed</h2>
+              <p>Real-time laboratory monitoring events</p>
+            </div>
+            <span>{filteredAlerts.length} events matching filter</span>
+          </div>
+
+          {/* Filter Tabs */}
+          <div className="alert-tabs" role="tablist">
+            {['All', 'Critical', 'Warning', 'Info', 'Resolved'].map((item) => (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === item}
+                className={activeTab === item ? 'active' : ''}
+                key={item}
+                onClick={() => {
+                  setActiveTab(item);
+                  setCurrentPage(1);
+                }}
+              >
+                {item}
+              </button>
+            ))}
+          </div>
+
+          {/* Alerts List */}
+          {filteredAlerts.length === 0 ? (
+            <div
+              style={{
+                padding: '48px 20px',
+                textAlign: 'center',
+                color: '#64748b',
+                fontSize: '13px',
+              }}
+            >
+              <CheckCircle2 size={32} style={{ margin: '0 auto 12px', opacity: 0.6 }} />
+              <strong style={{ display: 'block', color: '#94a3b8', fontSize: '14px', marginBottom: '4px' }}>
+                No alerts match the selected criteria.
+              </strong>
+              <span>Adjust your filters or search terms to inspect other laboratory events.</span>
+            </div>
+          ) : (
+            <div className="alert-command-list">
+              {paginatedAlerts.map((alert) => (
+                <AlertRow
+                  key={alert.alert_id}
+                  alert={alert}
+                  onSelect={setSelectedAlert}
+                  onAcknowledge={handleAcknowledge}
+                  onResolve={handleResolve}
+                  actionInProgress={actionInProgress}
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Pagination */}
+          {totalPages > 1 && (
+            <div className="alerts-pagination">
+              <span>
+                Showing <b>{paginatedAlerts.length}</b> of <b>{filteredAlerts.length}</b> alerts
+              </span>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={currentPage === 1}
+                  aria-label="Previous page"
+                >
+                  <ChevronLeft size={15} />
+                </button>
+                {Array.from({ length: totalPages }, (_, i) => i + 1).map((page) => (
+                  <button
+                    type="button"
+                    key={page}
+                    className={page === currentPage ? 'active' : ''}
+                    onClick={() => setCurrentPage(page)}
+                  >
+                    {page}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={currentPage === totalPages}
+                  aria-label="Next page"
+                >
+                  <ChevronRight size={15} />
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Selected Alert Investigation Drawer */}
+      {selectedAlert && (
+        <AlertDrawer
+          alert={selectedAlert}
+          onClose={() => setSelectedAlert(null)}
+          onAcknowledge={handleAcknowledge}
+          onResolve={handleResolve}
+          actionInProgress={actionInProgress}
+        />
+      )}
+    </div>
+  );
+}

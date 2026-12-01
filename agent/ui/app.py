@@ -97,6 +97,10 @@ class SmartLabGuardianUI:
             self._font_btn   = tkfont.Font(size=11, weight="bold")
             self._font_small = tkfont.Font(size=8)
 
+    def _build_ui(self) -> None:
+        """Initial scaffolding hook before service state is connected and rendered."""
+        pass
+
     # ------------------------------------------------------------------
     # Frame factory helpers
     # ------------------------------------------------------------------
@@ -219,18 +223,24 @@ class SmartLabGuardianUI:
 
     def _show_user_active(self) -> None:
         self._clear()
+        self._centre(500, 380)
         self._header(self.root)
         tk.Label(
-            self.root, text="🎓 USER / STUDENT MODE",
+            self.root, text="🎓 USER / STUDENT MODE ACTIVE",
             font=self._font_title, bg=DARK_BG, fg=ACCENT_GREEN,
-        ).pack(pady=10)
+        ).pack(pady=(6, 2))
         tk.Label(
             self.root,
-            text="This device is operating in student mode.\n"
-                 "SmartLab Guardian is monitoring approved activities.",
-            font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT, justify="center",
-        ).pack(pady=6)
-        self._btn(self.root, "Close", self.root.destroy, ACCENT_BLUE, BTN_HOVER_U)
+            text="This workstation is currently being monitored by SmartLab Guardian.\n\n"
+                 "Monitored categories include:\n"
+                 "• Application Activity\n"
+                 "• Web Browsing Activity\n"
+                 "• File Operations\n"
+                 "• Workstation Presence\n\n"
+                 "Note: Passwords and sensitive personal data are NOT recorded.",
+            font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT, justify="center", wraplength=440,
+        ).pack(pady=(4, 10))
+        self._btn(self.root, "I UNDERSTAND", self.root.destroy, BTN_USER, BTN_HOVER_U)
 
     # ------------------------------------------------------------------
     # Admin mode — step 1: warning

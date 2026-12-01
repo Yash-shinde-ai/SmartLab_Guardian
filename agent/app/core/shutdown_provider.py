@@ -18,10 +18,10 @@ class WindowsShutdownProvider(ShutdownProvider):
     def request_shutdown(self) -> bool:
         try:
             logger.info("WindowsShutdownProvider: Executing Windows shutdown command")
-            # /s (shutdown), /f (force close apps), /t 0 (zero seconds)
-            # We don't force close apps by default per the requirement: 
-            # "Do not force-close user applications unless explicitly configured by future institutional policy."
-            # So we use /s /t 0
+            # /s (shutdown), /t 0 (zero seconds timeout).
+            # /t 0 ensures Windows does NOT imply the /f flag, preventing forced application termination.
+            # Never include /f per institutional safety policy: do not force-close user applications.
+            # All user warnings and interactive countdowns are managed by SmartLab Guardian prior to execution.
             subprocess.run(["shutdown", "/s", "/t", "0"], check=True)
             return True
         except subprocess.CalledProcessError as e:

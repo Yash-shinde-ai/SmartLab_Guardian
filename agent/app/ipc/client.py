@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import time
 from typing import Any
 
 from .protocol import (
@@ -29,9 +30,12 @@ from .server import PIPE_NAME, SOCKET_PORT_FILE
 try:
     import win32pipe  # type: ignore[import]
     import win32file  # type: ignore[import]
+    import pywintypes  # type: ignore[import]
     _HAS_WIN32 = True
+    _PIPE_EXCEPTIONS = (OSError, pywintypes.error)
 except ImportError:
     _HAS_WIN32 = False
+    _PIPE_EXCEPTIONS = (OSError,)
 
 _TIMEOUT = 5.0  # seconds
 
@@ -86,21 +90,40 @@ class IPCClient:
         return self._call_socket(raw)
 
     def _call_named_pipe(self, raw: bytes) -> dict[str, Any]:
+        deadline = time.monotonic() + _TIMEOUT
+        handle = None
         try:
-            handle = win32file.CreateFile(
-                PIPE_NAME,
-                win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-                0, None,
-                win32file.OPEN_EXISTING,
-                0, None,
-            )
+            while True:
+                try:
+                    handle = win32file.CreateFile(
+                        PIPE_NAME,
+                        win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                        0, None,
+                        win32file.OPEN_EXISTING,
+                        0, None,
+                    )
+                    break
+                except pywintypes.error as exc:
+                    if exc.winerror == 231:  # ERROR_PIPE_BUSY
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise
+                        win32pipe.WaitNamedPipe(PIPE_NAME, int(max(0.05, remaining) * 1000))
+                    else:
+                        raise
+
             win32pipe.SetNamedPipeHandleState(handle, win32pipe.PIPE_READMODE_MESSAGE, None, None)
             win32file.WriteFile(handle, raw)
-            data, _ = win32file.ReadFile(handle, 64 * 1024)
-            win32file.CloseHandle(handle)
+            hr, data = win32file.ReadFile(handle, 64 * 1024)
             return json.loads(data.decode("utf-8"))
-        except OSError as exc:
+        except _PIPE_EXCEPTIONS as exc:
             raise ServiceUnavailableError(f"Service pipe unavailable: {exc}") from exc
+        finally:
+            if handle is not None:
+                try:
+                    win32file.CloseHandle(handle)
+                except Exception:
+                    pass
 
     def _call_socket(self, raw: bytes) -> dict[str, Any]:
         port = _read_socket_port()

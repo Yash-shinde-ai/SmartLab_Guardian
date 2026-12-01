@@ -171,7 +171,9 @@ def cancel_override(override_id: str, db: Session = Depends(get_db), _session=De
 @router.post("/decisions", status_code=202)
 async def record_decision(payload: DecisionCreate, db: Session = Depends(get_db)):
     device = _device(db, payload.device_id)
+    device.last_seen_at = datetime.now(timezone.utc)
     if db.get(DecisionEvent, payload.event_id) is not None:
+        db.commit()
         return {"status": "already_accepted"}
     decision_event = DecisionEvent(**payload.model_dump())
     db.add(decision_event)
@@ -199,14 +201,56 @@ async def record_decision(payload: DecisionCreate, db: Session = Depends(get_db)
 
 @router.get("/devices/{device_id}/state")
 def current_state(device_id: str, db: Session = Depends(get_db), _session=Depends(require_session)):
-    _device(db, device_id)
+    device = _device(db, device_id)
+    _authorize_resource(db, _session, _device_lab(device), "DEVICE", device_id)
     event = db.query(DecisionEvent).filter_by(device_id=device_id).order_by(DecisionEvent.recorded_at.desc()).first()
-    if event is None:
-        return {"state": "UNKNOWN", "decision": "KEEP_ON"}
-    return {"state": event.state, "decision": event.decision, "reason": event.reason, "policy_id": event.policy_id, "policy_version": event.policy_version, "timestamp": event.recorded_at}
+    if event is not None:
+        return {
+            "state": event.state,
+            "decision": event.decision,
+            "reason": event.reason,
+            "policy_id": event.policy_id,
+            "policy_version": event.policy_version,
+            "timestamp": event.recorded_at,
+        }
+
+    from ..services.intelligence import WorkstationIntelligenceEngine
+    from ..models.models import PCTelemetry, WorkstationStateHistory, ApplicationUsage
+
+    telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
+    activity = db.query(WorkstationStateHistory).filter_by(device_id=device.device_id).order_by(WorkstationStateHistory.recorded_at.desc()).first()
+    application = db.query(ApplicationUsage).filter_by(device_id=device.device_id).order_by(ApplicationUsage.started_at.desc()).first()
+    override = db.query(WorkstationOverride).filter_by(device_id=device.device_id, status="ACTIVE").first()
+    policy = db.query(MonitoringPolicy).filter(
+        (MonitoringPolicy.lab_id == device.lab_id) | (MonitoringPolicy.lab_id.is_(None)),
+        MonitoringPolicy.enabled.is_(True)
+    ).order_by(MonitoringPolicy.version.desc()).first()
+    schedule = db.query(LabSchedule).filter_by(lab_id=device.lab_id, enabled=True).first() if device.lab_id else None
+
+    engine = WorkstationIntelligenceEngine()
+    intel = engine.evaluate(
+        device=device,
+        telemetry=telemetry,
+        activity=activity,
+        application=application,
+        override=override,
+        policy=policy,
+        schedule=schedule,
+    )
+    return {
+        "state": intel.state,
+        "decision": intel.decision,
+        "reason": intel.reason,
+        "explanation": intel.explanation,
+        "policy_id": intel.policy_id,
+        "policy_version": intel.policy_version,
+        "timestamp": intel.last_evaluated_at,
+        "intelligence": intel.as_dict(),
+    }
 
 
 @router.get("/devices/{device_id}/decisions")
 def list_decisions(device_id: str, db: Session = Depends(get_db), _session=Depends(require_session)):
-    _device(db, device_id)
+    device = _device(db, device_id)
+    _authorize_resource(db, _session, _device_lab(device), "DECISION", device_id)
     return db.query(DecisionEvent).filter_by(device_id=device_id).order_by(DecisionEvent.recorded_at.desc()).all()

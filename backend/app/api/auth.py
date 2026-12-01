@@ -29,6 +29,13 @@ def require_session(authorization: str | None = Header(default=None), db: Sessio
     session = auth_service.get_session(db, authorization[7:])
     if session is None:
         raise HTTPException(status_code=401, detail="Authentication required")
+    account = db.get(AdminAccount, session.admin_id)
+    if account is None or not account.enabled:
+        if session.status == "ACTIVE":
+            session.status = "REVOKED"
+            session.ended_at = datetime.now(timezone.utc)
+            db.commit()
+        raise HTTPException(status_code=401, detail="Authentication required")
     return session
 
 
@@ -102,6 +109,58 @@ def admin_login(payload: AdminLoginCreate, db: Session = Depends(get_db)) -> dic
         if event:
             event.status = "FAILED"
             db.commit()
+            try:
+                from ..models.models import Alert
+                device = db.get(Device, event.device_id) if event.device_id else None
+                sec_alert = Alert(
+                    alert_id=str(uuid.uuid4()),
+                    device_id=event.device_id,
+                    lab_id=device.lab_id if device else None,
+                    title="Unauthorized Access Attempt",
+                    description=f"Unauthorized administrator login attempt with username '{payload.username}' on workstation {event.pc_number or event.device_id}.",
+                    severity="CRITICAL",
+                    category="Security",
+                    status="OPEN",
+                    source="Security Agent",
+                    system_decision="ACCESS BLOCKED",
+                    ai_assessment="Potential unauthorized access or credential brute-forcing event.",
+                    created_at=datetime.now(timezone.utc),
+                )
+                db.add(sec_alert)
+                db.commit()
+                # Broadcast alert over WebSocket asynchronously
+                import asyncio
+                from ..services.connection_manager import manager
+                from ..schemas.alerts import AlertResponse
+                alert_res = AlertResponse(
+                    alert_id=sec_alert.alert_id,
+                    device_id=sec_alert.device_id,
+                    pc_number=device.pc_number if device else event.pc_number,
+                    lab_id=sec_alert.lab_id,
+                    lab_name=device.lab_name if device else event.lab_name,
+                    title=sec_alert.title,
+                    description=sec_alert.description,
+                    severity=sec_alert.severity,
+                    category=sec_alert.category,
+                    status=sec_alert.status,
+                    source=sec_alert.source,
+                    system_decision=sec_alert.system_decision,
+                    ai_assessment=sec_alert.ai_assessment,
+                    created_at=sec_alert.created_at,
+                )
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(manager.broadcast({
+                        "type": "alert.created",
+                        "timestamp": sec_alert.created_at.isoformat(),
+                        "device_id": sec_alert.device_id,
+                        "lab_id": sec_alert.lab_id,
+                        "data": alert_res.model_dump(mode="json"),
+                    }, lab_id=sec_alert.lab_id))
+                except RuntimeError:
+                    pass
+            except Exception:
+                pass
         raise HTTPException(status_code=401, detail="Invalid administrator credentials")
     if event is None or event.device_id != payload.device_id:
         raise HTTPException(status_code=400, detail="Invalid access event")

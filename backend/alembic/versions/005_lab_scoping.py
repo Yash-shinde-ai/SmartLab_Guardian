@@ -18,8 +18,8 @@ def upgrade() -> None:
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now()),
     )
-    op.execute("INSERT INTO labs (lab_id, name, active) SELECT DISTINCT lab_name, lab_name, 1 FROM devices")
-    op.execute("INSERT INTO labs (lab_id, name, active) SELECT DISTINCT lab_id, lab_id, 1 FROM lab_schedules WHERE lab_id NOT IN (SELECT lab_id FROM labs)")
+    op.execute("INSERT INTO labs (lab_id, name, active) SELECT DISTINCT lab_name, lab_name, TRUE FROM devices")
+    op.execute("INSERT INTO labs (lab_id, name, active) SELECT DISTINCT lab_id, lab_id, TRUE FROM lab_schedules WHERE lab_id NOT IN (SELECT lab_id FROM labs)")
     with op.batch_alter_table("devices") as batch:
         batch.add_column(sa.Column("lab_id", sa.String(100), nullable=True))
         batch.create_foreign_key("fk_devices_lab_id", "labs", ["lab_id"], ["lab_id"])

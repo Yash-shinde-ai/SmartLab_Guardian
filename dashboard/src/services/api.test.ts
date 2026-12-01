@@ -52,3 +52,122 @@ describe('ApiClient device requests', () => {
         await expect(ApiClient.getDevices()).rejects.toThrow('Backend unavailable');
     });
 });
+
+describe('ApiClient dashboard stats and audit logs', () => {
+    beforeEach(() => {
+        localStorage.setItem('access_token', 'test-token');
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+    });
+
+    it('returns dashboard statistics from backend', async () => {
+        const mockStats = {
+            total_labs: 3,
+            total_workstations: 25,
+            online_workstations: 20,
+            offline_workstations: 5,
+            active_workstations: 15,
+            idle_workstations: 5,
+            energy_savings_kwh: null,
+            carbon_savings_kg: null,
+        };
+
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(mockStats), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        })));
+
+        const stats = await ApiClient.getDashboardStats();
+
+        expect(stats.total_labs).toBe(3);
+        expect(stats.total_workstations).toBe(25);
+        expect(stats.online_workstations).toBe(20);
+        expect(stats.energy_savings_kwh).toBeNull();
+        expect(fetch).toHaveBeenCalledWith('/api/v1/dashboard/stats', expect.objectContaining({
+            headers: expect.any(Headers),
+        }));
+    });
+
+    it('returns paginated audit logs from backend', async () => {
+        const mockAuditLogs = [
+            {
+                event_id: 1,
+                admin_id: 'admin-1',
+                admin_username: 'admin',
+                action: 'SCHEDULE_CREATED',
+                resource_type: 'SCHEDULE',
+                resource_id: 'SCHED-01',
+                lab_id: 'LAB-A',
+                result: 'SUCCESS',
+                details: {},
+                recorded_at: '2026-10-31T20:00:00Z',
+            },
+        ];
+
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(mockAuditLogs), {
+            status: 200,
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Total-Count': '1',
+            },
+        })));
+
+        const result = await ApiClient.getAuditLogs({ limit: 10, offset: 0, lab_id: 'LAB-A' });
+
+        expect(result).toHaveLength(1);
+        expect(result[0].action).toBe('SCHEDULE_CREATED');
+        expect(fetch).toHaveBeenCalledWith(
+            expect.stringContaining('/api/v1/audit-logs?limit=10&offset=0&lab_id=LAB-A'),
+            expect.objectContaining({
+                headers: expect.any(Headers),
+            }),
+        );
+    });
+
+    it('returns energy analytics from backend', async () => {
+        const mockEnergyResponse = {
+            reporting_period: 'today',
+            start_time: '2026-10-31T00:00:00Z',
+            end_time: '2026-10-31T20:00:00Z',
+            is_estimated: true,
+            measurement_type: 'ESTIMATED',
+            calculation_method: 'Test calculation',
+            assumptions: {
+                idle_wattage: 65,
+                standby_wattage: 2,
+                delta_wattage: 63,
+                tariff_per_kwh: 0.15,
+                currency: 'USD',
+                co2_factor_kg_per_kwh: 0.82,
+            },
+            total_labs: 1,
+            total_workstations: 10,
+            total_shutdown_events: 5,
+            total_saved_hours: 15.0,
+            total_energy_saved_kwh: 0.945,
+            total_cost_saved: 0.14,
+            co2_avoided_kg: 0.775,
+            labs: [],
+        };
+
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(mockEnergyResponse), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        })));
+
+        const result = await ApiClient.getEnergyAnalytics({ time_range: 'today', lab_id: 'LAB-01' });
+
+        expect(result.is_estimated).toBe(true);
+        expect(result.total_energy_saved_kwh).toBe(0.945);
+        expect(result.assumptions.delta_wattage).toBe(63);
+        expect(fetch).toHaveBeenCalledWith(
+            expect.stringContaining('/api/v1/analytics/energy?time_range=today&lab_id=LAB-01'),
+            expect.objectContaining({
+                headers: expect.any(Headers),
+            }),
+        );
+    });
+});

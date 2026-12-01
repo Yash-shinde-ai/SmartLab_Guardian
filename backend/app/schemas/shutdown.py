@@ -1,6 +1,15 @@
-from pydantic import BaseModel, ConfigDict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, field_validator
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 class ShutdownStatusResponse(BaseModel):
@@ -10,6 +19,8 @@ class ShutdownStatusResponse(BaseModel):
     reason: Optional[str] = None
     warning_started_at: Optional[datetime] = None
     countdown_started_at: Optional[datetime] = None
+
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ShutdownCancelRequest(BaseModel):
@@ -31,6 +42,16 @@ class ShutdownEventCreate(BaseModel):
     policy_id: Optional[str] = None
     policy_version: Optional[int] = None
     cancellation_reason: Optional[str] = None
+
+    @field_validator("candidate_at", "warning_started_at", "countdown_started_at", "cancelled_at", "executed_at", "completed_at", mode="before")
+    @classmethod
+    def normalize_utc_datetime(cls, value):
+        if value is None:
+            return None
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        return _as_utc(value)
+
 
 class ShutdownEventResponse(BaseModel):
     event_id: str

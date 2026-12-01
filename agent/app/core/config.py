@@ -29,11 +29,19 @@ class AgentConfig:
     voice_enabled: bool = False
     voice_repeat_interval: int = 15
     shutdown_execution_enabled: bool = False
+    webcam_presence_enabled: bool = False
+    webcam_index: int = 0
+    heartbeat_interval: float = 5.0
+    heartbeat_timeout: float = 30.0
 
     @classmethod
     def from_environment(cls, env_file: str | Path | None = None) -> "AgentConfig":
         if env_file:
             load_dotenv(env_file, override=False)
+        else:
+            default_env = Path(__file__).resolve().parents[3] / ".env"
+            if default_env.exists():
+                load_dotenv(default_env, override=False)
         def read_bool(name: str, default: bool = False) -> bool:
             return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
 
@@ -62,6 +70,10 @@ class AgentConfig:
             voice_enabled=read_bool("SMARTLAB_VOICE_ENABLED", False),
             voice_repeat_interval=max(1, int(os.getenv("SMARTLAB_VOICE_REPEAT_INTERVAL", "15"))),
             shutdown_execution_enabled=read_bool("SMARTLAB_SHUTDOWN_EXECUTION_ENABLED", False),
+            webcam_presence_enabled=read_bool("SMARTLAB_WEBCAM_PRESENCE_ENABLED", False),
+            webcam_index=int(os.getenv("SMARTLAB_WEBCAM_INDEX", "0")),
+            heartbeat_interval=max(0.5, float(os.getenv("SMARTLAB_HEARTBEAT_INTERVAL", "5"))),
+            heartbeat_timeout=max(1.0, float(os.getenv("SMARTLAB_HEARTBEAT_TIMEOUT", "30"))),
         )
         config.validate()
         return config
@@ -75,6 +87,8 @@ class AgentConfig:
             raise ValueError("backend_url must be an http or https URL")
         if self.telemetry_interval <= 0 or self.buffer_max_events <= 0 or self.mode_selection_timeout <= 0:
             raise ValueError("intervals, timeout, and buffer maximum must be positive")
+        if self.heartbeat_interval <= 0 or self.heartbeat_timeout <= self.heartbeat_interval:
+            raise ValueError("heartbeat_interval must be positive and heartbeat_timeout must exceed heartbeat_interval")
         if not self.buffer_path.name:
             raise ValueError("buffer_path must name a file")
         if self.file_monitor_enabled and not self.file_monitor_paths:

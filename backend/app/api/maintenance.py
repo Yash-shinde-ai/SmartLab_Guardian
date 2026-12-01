@@ -1,0 +1,52 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from ..core.database import SessionLocal
+from ..models.models import MaintenanceRecord
+from ..schemas.maintenance import MaintenanceRecordCreate, MaintenanceRecordResponse, MaintenanceRecordUpdate
+from ..services.maintenance import MaintenanceService
+from .auth import require_lab_access, require_roles
+
+router = APIRouter(prefix="/api/v1")
+maintenance_service = MaintenanceService()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def authorized_device(device_id: str, db: Session, session):
+    device = maintenance_service.get_device(db, device_id)
+    require_lab_access(session, device.lab_id or device.lab_name, db, "MAINTENANCE", device_id)
+    return device
+
+
+@router.post("/devices/{device_id}/maintenance", response_model=MaintenanceRecordResponse, status_code=201)
+def create_maintenance_record(device_id: str, payload: MaintenanceRecordCreate, db: Session = Depends(get_db), session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
+    authorized_device(device_id, db, session)
+    return maintenance_service.create(db, device_id, payload, session)
+
+
+@router.patch("/maintenance/{record_id}", response_model=MaintenanceRecordResponse)
+def update_maintenance_record(record_id: str, payload: MaintenanceRecordUpdate, db: Session = Depends(get_db), session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
+    record = db.get(MaintenanceRecord, record_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Maintenance record not found")
+    authorized_device(record.device_id, db, session)
+    return maintenance_service.update(db, record_id, payload, session)
+
+
+@router.get("/devices/{device_id}/maintenance", response_model=list[MaintenanceRecordResponse])
+def maintenance_history(device_id: str, db: Session = Depends(get_db), session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
+    authorized_device(device_id, db, session)
+    return maintenance_service.history(db, device_id, session)
+
+
+@router.get("/devices/{device_id}/maintenance/latest", response_model=MaintenanceRecordResponse | None)
+def latest_maintenance(device_id: str, db: Session = Depends(get_db), session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
+    authorized_device(device_id, db, session)
+    return maintenance_service.latest(db, device_id, session)

@@ -56,6 +56,24 @@ def test_successful_session_delivery_uses_application_endpoint(tmp_path):
     client.close()
 
 
+def test_send_heartbeat_delivers_to_heartbeat_endpoint(tmp_path):
+    requests = []
+    transport = httpx.MockTransport(lambda request: (requests.append(request), httpx.Response(200, json={"status": "active"}))[1])
+    client = BackendClient("http://backend", EventBuffer(tmp_path / "events.jsonl"), transport=transport)
+    assert client.send_heartbeat({"device_id": "PC-01", "status": "active"}) is True
+    assert requests[0].url.path == "/api/v1/devices/PC-01/heartbeat"
+    client.close()
+
+
+def test_heartbeat_failure_does_not_buffer(tmp_path):
+    buffer = EventBuffer(tmp_path / "events.jsonl")
+    client = BackendClient("http://backend.invalid", buffer, transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    assert client.send_heartbeat({"device_id": "PC-01"}) is False
+    assert len(buffer.pending()) == 0
+    client.close()
+
+
+
 def test_buffer_maximum_preserves_oldest_event(tmp_path):
     buffer = EventBuffer(tmp_path / "events.jsonl", max_events=1)
     assert buffer.append("telemetry", {"n": 1})

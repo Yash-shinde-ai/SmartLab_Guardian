@@ -1,35 +1,95 @@
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, HTTPException
-from sqlalchemy import select
+from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .core.database import SessionLocal
-from .models.models import ApplicationUsage, AdminAccount, AdminLabAssignment, DecisionEvent, Device, DeviceSession, Lab, PCTelemetry, WorkstationStateHistory
+from .models.models import (
+    ApplicationUsage,
+    AdminAccount,
+    AdminLabAssignment,
+    AdminSession,
+    AuthorizationAuditEvent,
+    DecisionEvent,
+    Device,
+    DeviceSession,
+    Lab,
+    LabSchedule,
+    MonitoringPolicy,
+    PCTelemetry,
+    WorkstationOverride,
+    WorkstationStateHistory,
+)
+import os
+from .services.intelligence import WorkstationIntelligenceEngine, persist_evaluation
 from .schemas.device_sessions import DeviceSessionCreate, DeviceSessionEnd
 from .schemas.schemas import (
     ActivityCreate,
     ApplicationSessionCreate,
+    AuditLogResponse,
+    DashboardStatsResponse,
     DeviceActivityResponse,
     DeviceDashboardResponse,
+    DeviceHeartbeatRequest,
+    DeviceHeartbeatResponse,
     DeviceRegister,
     DeviceResponse,
     DeviceTelemetryResponse,
     TelemetryCreate,
 )
 from .api.monitoring import router as monitoring_router
+from .api.maintenance import router as maintenance_router
 from .api.auth import require_lab_access, require_session, router as auth_router
 from .api.decision import router as decision_router
 from .api.shutdown import router as shutdown_router
 from .api.ws import router as ws_router
+from .api.assistant import router as assistant_router
+from .api.analytics import router as analytics_router
+from .api.presence_diagnostics import router as presence_diagnostics_router
+from .api.alerts import router as alerts_router
+from .services.energy_analytics import EnergyAnalyticsService
 from .services.connection_manager import manager
+import logging
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from .core.config import ALLOWED_ORIGINS
+
+api_logger = logging.getLogger("backend.api")
 
 app = FastAPI(title="SmartLab Guardian API", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(ALLOWED_ORIGINS),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc: RequestValidationError):
+    errors = exc.errors()
+    safe_errors = [
+        {"loc": list(err.get("loc", ())), "msg": err.get("msg"), "type": err.get("type")}
+        for err in errors
+    ]
+    api_logger.warning("Validation error on %s %s: %s", request.method, request.url.path, safe_errors)
+    return JSONResponse(status_code=422, content={"detail": safe_errors})
+
 app.include_router(monitoring_router)
+app.include_router(maintenance_router)
 app.include_router(auth_router)
 app.include_router(decision_router)
 app.include_router(shutdown_router)
 app.include_router(ws_router)
+app.include_router(assistant_router)
+app.include_router(analytics_router)
+app.include_router(presence_diagnostics_router)
+app.include_router(alerts_router)
 
 
 def get_db():
@@ -43,6 +103,29 @@ def get_db():
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/v1/labs")
+def list_labs(db: Session = Depends(get_db), session=Depends(require_session)) -> list[dict[str, object]]:
+    query = db.query(Lab).filter(Lab.active.is_(True))
+    if session.role != "SUPER_ADMIN":
+        assigned_lab_ids = select(AdminLabAssignment.lab_id).where(
+            AdminLabAssignment.admin_id == session.admin_id,
+            AdminLabAssignment.active.is_(True),
+        )
+        query = query.filter(Lab.lab_id.in_(assigned_lab_ids))
+
+    labs: list[dict[str, object]] = []
+    for lab in query.order_by(Lab.name).all():
+        devices = db.query(Device).filter(Device.lab_id == lab.lab_id).all()
+        labs.append({
+            "lab_id": lab.lab_id,
+            "name": lab.name,
+            "description": lab.description,
+            "total_devices": len(devices),
+            "online_devices": sum(1 for device in devices if device.last_seen_at is not None),
+        })
+    return labs
 
 
 @app.post("/api/v1/devices/register", response_model=DeviceResponse)
@@ -65,6 +148,7 @@ async def register_device(payload: DeviceRegister, db: Session = Depends(get_db)
     db.refresh(device)
 
     # Broadcast device.online event
+    intel = evaluate_device_intelligence(db, device)
     await manager.broadcast({
         "type": "device.online",
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -77,10 +161,95 @@ async def register_device(payload: DeviceRegister, db: Session = Depends(get_db)
             "lab_name": device.lab_name,
             "lab_id": device.lab_id,
             "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
+            "state": intel.state,
+            "intelligence": intel.as_dict(),
         }
     }, lab_id=device.lab_id)
 
     return device
+
+
+HEARTBEAT_TIMEOUT_SECONDS = float(os.getenv("SMARTLAB_HEARTBEAT_TIMEOUT", "30.0"))
+
+
+@app.post("/api/v1/devices/{device_id}/heartbeat", response_model=DeviceHeartbeatResponse)
+async def receive_heartbeat(
+    device_id: str,
+    payload: DeviceHeartbeatRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    receipt_time = datetime.now(timezone.utc)
+    device = db.get(Device, device_id)
+    if device is None:
+        lab = db.query(Lab).first()
+        lab_id = lab.lab_id if lab else "LAB-01"
+        lab_name = lab.name if lab else "LAB-01"
+        device = Device(
+            device_id=device_id,
+            pc_number=payload.pc_number or device_id,
+            device_name=payload.pc_number or device_id,
+            lab_id=lab_id,
+            lab_name=lab_name,
+            last_seen_at=receipt_time,
+        )
+        db.add(device)
+    else:
+        device.last_seen_at = receipt_time
+
+    db.commit()
+    db.refresh(device)
+
+    # Evaluate intelligence based on live heartbeat
+    telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
+    activity = db.query(WorkstationStateHistory).filter_by(device_id=device.device_id).order_by(WorkstationStateHistory.recorded_at.desc()).first()
+    intel = evaluate_device_intelligence(db, device, telemetry, activity)
+    effective_state = intel.state
+    if effective_state in {"UNKNOWN", "OFFLINE"}:
+        effective_state = "ACTIVE"
+
+    persist_evaluation(db, device.device_id, intel)
+
+    # Broadcast device.online and state.changed to connected WebSocket clients
+    await manager.broadcast({
+        "type": "device.online",
+        "timestamp": receipt_time.isoformat(),
+        "device_id": device.device_id,
+        "lab_id": device.lab_id,
+        "data": {
+            "device_id": device.device_id,
+            "pc_number": device.pc_number,
+            "device_name": device.device_name,
+            "lab_name": device.lab_name,
+            "lab_id": device.lab_id,
+            "last_seen_at": receipt_time.isoformat(),
+            "state": effective_state,
+            "intelligence": intel.as_dict(),
+        }
+    }, lab_id=device.lab_id)
+
+    await manager.broadcast({
+        "type": "state.changed",
+        "timestamp": receipt_time.isoformat(),
+        "device_id": device.device_id,
+        "lab_id": device.lab_id,
+        "data": {
+            "device_id": device.device_id,
+            "state": effective_state,
+            "decision": intel.decision,
+            "reason": intel.reason,
+            "explanation": intel.explanation,
+            "intelligence": intel.as_dict(),
+            "last_seen_at": receipt_time.isoformat(),
+        }
+    }, lab_id=device.lab_id)
+
+    return {
+        "device_id": device.device_id,
+        "status": "active",
+        "last_seen_at": receipt_time,
+        "state": effective_state,
+        "intelligence": intel.as_dict(),
+    }
 
 
 def ensure_device(db: Session, device_id: str) -> Device:
@@ -123,6 +292,7 @@ async def receive_telemetry(payload: TelemetryCreate, db: Session = Depends(get_
     values["collected_at"] = datetime.fromtimestamp(values["collected_at"], timezone.utc)
     existing = db.query(PCTelemetry).filter_by(event_id=payload.event_id).first()
     if existing is not None:
+        db.commit()
         return {"status": "already_accepted"}
     telemetry_record = PCTelemetry(**values)
     db.add(telemetry_record)
@@ -141,38 +311,147 @@ async def receive_telemetry(payload: TelemetryCreate, db: Session = Depends(get_
         }
     }, lab_id=device.lab_id)
 
+    # Re-evaluate workstation intelligence on telemetry update and persist
+    intel = evaluate_device_intelligence(db, device, telemetry=telemetry_record)
+    persist_evaluation(db, device.device_id, intel)
+
+    # Check resource thresholds and trigger alerts when breached
+    if telemetry_record.cpu_percent >= 90.0:
+        from .services.alert_service import AlertService
+        from .schemas.alerts import AlertCreate
+        await AlertService.create_alert(
+            db,
+            AlertCreate(
+                device_id=device.device_id,
+                lab_id=device.lab_id,
+                title="High CPU Utilization",
+                description=f"CPU utilization reached {telemetry_record.cpu_percent:.1f}% on workstation {device.pc_number}.",
+                severity="HIGH",
+                category="Resource Usage",
+                source="PC Agent",
+                system_decision="MONITORING",
+                ai_assessment="Heavy computational workload detected.",
+            ),
+            deduplicate_minutes=10,
+        )
+    elif telemetry_record.memory_percent >= 90.0:
+        from .services.alert_service import AlertService
+        from .schemas.alerts import AlertCreate
+        await AlertService.create_alert(
+            db,
+            AlertCreate(
+                device_id=device.device_id,
+                lab_id=device.lab_id,
+                title="High Memory Usage",
+                description=f"RAM utilization reached {telemetry_record.memory_percent:.1f}% on workstation {device.pc_number}.",
+                severity="MEDIUM",
+                category="Resource Usage",
+                source="Resource Monitor",
+                system_decision="MONITORING",
+                ai_assessment="Memory pressure from active processes.",
+            ),
+            deduplicate_minutes=10,
+        )
+
     return {"status": "accepted"}
+
+
+intelligence_engine = WorkstationIntelligenceEngine()
+
+
+def evaluate_device_intelligence(db: Session, device: Device, telemetry=None, activity=None):
+    if telemetry is None:
+        telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
+    if activity is None:
+        activity = db.query(WorkstationStateHistory).filter_by(device_id=device.device_id).order_by(WorkstationStateHistory.recorded_at.desc()).first()
+    application = db.query(ApplicationUsage).filter_by(device_id=device.device_id).order_by(ApplicationUsage.started_at.desc()).first()
+    override = db.query(WorkstationOverride).filter_by(device_id=device.device_id, status="ACTIVE").first()
+    policy = db.query(MonitoringPolicy).filter(
+        (MonitoringPolicy.lab_id == device.lab_id) | (MonitoringPolicy.lab_id.is_(None)),
+        MonitoringPolicy.enabled.is_(True)
+    ).order_by(MonitoringPolicy.version.desc()).first()
+    schedule = db.query(LabSchedule).filter_by(lab_id=device.lab_id, enabled=True).first() if device.lab_id else None
+
+    return intelligence_engine.evaluate(
+        device=device,
+        telemetry=telemetry,
+        activity=activity,
+        application=application,
+        override=override,
+        policy=policy,
+        schedule=schedule,
+    )
 
 
 @app.get("/api/v1/devices", response_model=list[DeviceDashboardResponse])
 def list_devices(db: Session = Depends(get_db), session=Depends(require_session)) -> list[dict[str, object]]:
     if session.role == "SUPER_ADMIN":
-        devices = db.query(Device).order_by(Device.pc_number).all()
+        devices = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD").order_by(Device.pc_number).all()
     elif session.role in {"LAB_ADMIN", "FACULTY"}:
         lab_ids = select(AdminLabAssignment.lab_id).where(AdminLabAssignment.admin_id == session.admin_id, AdminLabAssignment.active.is_(True))
-        devices = db.query(Device).filter(Device.lab_id.in_(lab_ids)).order_by(Device.pc_number).all()
+        devices = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD", Device.lab_id.in_(lab_ids)).order_by(Device.pc_number).all()
     else:
         raise HTTPException(status_code=403, detail="Insufficient role")
 
+    now_utc = datetime.now(timezone.utc)
     response: list[dict[str, object]] = []
     for device in devices:
         telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
         activity = db.query(WorkstationStateHistory).filter_by(device_id=device.device_id).order_by(WorkstationStateHistory.recorded_at.desc()).first()
-        decision = db.query(DecisionEvent).filter_by(device_id=device.device_id).order_by(DecisionEvent.recorded_at.desc()).first()
+        intel = evaluate_device_intelligence(db, device, telemetry, activity)
+
+        last_seen = device.last_seen_at
+        if last_seen is not None and last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+
+        is_recent_heartbeat = (last_seen is not None) and ((now_utc - last_seen).total_seconds() <= HEARTBEAT_TIMEOUT_SECONDS)
+        effective_state = intel.state
+        if is_recent_heartbeat and effective_state in {"UNKNOWN", "OFFLINE"}:
+            effective_state = "ACTIVE"
+        elif not is_recent_heartbeat:
+            effective_state = "OFFLINE"
+
+        if effective_state != "OFFLINE":
+            persist_evaluation(db, device.device_id, intel)
+
+        # Distinguish stale telemetry from current telemetry (stale when offline or older than HEARTBEAT_TIMEOUT_SECONDS)
+        telemetry_dto = None
+        if telemetry:
+            col_at = telemetry.collected_at.replace(tzinfo=timezone.utc) if telemetry.collected_at.tzinfo is None else telemetry.collected_at
+            age_sec = (now_utc - col_at).total_seconds()
+            is_stale = (effective_state == "OFFLINE") or (age_sec > HEARTBEAT_TIMEOUT_SECONDS)
+            telemetry_dto = DeviceTelemetryResponse(
+                event_id=telemetry.event_id,
+                collected_at=col_at,
+                cpu_percent=telemetry.cpu_percent,
+                memory_percent=telemetry.memory_percent,
+                disk_percent=telemetry.disk_percent,
+                bytes_sent=telemetry.bytes_sent,
+                bytes_received=telemetry.bytes_received,
+                uptime_seconds=telemetry.uptime_seconds,
+                is_stale=is_stale,
+            )
+
+        activity_dto = None
+        if activity:
+            rec_at = activity.recorded_at.replace(tzinfo=timezone.utc) if activity.recorded_at.tzinfo is None else activity.recorded_at
+            activity_dto = DeviceActivityResponse(
+                event_id=activity.event_id,
+                recorded_at=rec_at,
+                idle_seconds=None if effective_state == "OFFLINE" else activity.idle_seconds,
+            )
+
         response.append({
             "device_id": device.device_id,
             "pc_number": device.pc_number,
             "device_name": device.device_name,
             "lab_name": device.lab_name,
             "lab_id": device.lab_id,
-            "last_seen_at": device.last_seen_at,
-            "state": decision.state if decision else "UNKNOWN",
-            "telemetry": DeviceTelemetryResponse.model_validate(telemetry) if telemetry else None,
-            "activity": DeviceActivityResponse(
-                event_id=activity.event_id,
-                recorded_at=activity.recorded_at,
-                idle_seconds=activity.idle_seconds,
-            ) if activity else None,
+            "last_seen_at": last_seen,
+            "state": effective_state,
+            "intelligence": intel.as_dict(),
+            "telemetry": telemetry_dto,
+            "activity": activity_dto,
         })
     return response
 
@@ -200,6 +479,23 @@ async def receive_activity(payload: ActivityCreate, db: Session = Depends(get_db
                 "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
             }
         }, lab_id=device.lab_id)
+
+        # Evaluate explainable workstation intelligence
+        intel = evaluate_device_intelligence(db, device, activity=activity_record)
+        persist_evaluation(db, device.device_id, intel)
+        await manager.broadcast({
+            "type": "state.changed",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "device_id": device.device_id,
+            "lab_id": device.lab_id,
+            "data": {
+                "state": intel.state,
+                "decision": intel.decision,
+                "reason": intel.reason,
+                "explanation": intel.explanation,
+                "intelligence": intel.as_dict(),
+            }
+        }, lab_id=device.lab_id)
     else:
         db.commit()
     return {"status": "accepted"}
@@ -225,3 +521,170 @@ def get_device(device_id: str, db: Session = Depends(get_db), session=Depends(re
         raise HTTPException(status_code=404, detail="Device not found")
     require_lab_access(session, device.lab_id or device.lab_name, db, "DEVICE", device_id)
     return device
+
+
+@app.get("/api/v1/dashboard/stats", response_model=DashboardStatsResponse)
+def get_dashboard_stats(
+    db: Session = Depends(get_db),
+    session: AdminSession = Depends(require_session),
+) -> dict[str, object]:
+    """Retrieves aggregated statistics for accessible laboratories and workstations."""
+    if session.role == "SUPER_ADMIN":
+        lab_query = db.query(Lab).filter(Lab.active.is_(True))
+        accessible_labs = lab_query.all()
+        accessible_lab_ids = [l.lab_id for l in accessible_labs]
+        total_labs = len(accessible_lab_ids)
+        device_query = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD")
+    elif session.role in {"LAB_ADMIN", "FACULTY"}:
+        assigned_lab_ids_select = select(AdminLabAssignment.lab_id).where(
+            AdminLabAssignment.admin_id == session.admin_id,
+            AdminLabAssignment.active.is_(True),
+        )
+        lab_query = db.query(Lab).filter(
+            Lab.active.is_(True),
+            Lab.lab_id.in_(assigned_lab_ids_select),
+        )
+        accessible_labs = lab_query.all()
+        accessible_lab_ids = [l.lab_id for l in accessible_labs]
+        total_labs = len(accessible_lab_ids)
+        accessible_lab_names = [l.name for l in accessible_labs]
+        device_query = db.query(Device).filter(
+            Device.device_id != "WEB_DASHBOARD",
+            (Device.lab_id.in_(accessible_lab_ids)) | (Device.lab_name.in_(accessible_lab_names)),
+        )
+    else:
+        raise HTTPException(status_code=403, detail="Insufficient role")
+
+    devices = device_query.all()
+    total_devices = len(devices)
+
+    now_utc = datetime.now(timezone.utc)
+    online_device_ids = []
+    for d in devices:
+        if d.last_seen_at is not None:
+            last_seen = d.last_seen_at if d.last_seen_at.tzinfo else d.last_seen_at.replace(tzinfo=timezone.utc)
+            if (now_utc - last_seen).total_seconds() <= HEARTBEAT_TIMEOUT_SECONDS:
+                online_device_ids.append(d.device_id)
+
+    online_count = len(online_device_ids)
+    offline_count = max(0, total_devices - online_count)
+
+    idle_count = 0
+    active_count = 0
+    if online_device_ids:
+        subq = (
+            db.query(
+                WorkstationStateHistory.device_id,
+                func.max(WorkstationStateHistory.recorded_at).label("max_recorded_at"),
+            )
+            .filter(WorkstationStateHistory.device_id.in_(online_device_ids))
+            .group_by(WorkstationStateHistory.device_id)
+            .subquery()
+        )
+        latest_histories = (
+            db.query(WorkstationStateHistory)
+            .join(
+                subq,
+                (WorkstationStateHistory.device_id == subq.c.device_id)
+                & (WorkstationStateHistory.recorded_at == subq.c.max_recorded_at),
+            )
+            .all()
+        )
+        latest_by_device = {h.device_id: h for h in latest_histories}
+        for dev_id in online_device_ids:
+            h = latest_by_device.get(dev_id)
+            if h and h.idle_seconds is not None and h.idle_seconds >= 300.0:
+                idle_count += 1
+            else:
+                active_count += 1
+
+    return {
+        "total_labs": total_labs,
+        "total_workstations": total_devices,
+        "online_workstations": online_count,
+        "offline_workstations": offline_count,
+        "idle_workstations": idle_count,
+        "active_workstations": active_count,
+        "energy_saved_kwh": None,
+        "energy_savings_usd": None,
+        "total_pcs": total_devices,
+        "online": online_count,
+        "offline": offline_count,
+        "idle": idle_count,
+        "active": active_count,
+    }
+
+
+@app.get("/api/v1/audit-logs", response_model=list[AuditLogResponse])
+def list_audit_logs(
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    lab_id: str | None = Query(default=None),
+    resource_type: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    session: AdminSession = Depends(require_session),
+) -> list[dict[str, object]]:
+    """Lists audit log events with deterministic ordering, pagination, and role-based laboratory scoping."""
+    if session.role == "SUPER_ADMIN":
+        query = db.query(AuthorizationAuditEvent)
+        if lab_id:
+            query = query.filter(AuthorizationAuditEvent.resource_lab_id == lab_id)
+    elif session.role in {"LAB_ADMIN", "FACULTY"}:
+        assigned_lab_ids = [
+            row[0]
+            for row in db.query(AdminLabAssignment.lab_id)
+            .filter_by(admin_id=session.admin_id, active=True)
+            .all()
+        ]
+        if lab_id:
+            if lab_id not in assigned_lab_ids:
+                raise HTTPException(status_code=403, detail="Laboratory access denied")
+            query = db.query(AuthorizationAuditEvent).filter(AuthorizationAuditEvent.resource_lab_id == lab_id)
+        else:
+            query = db.query(AuthorizationAuditEvent).filter(
+                AuthorizationAuditEvent.resource_lab_id.in_(assigned_lab_ids)
+            )
+    else:
+        raise HTTPException(status_code=403, detail="Insufficient role")
+
+    if resource_type:
+        query = query.filter(AuthorizationAuditEvent.resource_type == resource_type)
+
+    total_count = query.count()
+    response.headers["X-Total-Count"] = str(total_count)
+
+    records = (
+        query.order_by(
+            AuthorizationAuditEvent.recorded_at.desc(),
+            AuthorizationAuditEvent.event_id.desc(),
+        )
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    admin_ids = {r.admin_id for r in records if r.admin_id}
+    usernames = {}
+    if admin_ids:
+        admins = (
+            db.query(AdminAccount.admin_id, AdminAccount.username)
+            .filter(AdminAccount.admin_id.in_(admin_ids))
+            .all()
+        )
+        usernames = {a.admin_id: a.username for a in admins}
+
+    return [
+        {
+            "event_id": r.event_id,
+            "admin_id": r.admin_id,
+            "admin_username": usernames.get(r.admin_id),
+            "resource_type": r.resource_type,
+            "resource_id": r.resource_id,
+            "resource_lab_id": r.resource_lab_id,
+            "result": r.result,
+            "recorded_at": r.recorded_at,
+        }
+        for r in records
+    ]
+

@@ -16,3 +16,52 @@ backend/data/
 *.sqlite
 *.sqlite3
 *.db
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Logs
+*.log
+
+# IDE
+.idea/
+.vscode/
+
+# Local databases and backups
+*.db
+*.sqlite
+*.sqlite3
+*.db.backup*
+
+# Python generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local databases and backups
+*.db
+*.sqlite
+*.sqlite3
+*.db.backup*
+
+# Sensitive quarantine data
+quarantine/
+
+# IDE files
+.idea/
+.vscode/
+
+# Environment
+.env
+.env.*
+!.env.example

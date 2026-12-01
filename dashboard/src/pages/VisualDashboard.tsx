@@ -7,11 +7,6 @@ import StatusBadge from '../components/StatusBadge';
 
 const labNodes = [
     { id: '01', label: 'ACTIVE', state: 'ACTIVE' as const },
-    { id: '02', label: 'IDLE', state: 'IDLE' as const },
-    { id: '03', label: 'BACKGROUND', state: 'BACKGROUND' as const },
-    { id: '04', label: 'WARNING', state: 'WARNING' as const },
-    { id: '05', label: 'OFFLINE', state: 'OFFLINE' as const },
-    { id: '06', label: 'UNKNOWN', state: 'UNKNOWN' as const },
 ];
 
 export default function VisualDashboard() {
@@ -41,13 +36,13 @@ export default function VisualDashboard() {
                                 <div className="text-[10px] font-semibold uppercase tracking-[0.36em] text-cyan-300/80">Mission overview</div>
                                 <h1 className="mt-2 text-4xl font-black tracking-tight text-white">Laboratory Network</h1>
                             </div>
-                            <StatusBadge label="Demo env" tone="violet" />
+                            <StatusBadge label="Live Fleet" tone="violet" />
                         </div>
 
                         <div className="mb-6 grid gap-4 md:grid-cols-3">
-                            <MetricCard label="Workstations" value="30" meta="Total fleet" tone="cyan" icon={<MonitorSmartphone size={18} />} />
-                            <MetricCard label="Online" value="27" meta="Operational" tone="green" icon={<Gauge size={18} />} />
-                            <MetricCard label="Warnings" value="02" meta="Active alerts" tone="amber" icon={<TriangleAlert size={18} />} />
+                            <MetricCard label="Workstations" value="01" meta="Canonical fleet" tone="cyan" icon={<MonitorSmartphone size={18} />} />
+                            <MetricCard label="Online" value="01" meta="Operational" tone="green" icon={<Gauge size={18} />} />
+                            <MetricCard label="Warnings" value="00" meta="Active alerts" tone="amber" icon={<TriangleAlert size={18} />} />
                         </div>
 
                         <div className="rounded-2xl border border-slate-700/70 bg-slate-950/30 p-4">
@@ -66,7 +61,7 @@ export default function VisualDashboard() {
                                 <div className="text-[10px] font-semibold uppercase tracking-[0.3em] text-slate-400">Decision engine</div>
                                 <StatusBadge label="Keep on" tone="green" />
                             </div>
-                            <div className="mb-3 text-2xl font-black text-white">PC-07</div>
+                            <div className="mb-3 text-2xl font-black text-white">PC-01</div>
                             <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.28em] text-slate-400">AI prediction</div>
                             <div className="mb-4 flex items-center justify-between rounded-xl border border-violet-400/20 bg-violet-500/10 px-3 py-2 text-violet-200">
                                 <span className="font-bold uppercase tracking-[0.2em]">Likely unused</span>
@@ -142,7 +137,7 @@ export default function VisualDashboard() {
                     <div className="rounded-3xl border border-slate-700/60 bg-slate-900/80 p-5 shadow-[0_14px_40px_rgba(2,6,23,0.4)]">
                         <SectionHeader title="Shutdown alert" eyebrow="Intervention" />
                         <div className="mb-3 text-[10px] font-semibold uppercase tracking-[0.32em] text-slate-400">System notice</div>
-                        <div className="text-3xl font-black text-white">PC-07</div>
+                        <div className="text-3xl font-black text-white">PC-01</div>
                         <div className="mt-3 text-[10px] font-semibold uppercase tracking-[0.32em] text-amber-300">Automatic shutdown in</div>
                         <div className="mt-2 text-5xl font-black tracking-tight text-amber-200">42</div>
                         <div className="mt-4 rounded-xl border border-amber-400/20 bg-amber-500/10 p-3 text-sm text-amber-100">

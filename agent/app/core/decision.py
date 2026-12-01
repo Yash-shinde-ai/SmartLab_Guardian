@@ -45,6 +45,7 @@ class WorkstationContext:
     policy_id: str | None = None
     policy_version: int | None = None
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    presence_provider: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,17 @@ class DecisionResult:
     policy_id: str | None = None
     policy_version: int | None = None
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "state": self.state.value if hasattr(self.state, "value") else str(self.state),
+            "decision": self.decision.value if hasattr(self.decision, "value") else str(self.decision),
+            "reasons": list(self.reasons),
+            "signals": self.signals,
+            "policy_id": self.policy_id,
+            "policy_version": self.policy_version,
+            "recorded_at": self.timestamp.isoformat() if self.timestamp else None,
+        }
 
 
 class DecisionEngine:
@@ -98,11 +110,20 @@ class DecisionEngine:
         return self._result(context, WorkstationState.UNKNOWN, Decision.KEEP_ON, ("INSUFFICIENT_EVIDENCE",))
 
     def _result(self, context: WorkstationContext, state: WorkstationState, decision: Decision, reasons: tuple[str, ...]) -> DecisionResult:
+        signals = {
+            "presence": context.presence.value if hasattr(context.presence, "value") else str(context.presence),
+            "presence_provider": getattr(context, "presence_provider", "unknown"),
+            "idle_seconds": context.idle_seconds,
+            "cpu_percent": context.cpu_percent,
+            "workload": context.workload.value if hasattr(context.workload, "value") else str(context.workload),
+            "schedule": context.schedule.value if hasattr(context.schedule, "value") else str(context.schedule),
+            "override": context.override,
+        }
         return DecisionResult(
             state=state,
             decision=decision,
             reasons=reasons,
-            signals={"presence": context.presence.value, "idle_seconds": context.idle_seconds, "cpu_percent": context.cpu_percent, "workload": context.workload.value, "schedule": context.schedule.value},
+            signals=signals,
             policy_id=context.policy_id,
             policy_version=context.policy_version,
             timestamp=context.timestamp,

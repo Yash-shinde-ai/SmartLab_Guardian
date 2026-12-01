@@ -15,6 +15,8 @@ import UsersPage from '../pages/UsersPage';
 import OverridesPage from '../pages/OverridesPage';
 import ReportsPage from '../pages/ReportsPage';
 import SystemHealthPage from '../pages/SystemHealthPage';
+import AssistantPage from '../pages/AssistantPage';
+import PresenceDiagnostics from '../pages/PresenceDiagnostics';
 import { ShutdownEvents, Notifications, AuditLog, Settings } from '../pages/ConfigPages';
 
 function ProtectedLayout() {
@@ -31,6 +33,7 @@ export default function AppRouter() {
         <Route path="/" element={<ProtectedLayout />}>
           <Route index element={<Navigate to="/dashboard" replace />} />
           <Route path="dashboard" element={<DashboardPage />} />
+          <Route path="assistant" element={<AssistantPage />} />
           <Route path="lab-view" element={<LabViewPage />} />
           <Route path="labs" element={<Laboratories />} />
           <Route path="computers" element={<Computers />} />
@@ -43,6 +46,7 @@ export default function AppRouter() {
           <Route path="reports" element={<ReportsPage />} />
           <Route path="overrides" element={<OverridesPage />} />
           <Route path="system-health" element={<SystemHealthPage />} />
+          <Route path="presence-diagnostics" element={<PresenceDiagnostics />} />
           <Route path="shutdown" element={<ShutdownEvents />} />
           <Route path="notifications" element={<Notifications />} />
           <Route path="users" element={<UsersPage />} />

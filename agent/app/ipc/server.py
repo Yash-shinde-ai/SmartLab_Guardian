@@ -164,17 +164,26 @@ class IPCServer:
             ).start()
 
     def _handle_pipe_connection(self, handle: Any, conn_id: int) -> None:
+        logger.debug("IPC pipe client connected (conn_id=%s)", conn_id)
         try:
-            data, _ = win32file.ReadFile(handle, 64 * 1024)
+            hr, data = win32file.ReadFile(handle, 64 * 1024)
             response = self._process(data.decode("utf-8", errors="replace"), conn_id)
-            win32file.WriteFile(handle, (json.dumps(response) + "\n").encode())
+            resp_bytes = (json.dumps(response) + "\n").encode("utf-8")
+            win32file.WriteFile(handle, resp_bytes)
+            logger.debug("IPC pipe response written (%d bytes, conn_id=%s)", len(resp_bytes), conn_id)
+            try:
+                win32file.FlushFileBuffers(handle)
+                win32pipe.DisconnectNamedPipe(handle)
+            except Exception:
+                pass
         except Exception as exc:
-            logger.debug("Pipe connection error: %s", exc)
+            logger.error("Pipe connection error (conn_id=%s): %s", conn_id, exc, exc_info=True)
         finally:
             try:
                 win32file.CloseHandle(handle)
             except Exception:
                 pass
+            logger.debug("IPC pipe connection closed (conn_id=%s)", conn_id)
         self._cleanup_conn(conn_id)
 
     # ------------------------------------------------------------------
@@ -257,8 +266,10 @@ class IPCServer:
         if handler is None:
             return error_response(IPCError.INVALID_COMMAND, f"no handler for {cmd}")
 
+        logger.debug("IPC received command=%s (conn_id=%s)", cmd, conn_id)
         try:
             data = handler(request)
+            logger.debug("IPC command=%s dispatched successfully (conn_id=%s)", cmd, conn_id)
             return ok_response(data)
         except Exception as exc:
             logger.exception("IPC handler error for %s", cmd)

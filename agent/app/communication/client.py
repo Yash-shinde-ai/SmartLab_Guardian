@@ -20,12 +20,31 @@ class BackendClient:
     def close(self) -> None:
         self._client.close()
 
-    def _post(self, path: str, payload: dict[str, Any], event_type: str, buffer_on_failure: bool = True) -> bool:
-        payload.setdefault("event_id", str(uuid4()))
+    def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        event_type: str,
+        buffer_on_failure: bool = True,
+        include_event_id: bool = True,
+    ) -> bool:
+        if include_event_id:
+            payload.setdefault("event_id", str(uuid4()))
         try:
             response = self._client.post(f"{self.base_url}{path}", json=payload)
             response.raise_for_status()
             return True
+        except httpx.HTTPStatusError as e:
+            logger.warning(
+                "Request failed with status %d for %s: %s",
+                e.response.status_code,
+                event_type,
+                e.response.text[:200],
+                extra={"event_type": event_type, "status_code": e.response.status_code},
+            )
+            if buffer_on_failure and not self.buffer.append(event_type, payload):
+                logger.error("Event buffer is full", extra={"event_type": event_type})
+            return False
         except (httpx.HTTPError, OSError):
             logger.warning("Backend unavailable", extra={"event_type": event_type})
             if buffer_on_failure and not self.buffer.append(event_type, payload):
@@ -34,6 +53,18 @@ class BackendClient:
 
     def register_device(self, payload: dict[str, Any]) -> bool:
         return self._post("/api/v1/devices/register", payload, "device_registration")
+
+    def send_heartbeat(self, payload: dict[str, Any]) -> bool:
+        """Sends dedicated lightweight workstation heartbeat. Ephemeral: does not buffer on failure."""
+        clean_payload = {k: v for k, v in payload.items() if k != "event_id"}
+        device_id = clean_payload.get("device_id", "PC-01")
+        return self._post(
+            f"/api/v1/devices/{device_id}/heartbeat",
+            clean_payload,
+            "heartbeat",
+            buffer_on_failure=False,
+            include_event_id=False,
+        )
 
     def send_telemetry(self, payload: dict[str, Any]) -> bool:
         return self._post("/api/v1/telemetry", payload, "telemetry")
@@ -49,6 +80,17 @@ class BackendClient:
 
     def send_file_activity(self, payload: dict[str, Any]) -> bool:
         return self._post("/api/v1/file-activity", payload, "file_activity")
+
+    def send_presence_diagnostics(self, payload: dict[str, Any]) -> bool:
+        """Sends metadata-only presence diagnostics report. Never buffers on failure (ephemeral)."""
+        clean_payload = {k: v for k, v in payload.items() if k != "event_id"}
+        return self._post(
+            "/api/v1/diagnostics/presence",
+            clean_payload,
+            "presence_diagnostics",
+            buffer_on_failure=False,
+            include_event_id=False,
+        )
 
     def create_admin_access_attempt(self, payload: dict[str, Any]) -> bool:
         return self._post("/api/v1/admin/access-attempt", payload, "admin_access_attempt")
@@ -72,6 +114,18 @@ class BackendClient:
 
     def end_device_session(self, session_id: str, payload: dict[str, Any]) -> bool:
         return self._post(f"/api/v1/device-sessions/{session_id}/end", {"session_id": session_id, **payload}, "device_session_end")
+
+    def send_shutdown_event(self, payload: dict[str, Any]) -> bool:
+        return self._post("/api/v1/shutdown-events", payload, "shutdown_event")
+
+    def send_decision(self, payload: dict[str, Any]) -> bool:
+        return self._post("/api/v1/decisions", payload, "decision")
+
+    def post(self, path: str, json: dict[str, Any] | None = None, **kwargs: Any) -> bool:
+        """Convenience method matching standard HTTP client conventions."""
+        payload = json or {}
+        event_type = path.strip("/").replace("/", "_").replace("-", "_")
+        return self._post(path, payload, event_type)
 
     def _request(self, method: str, path: str, payload: dict[str, Any], event_type: str, buffer_on_failure: bool = True) -> dict[str, Any] | None:
         payload.setdefault("event_id", str(uuid4()))
@@ -97,6 +151,8 @@ class BackendClient:
                 "web_activity": "/api/v1/web-activity",
                 "file_activity": "/api/v1/file-activity",
                 "admin_access_attempt": "/api/v1/admin/access-attempt",
+                "shutdown_event": "/api/v1/shutdown-events",
+                "decision": "/api/v1/decisions",
             }.get(event["event_type"])
             if event["event_type"] == "device_session_end":
                 path = f"/api/v1/device-sessions/{event['payload']['session_id']}/end"

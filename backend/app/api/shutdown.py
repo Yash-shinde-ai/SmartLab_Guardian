@@ -42,21 +42,21 @@ def record_shutdown_event(payload: ShutdownEventCreate, db: Session = Depends(ge
 def get_shutdown_status(device_id: str, db: Session = Depends(get_db), _session=Depends(require_session)):
     device = _device(db, device_id)
     _authorize_resource(db, _session, _device_lab(device), "DEVICE", device_id)
-    
+
     event = db.query(ShutdownEvent).filter_by(device_id=device_id).order_by(ShutdownEvent.created_at.desc()).first()
     if event is None or event.status in ("COMPLETED", "FAILED", "CANCELLED", "NOT_ELIGIBLE"):
         return ShutdownStatusResponse(device_id=device_id, status="NOT_ELIGIBLE" if not event else event.status)
-    
-    # Calculate remaining time if in warning or countdown
+
     remaining_seconds = None
-    if event.status in ("WARNING", "COUNTDOWN") and event.policy_id:
-        policy = db.get(MonitoringPolicy, event.policy_id)
-        if policy and event.countdown_started_at:
-            elapsed = (datetime.now(timezone.utc) - event.countdown_started_at.replace(tzinfo=timezone.utc)).total_seconds()
-            # We don't have the exact countdown time from the agent here if it's dynamic, but we can return None or a rough estimate.
-            # The UI can just show the status. 
-            pass
-            
+    policy = db.get(MonitoringPolicy, event.policy_id) if event.policy_id else None
+    warning_duration = getattr(policy, "warning_duration_seconds", None) if policy else None
+    if event.status in ("WARNING", "COUNTDOWN"):
+        anchor = event.countdown_started_at or event.warning_started_at
+        if anchor is not None and warning_duration is not None:
+            anchor_utc = anchor.replace(tzinfo=timezone.utc) if anchor.tzinfo is None else anchor.astimezone(timezone.utc)
+            elapsed = (datetime.now(timezone.utc) - anchor_utc).total_seconds()
+            remaining_seconds = max(0, int(warning_duration - elapsed))
+
     return ShutdownStatusResponse(
         device_id=device_id,
         status=event.status,

@@ -31,7 +31,7 @@ export interface DeviceOnlineData {
 }
 
 export interface WSEvent<T = any> {
-  type: 'telemetry.updated' | 'activity.updated' | 'state.changed' | 'device.online' | 'device.offline' | string;
+  type: 'telemetry.updated' | 'activity.updated' | 'state.changed' | 'device.online' | 'device.offline' | 'status.snapshot' | string;
   timestamp: string;
   device_id?: string;
   lab_id?: string;

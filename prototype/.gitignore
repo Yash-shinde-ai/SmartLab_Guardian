@@ -1,0 +1,4 @@
+# Ignore model weight files in prototype directory
+*.onnx
+*.pb
+*.tflite
