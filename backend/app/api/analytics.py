@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from ..core.database import SessionLocal
+from ..core.database import get_db as _core_get_db
 from ..models.models import Device, PCTelemetry
 from ..schemas.analytics import EnergyAnalyticsResponse
 from ..schemas.energy_estimation import (
@@ -20,17 +20,13 @@ from ..services.energy_estimation import (
     PowerMethod,
     TariffConfig,
 )
-from .auth import require_session
+from .auth import require_lab_access, require_roles, require_session
 
 router = APIRouter(prefix="/api/v1")
 
 
 def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    yield from _core_get_db()
 
 
 @router.get("/analytics/energy", response_model=EnergyAnalyticsResponse)
@@ -45,7 +41,7 @@ def get_energy_analytics(
     currency: str = Query("INR", description="Currency code (e.g. INR, USD, EUR)"),
     co2_factor: float | None = Query(0.82, ge=0.0, description="CO2 emissions factor in kg/kWh (India CEA baseline 0.82)"),
     db: Session = Depends(get_db),
-    session=Depends(require_session),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
 ) -> EnergyAnalyticsResponse:
     """Returns defensible, explainable energy savings estimates across accessible laboratories and workstations."""
     return EnergyAnalyticsService.calculate_energy_savings(
@@ -68,6 +64,7 @@ def get_energy_analytics(
 def estimate_energy(
     payload: EnergyEstimationRequest,
     db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
 ) -> EnergyEstimationResponse:
     """Estimates workstation energy consumption and potential avoided savings over an observation interval.
 
@@ -75,7 +72,7 @@ def estimate_energy(
     Strictly read-only; never triggers shutdown, modifies state, or claims physical measurement without a meter.
     """
     try:
-        # 1. Device Validation (if device_id supplied)
+        # 1. Device Validation & Lab Authorization (if device_id supplied)
         device: Device | None = None
         if payload.device_id is not None:
             device = db.get(Device, payload.device_id)
@@ -84,6 +81,13 @@ def estimate_energy(
                     status_code=404,
                     detail=f"Device '{payload.device_id}' is not registered",
                 )
+            require_lab_access(
+                session,
+                device.lab_id or device.lab_name,
+                db,
+                resource_type="ENERGY_ESTIMATION",
+                resource_id=payload.device_id,
+            )
 
         if payload.use_telemetry and payload.device_id is None:
             raise HTTPException(

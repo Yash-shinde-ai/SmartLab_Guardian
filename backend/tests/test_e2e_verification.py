@@ -145,8 +145,13 @@ def test_disabled_admin_cannot_login_or_use_existing_session():
         account.enabled = False
         db.commit()
     assert CLIENT.get("/api/v1/devices", headers=_headers(token)).status_code == 401
+    attempt_id = str(uuid.uuid4())
+    assert CLIENT.post("/api/v1/admin/access-attempt", json={
+        "event_id": attempt_id,
+        "device_id": "E2E-LOGIN",
+    }).status_code == 200
     assert CLIENT.post("/api/v1/auth/admin/login", json={
-        "event_id": str(uuid.uuid4()),
+        "event_id": attempt_id,
         "device_id": "E2E-LOGIN",
         "username": "e2e-disabled",
         "password": "e2e-disabled development password",

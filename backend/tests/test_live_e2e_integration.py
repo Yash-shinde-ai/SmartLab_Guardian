@@ -132,7 +132,7 @@ def test_ws_authenticated_ping_pong(seeded_e2e_environment):
     """Verify WebSocket connection, subprotocol negotiation, and heartbeat ping/pong."""
     env = seeded_e2e_environment
     token = get_admin_token(env["super_admin"], env["super_pwd"])
-    with CLIENT.websocket_connect(f"/api/v1/ws?token={token}") as ws:
+    with CLIENT.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{token}"]) as ws:
         ws.send_text("ping")
         data = ws.receive_text()
         assert data == "pong"
@@ -156,7 +156,7 @@ def test_complete_telemetry_lifecycle_and_live_websocket(seeded_e2e_environment)
     device_id = "PC-E2E-01"
     session_id = str(uuid.uuid4())
 
-    with CLIENT.websocket_connect(f"/api/v1/ws?token={token}") as ws:
+    with CLIENT.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{token}"]) as ws:
         # 1. Register device
         r_reg = CLIENT.post("/api/v1/devices/register", json={
             "device_id": device_id,
@@ -211,6 +211,7 @@ def test_complete_telemetry_lifecycle_and_live_websocket(seeded_e2e_environment)
             "event_id": activity_event_id,
             "device_id": device_id,
             "device_session_id": session_id,
+            "recorded_at": now_epoch,
             "idle_seconds": 12.0,
         })
         assert r_act.status_code == 202
@@ -375,7 +376,7 @@ def test_cross_lab_scoping_enforcement(seeded_e2e_environment):
 def test_invalid_websocket_token_rejected():
     """WebSocket connection with invalid token is rejected with WS 1008 policy violation."""
     with pytest.raises(Exception):
-        with CLIENT.websocket_connect("/api/v1/ws?token=MALICIOUS_FORGED_TOKEN") as ws:
+        with CLIENT.websocket_connect("/api/v1/ws", subprotocols=["bearer.MALICIOUS_FORGED_TOKEN"]) as ws:
             ws.receive_json()
 
 

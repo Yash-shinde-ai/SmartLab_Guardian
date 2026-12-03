@@ -11,6 +11,7 @@ import {
   Eye,
   KeyRound,
   LayoutDashboard,
+  LogOut,
   Menu,
   Monitor,
   Server,
@@ -20,6 +21,7 @@ import {
   User,
   Zap,
 } from 'lucide-react';
+import { ApiClient } from '../services/api';
 
 const navItems = [
   { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} /> },
@@ -42,8 +44,16 @@ const navItems = [
 export default function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [clock, setClock] = useState(new Date());
+  const [signingOut, setSigningOut] = useState(false);
   const location = useLocation();
   const currentNav = navItems.find((item) => location.pathname.startsWith(item.path))?.name || 'Dashboard';
+  const storedRole = typeof localStorage !== 'undefined' ? (localStorage.getItem('role') || 'Administrator') : 'Administrator';
+
+  const handleLogout = async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    await ApiClient.logout();
+  };
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000);
@@ -118,11 +128,21 @@ export default function DashboardLayout() {
             <div className="user-block">
               <div className="user-avatar">A</div>
               <div className="user-copy">
-                <div className="user-role">Admin</div>
+                <div className="user-role">{storedRole}</div>
                 <div className="user-name">Administrator</div>
               </div>
               <ChevronDown size={15} className="user-chevron" />
             </div>
+            <button
+              type="button"
+              className="header-pill"
+              onClick={() => void handleLogout()}
+              disabled={signingOut}
+              aria-label="Sign out"
+            >
+              <LogOut size={14} />
+              <span>{signingOut ? 'Signing out...' : 'Sign Out'}</span>
+            </button>
           </div>
         </header>
 

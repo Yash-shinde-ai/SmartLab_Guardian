@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..api.auth import require_roles
-from ..core.database import SessionLocal
+from ..core.database import get_db as _core_get_db
 from ..services.maintenance import MaintenanceService
 from ..services.rag.orchestrator import get_rag_orchestrator
 
@@ -10,11 +10,7 @@ router = APIRouter(prefix="/api/v1")
 
 
 def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    yield from _core_get_db()
 
 
 @router.get("/assistant/status")

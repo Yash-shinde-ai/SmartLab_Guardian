@@ -28,6 +28,7 @@ from starlette.testclient import TestClient
 from backend.app.core.database import SessionLocal
 from backend.app.main import app
 from backend.app.models.models import Device, Lab, PCTelemetry, ShutdownEvent
+from backend.tests.test_energy_analytics import create_admin_session
 
 
 @pytest.fixture
@@ -35,13 +36,20 @@ def client():
     return TestClient(app)
 
 
-def test_valid_energy_calculation_custom_watts(client):
+@pytest.fixture
+def admin_headers():
+    with SessionLocal() as db:
+        _, token = create_admin_session(db, f"energy-est-super-{uuid4().hex[:6]}", "SUPER_ADMIN", [])
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_valid_energy_calculation_custom_watts(client, admin_headers):
     """Test valid energy calculation with custom power draw: 100W for 3600s = 0.1 kWh."""
     payload = {
         "duration_seconds": 3600.0,
         "power_watts": 100.0,
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
     assert response.status_code == 200
     data = response.json()
 
@@ -60,7 +68,7 @@ def test_valid_energy_calculation_custom_watts(client):
     assert data["potential_savings"] is None
 
 
-def test_cost_calculation_with_configured_tariff(client):
+def test_cost_calculation_with_configured_tariff(client, admin_headers):
     """Test cost calculation when a tariff is explicitly provided: 150W for 7200s @ 9.50/kWh."""
     payload = {
         "duration_seconds": 7200.0,
@@ -68,7 +76,7 @@ def test_cost_calculation_with_configured_tariff(client):
         "tariff_per_kwh": 9.5,
         "currency": "INR",
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
     assert response.status_code == 200
     data = response.json()
 
@@ -80,14 +88,14 @@ def test_cost_calculation_with_configured_tariff(client):
     assert consumption["currency"] == "INR"
 
 
-def test_cost_unavailable_when_no_tariff_configured(client):
+def test_cost_unavailable_when_no_tariff_configured(client, admin_headers):
     """Test that cost is cleanly None when neither request nor environment configures a tariff."""
     with patch.dict(os.environ, {"SMARTLAB_TARIFF_PER_KWH": ""}):
         payload = {
             "duration_seconds": 3600.0,
             "power_watts": 100.0,
         }
-        response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+        response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
         assert response.status_code == 200
         data = response.json()
 
@@ -97,24 +105,24 @@ def test_cost_unavailable_when_no_tariff_configured(client):
         assert consumption["currency"] is None
 
 
-def test_negative_values_rejected(client):
+def test_negative_values_rejected(client, admin_headers):
     """Test that negative durations, powers, or tariffs are rejected with 422."""
     # Negative duration
-    res1 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": -100.0, "power_watts": 50.0})
+    res1 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": -100.0, "power_watts": 50.0}, headers=admin_headers)
     assert res1.status_code == 422
 
     # Negative power
-    res2 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 100.0, "power_watts": -50.0})
+    res2 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 100.0, "power_watts": -50.0}, headers=admin_headers)
     assert res2.status_code == 422
 
     # Negative tariff
-    res3 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 100.0, "power_watts": 50.0, "tariff_per_kwh": -5.0})
+    res3 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 100.0, "power_watts": 50.0, "tariff_per_kwh": -5.0}, headers=admin_headers)
     assert res3.status_code == 422
 
 
-def test_nan_and_infinity_rejected(client):
+def test_nan_and_infinity_rejected(client, admin_headers):
     """Test that non-finite numbers (NaN, Infinity) are rejected with 422."""
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", **admin_headers}
 
     # Raw NaN token in JSON payload
     res_nan = client.post(
@@ -141,7 +149,7 @@ def test_nan_and_infinity_rejected(client):
     assert res_overflow.status_code == 422
 
 
-def test_missing_telemetry_for_registered_device(client):
+def test_missing_telemetry_for_registered_device(client, admin_headers):
     """Test that requesting telemetry-based estimation for a device without telemetry returns 400."""
     dev_id = f"PC-NOTEL-{uuid4().hex[:6]}"
     with SessionLocal() as db:
@@ -159,12 +167,12 @@ def test_missing_telemetry_for_registered_device(client):
         "duration_seconds": 3600.0,
         "use_telemetry": True,
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
     assert response.status_code == 400
     assert "Missing telemetry" in response.json()["detail"]
 
 
-def test_stale_telemetry_rejected(client):
+def test_stale_telemetry_rejected(client, admin_headers):
     """Test that telemetry older than 60 seconds is rejected and not treated as zero energy."""
     dev_id = f"PC-STALE-{uuid4().hex[:6]}"
     stale_time = datetime.now(timezone.utc) - timedelta(seconds=180)
@@ -195,12 +203,12 @@ def test_stale_telemetry_rejected(client):
         "duration_seconds": 3600.0,
         "use_telemetry": True,
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
     assert response.status_code == 400
     assert "Stale telemetry" in response.json()["detail"]
 
 
-def test_fresh_telemetry_load_model_estimation(client):
+def test_fresh_telemetry_load_model_estimation(client, admin_headers):
     """Test telemetry load model estimation with fresh telemetry (CPU interpolation)."""
     dev_id = f"PC-FRESH-{uuid4().hex[:6]}"
     now_utc = datetime.now(timezone.utc)
@@ -232,7 +240,7 @@ def test_fresh_telemetry_load_model_estimation(client):
         "use_telemetry": True,
         "tariff_per_kwh": 10.0,
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
     assert response.status_code == 200
     data = response.json()
 
@@ -248,7 +256,7 @@ def test_fresh_telemetry_load_model_estimation(client):
     assert consumption["is_energy_measured"] is False
 
 
-def test_hardware_measured_provenance(client):
+def test_hardware_measured_provenance(client, admin_headers):
     """Test that providing measured_power_watts labels the result as MEASURED and calibrated."""
     payload = {
         "duration_seconds": 3600.0,
@@ -256,7 +264,7 @@ def test_hardware_measured_provenance(client):
         "tariff_per_kwh": 8.0,
         "currency": "INR",
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
     assert response.status_code == 200
     data = response.json()
 
@@ -272,34 +280,34 @@ def test_hardware_measured_provenance(client):
     assert consumption["cost"] == pytest.approx(0.68, abs=1e-6)
 
 
-def test_unknown_device_identifier_returns_404(client):
+def test_unknown_device_identifier_returns_404(client, admin_headers):
     """Test that passing an unknown device_id returns 404."""
     payload = {
         "device_id": f"NONEXISTENT-{uuid4().hex[:8]}",
         "duration_seconds": 3600.0,
         "power_watts": 100.0,
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
     assert response.status_code == 404
     assert "is not registered" in response.json()["detail"]
 
 
-def test_malformed_request_returns_422(client):
+def test_malformed_request_returns_422(client, admin_headers):
     """Test that malformed requests (missing duration, invalid types, extra fields) return 422."""
     # Missing duration_seconds
-    res1 = client.post("/api/v1/analytics/energy/estimate", json={"power_watts": 100.0})
+    res1 = client.post("/api/v1/analytics/energy/estimate", json={"power_watts": 100.0}, headers=admin_headers)
     assert res1.status_code == 422
 
     # String where float expected
-    res2 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": "not-a-number"})
+    res2 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": "not-a-number"}, headers=admin_headers)
     assert res2.status_code == 422
 
     # Extra forbidden field
-    res3 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 100.0, "unauthorized_extra_field": 123})
+    res3 = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 100.0, "unauthorized_extra_field": 123}, headers=admin_headers)
     assert res3.status_code == 422
 
 
-def test_separation_of_consumption_and_potential_savings(client):
+def test_separation_of_consumption_and_potential_savings(client, admin_headers):
     """Test that actual energy consumption is strictly separated from hypothetical avoided savings."""
     payload = {
         "duration_seconds": 3600.0,
@@ -308,7 +316,7 @@ def test_separation_of_consumption_and_potential_savings(client):
         "tariff_per_kwh": 10.0,
         "currency": "INR",
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
     assert response.status_code == 200
     data = response.json()
 
@@ -328,30 +336,30 @@ def test_separation_of_consumption_and_potential_savings(client):
     assert savings["currency"] == "INR"
 
 
-def test_state_based_power_profile(client):
+def test_state_based_power_profile(client, admin_headers):
     """Test estimating power from recognized workstation states (IDLE, SLEEP, ACTIVE)."""
     # IDLE state (default 65W)
-    res_idle = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 3600.0, "state": "IDLE"})
+    res_idle = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 3600.0, "state": "IDLE"}, headers=admin_headers)
     assert res_idle.status_code == 200
     assert res_idle.json()["consumption"]["power_watts"] == 65.0
     assert res_idle.json()["consumption"]["power_method"] == "PROFILE_IDLE"
 
     # SLEEP state (default 2W)
-    res_sleep = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 3600.0, "state": "SLEEP"})
+    res_sleep = client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 3600.0, "state": "SLEEP"}, headers=admin_headers)
     assert res_sleep.status_code == 200
     assert res_sleep.json()["consumption"]["power_watts"] == 2.0
     assert res_sleep.json()["consumption"]["power_method"] == "PROFILE_SLEEP"
 
 
-def test_endpoint_cannot_trigger_shutdown(client):
+def test_endpoint_cannot_trigger_shutdown(client, admin_headers):
     """Safety Invariant Test: Verify that calling the energy estimation endpoint cannot trigger or dispatch shutdowns."""
     # Count initial shutdown events in DB
     with SessionLocal() as db:
         initial_shutdown_count = db.query(ShutdownEvent).count()
 
     # Call endpoint multiple times
-    client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 3600.0, "power_watts": 120.0})
-    client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 7200.0, "state": "IDLE"})
+    assert client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 3600.0, "power_watts": 120.0}, headers=admin_headers).status_code == 200
+    assert client.post("/api/v1/analytics/energy/estimate", json={"duration_seconds": 7200.0, "state": "IDLE"}, headers=admin_headers).status_code == 200
 
     with SessionLocal() as db:
         final_shutdown_count = db.query(ShutdownEvent).count()
@@ -369,13 +377,12 @@ def test_endpoint_cannot_trigger_shutdown(client):
     assert os.getenv("SMARTLAB_SHUTDOWN_EXECUTION_ENABLED", "false").lower() in {"0", "false", ""}
 
 
-
-def test_route_aliasing(client):
+def test_route_aliasing(client, admin_headers):
     """Test that both /api/v1/analytics/energy/estimate and /api/v1/energy/estimate work identically."""
     payload = {"duration_seconds": 3600.0, "power_watts": 80.0}
 
-    res1 = client.post("/api/v1/analytics/energy/estimate", json=payload)
-    res2 = client.post("/api/v1/energy/estimate", json=payload)
+    res1 = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
+    res2 = client.post("/api/v1/energy/estimate", json=payload, headers=admin_headers)
 
     assert res1.status_code == 200
     assert res2.status_code == 200

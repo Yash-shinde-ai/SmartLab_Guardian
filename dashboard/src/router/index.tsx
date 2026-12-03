@@ -1,4 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { ApiClient } from '../services/api';
 import Login from '../pages/Login';
 import DashboardPage from '../pages/DashboardPage';
 import LabViewPage from '../pages/LabViewPage';
@@ -20,7 +21,7 @@ import PresenceDiagnostics from '../pages/PresenceDiagnostics';
 import { ShutdownEvents, Notifications, AuditLog, Settings } from '../pages/ConfigPages';
 
 function ProtectedLayout() {
-  return localStorage.getItem('access_token') ? <DashboardLayout /> : <Navigate to="/login" replace />;
+  return ApiClient.hasValidSession() ? <DashboardLayout /> : <Navigate to="/login" replace />;
 }
 
 export default function AppRouter() {
@@ -54,7 +55,7 @@ export default function AppRouter() {
           <Route path="settings" element={<Settings />} />
         </Route>
 
-        <Route path="*" element={<Navigate to={localStorage.getItem('access_token') ? "/dashboard" : "/login"} replace />} />
+        <Route path="*" element={<Navigate to={ApiClient.hasValidSession() ? "/dashboard" : "/login"} replace />} />
       </Routes>
     </BrowserRouter>
   );

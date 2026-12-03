@@ -1,6 +1,6 @@
 from datetime import date, datetime, time
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Time, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Time, UniqueConstraint, func, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..core.database import Base
@@ -59,8 +59,8 @@ class PCTelemetry(Base):
     cpu_percent: Mapped[float] = mapped_column(Float)
     memory_percent: Mapped[float] = mapped_column(Float)
     disk_percent: Mapped[float] = mapped_column(Float)
-    bytes_sent: Mapped[int] = mapped_column(Integer)
-    bytes_received: Mapped[int] = mapped_column(Integer)
+    bytes_sent: Mapped[int] = mapped_column(BigInteger)
+    bytes_received: Mapped[int] = mapped_column(BigInteger)
     uptime_seconds: Mapped[float] = mapped_column(Float)
 
 
@@ -73,6 +73,11 @@ class WorkstationStateHistory(Base):
     last_user_interaction: Mapped[float | None] = mapped_column(Float)
     last_interaction: Mapped[float | None] = mapped_column(Float)
     idle_seconds: Mapped[float | None] = mapped_column(Float)
+    is_fresh: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("is_fresh", True)
+        super().__init__(**kwargs)
 
 
 class WebActivity(Base):
@@ -114,7 +119,8 @@ class AdminSession(Base):
     __tablename__ = "admin_sessions"
     admin_session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     admin_id: Mapped[str] = mapped_column(ForeignKey("admin_accounts.admin_id"), index=True)
-    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    device_id: Mapped[str | None] = mapped_column(String(100), ForeignKey("devices.device_id"), index=True, nullable=True)
+    client_identity: Mapped[str] = mapped_column(String(100), nullable=False, default="WORKSTATION", server_default="WORKSTATION")
     role: Mapped[str] = mapped_column(String(30), nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -126,7 +132,8 @@ class AdminSession(Base):
 class AdminAccessEvent(Base):
     __tablename__ = "admin_access_events"
     event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    device_id: Mapped[str | None] = mapped_column(String(100), ForeignKey("devices.device_id"), index=True, nullable=True)
+    client_identity: Mapped[str] = mapped_column(String(100), nullable=False, default="WORKSTATION", server_default="WORKSTATION")
     pc_number: Mapped[str] = mapped_column(String(100), nullable=False)
     lab_name: Mapped[str] = mapped_column(String(255), nullable=False)
     attempted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -134,6 +141,16 @@ class AdminAccessEvent(Base):
     authorization_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     admin_id: Mapped[str | None] = mapped_column(ForeignKey("admin_accounts.admin_id"))
     role: Mapped[str | None] = mapped_column(String(30))
+
+
+class AuthFailureRecord(Base):
+    __tablename__ = "auth_failure_records"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(150), index=True, nullable=False)
+    client_ip: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    client_identity: Mapped[str] = mapped_column(String(100), nullable=False)
+    failed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+    cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class LabSchedule(Base):

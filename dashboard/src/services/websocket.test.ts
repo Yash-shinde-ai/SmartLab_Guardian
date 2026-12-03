@@ -56,7 +56,7 @@ describe('WebSocketService', () => {
     vi.clearAllTimers();
   });
 
-  it('starts in OFFLINE status and transitions to LIVE using Sec-WebSocket-Protocol credential', () => {
+  it('starts in OFFLINE status and transitions to LIVE using Sec-WebSocket-Protocol bearer subprotocol', () => {
     const statusChanges: string[] = [];
     const service = new WebSocketService({
       onStatusChange: (status) => statusChanges.push(status),
@@ -70,22 +70,47 @@ describe('WebSocketService', () => {
     const mockWs = MockWebSocket.instances[0];
     expect(mockWs).toBeDefined();
     expect(mockWs.url).not.toContain('token=');
-    expect(mockWs.protocols).toEqual(['mock_token_abc']);
+    expect(mockWs.url).toContain('snapshot=true');
+    expect(mockWs.protocols).toEqual(['bearer.mock_token_abc']);
 
     mockWs.simulateOpen();
     expect(service.getStatus()).toBe('LIVE');
     expect(statusChanges).toContain('LIVE');
+    expect(mockWs.sentData).toEqual([]);
   });
 
-  it('supports documented query parameter token fallback when enabled', () => {
+  it('never places authentication tokens in query parameters and handles policy close 1008', () => {
+    const onAuthError = vi.fn();
     const service = new WebSocketService({
-      useQueryFallback: true,
+      onAuthError,
     });
 
     service.connect();
     const mockWs = MockWebSocket.instances[0];
     expect(mockWs).toBeDefined();
-    expect(mockWs.url).toContain('token=mock_token_abc');
+    expect(mockWs.url).not.toContain('token=');
+    mockWs.simulateOpen();
+
+    // Server terminates socket for expired/revoked session (code 1008)
+    mockWs.readyState = WebSocket.CLOSED;
+    (mockWs.onclose as any)?.({ code: 1008 });
+
+    expect(service.getStatus()).toBe('OFFLINE');
+    expect(localStorage.getItem('access_token')).toBeNull();
+    expect(onAuthError).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses to connect and clears storage when local session expires_at has elapsed', () => {
+    localStorage.setItem('expires_at', new Date(Date.now() - 60_000).toISOString());
+    const onAuthError = vi.fn();
+    const service = new WebSocketService({ onAuthError });
+
+    service.connect();
+
+    expect(MockWebSocket.instances.length).toBe(0);
+    expect(service.getStatus()).toBe('OFFLINE');
+    expect(localStorage.getItem('access_token')).toBeNull();
+    expect(onAuthError).toHaveBeenCalledTimes(1);
   });
 
   it('dispatches parsed JSON events to onEvent callback', () => {
@@ -135,5 +160,49 @@ describe('WebSocketService', () => {
 
     service.disconnect();
     expect(service.getStatus()).toBe('OFFLINE');
+  });
+
+  it('reconnects with bearer.<token> after transient disconnect and stops if session expires during backoff', () => {
+    vi.useFakeTimers();
+    try {
+      const expiresMs = Date.now() + 2_500;
+      localStorage.setItem('expires_at', new Date(expiresMs).toISOString());
+      const onAuthError = vi.fn();
+      const service = new WebSocketService({
+        initialBackoffMs: 1000,
+        maxBackoffMs: 5000,
+        onAuthError,
+      });
+
+      service.connect();
+      expect(MockWebSocket.instances.length).toBe(1);
+      const firstWs = MockWebSocket.instances[0];
+      firstWs.simulateOpen();
+      expect(service.getStatus()).toBe('LIVE');
+
+      // Transient network close (non-1008) enters RECONNECTING and retries with bearer.<token>
+      firstWs.readyState = WebSocket.CLOSED;
+      (firstWs.onclose as any)?.({ code: 1006 });
+      expect(service.getStatus()).toBe('RECONNECTING');
+
+      vi.advanceTimersByTime(1000);
+      expect(MockWebSocket.instances.length).toBe(2);
+      const secondWs = MockWebSocket.instances[1];
+      expect(secondWs.url).not.toContain('token=');
+      expect(secondWs.protocols).toEqual(['bearer.mock_token_abc']);
+
+      // Session expires during next 2000ms backoff window -> reconnect attempt aborts cleanly
+      secondWs.readyState = WebSocket.CLOSED;
+      (secondWs.onclose as any)?.({ code: 1006 });
+      expect(service.getStatus()).toBe('RECONNECTING');
+
+      vi.advanceTimersByTime(2000);
+      expect(MockWebSocket.instances.length).toBe(2);
+      expect(service.getStatus()).toBe('OFFLINE');
+      expect(localStorage.getItem('access_token')).toBeNull();
+      expect(onAuthError).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

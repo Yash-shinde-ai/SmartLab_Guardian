@@ -1,12 +1,14 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from ..core.database import commit_with_rollback
 from ..models.models import Device, ShutdownEvent, MonitoringPolicy
 from ..schemas.shutdown import ShutdownCancelRequest, ShutdownEventCreate, ShutdownEventResponse, ShutdownStatusResponse
-from .auth import get_db, require_lab_access, require_roles, require_session
+from ..services.device_sessions import resolve_device_session_id
+from .auth import get_db, require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1")
 
@@ -33,13 +35,19 @@ def record_shutdown_event(payload: ShutdownEventCreate, db: Session = Depends(ge
         return {"status": "already_accepted"}
     
     event_data = payload.model_dump()
+    event_data["device_session_id"] = resolve_device_session_id(
+        db,
+        payload.device_id,
+        payload.device_session_id,
+        allow_inactive=False,
+    )
     db.add(ShutdownEvent(**event_data, created_at=datetime.now(timezone.utc)))
-    db.commit()
+    commit_with_rollback(db)
     return {"status": "accepted"}
 
 
 @router.get("/devices/{device_id}/shutdown-status", response_model=ShutdownStatusResponse)
-def get_shutdown_status(device_id: str, db: Session = Depends(get_db), _session=Depends(require_session)):
+def get_shutdown_status(device_id: str, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
     device = _device(db, device_id)
     _authorize_resource(db, _session, _device_lab(device), "DEVICE", device_id)
 
@@ -85,9 +93,22 @@ def cancel_shutdown(device_id: str, payload: ShutdownCancelRequest, db: Session 
 
 
 @router.get("/devices/{device_id}/shutdown-events", response_model=list[ShutdownEventResponse])
-def list_shutdown_events(device_id: str, db: Session = Depends(get_db), _session=Depends(require_session)):
+def list_shutdown_events(
+    device_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+):
     device = _device(db, device_id)
     _authorize_resource(db, _session, _device_lab(device), "DEVICE", device_id)
     
-    events = db.query(ShutdownEvent).filter_by(device_id=device_id).order_by(ShutdownEvent.created_at.desc()).all()
+    events = (
+        db.query(ShutdownEvent)
+        .filter_by(device_id=device_id)
+        .order_by(ShutdownEvent.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
     return events

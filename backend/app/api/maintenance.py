@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from ..core.database import SessionLocal
+from ..core.database import get_db as _core_get_db
 from ..models.models import MaintenanceRecord
 from ..schemas.maintenance import MaintenanceRecordCreate, MaintenanceRecordResponse, MaintenanceRecordUpdate
 from ..services.maintenance import MaintenanceService
@@ -12,11 +12,7 @@ maintenance_service = MaintenanceService()
 
 
 def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    yield from _core_get_db()
 
 
 def authorized_device(device_id: str, db: Session, session):
@@ -41,9 +37,15 @@ def update_maintenance_record(record_id: str, payload: MaintenanceRecordUpdate, 
 
 
 @router.get("/devices/{device_id}/maintenance", response_model=list[MaintenanceRecordResponse])
-def maintenance_history(device_id: str, db: Session = Depends(get_db), session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
+def maintenance_history(
+    device_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+):
     authorized_device(device_id, db, session)
-    return maintenance_service.history(db, device_id, session)
+    return maintenance_service.history(db, device_id, session, limit=limit, offset=offset)
 
 
 @router.get("/devices/{device_id}/maintenance/latest", response_model=MaintenanceRecordResponse | None)

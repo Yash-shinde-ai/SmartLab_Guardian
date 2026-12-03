@@ -186,7 +186,7 @@ def test_websocket_status_snapshot_on_connect(client, test_db):
     test_db.commit()
 
     # Connect to WebSocket with snapshot=true -> snapshot shows initial state OFFLINE
-    with client.websocket_connect(f"/api/v1/ws?token={raw_token}&snapshot=true") as ws:
+    with client.websocket_connect("/api/v1/ws?snapshot=true", subprotocols=[f"bearer.{raw_token}"]) as ws:
         snapshot = ws.receive_json()
         assert snapshot["type"] == "status.snapshot"
         assert snapshot["device_id"] == "PC-01"
@@ -196,7 +196,7 @@ def test_websocket_status_snapshot_on_connect(client, test_db):
     client.post("/api/v1/devices/PC-01/heartbeat", json={"device_id": "PC-01"})
 
     # Reconnect to WebSocket with snapshot=true -> snapshot immediately shows ACTIVE
-    with client.websocket_connect(f"/api/v1/ws?token={raw_token}&snapshot=true") as ws:
+    with client.websocket_connect("/api/v1/ws?snapshot=true", subprotocols=[f"bearer.{raw_token}"]) as ws:
         snapshot2 = ws.receive_json()
         assert snapshot2["type"] == "status.snapshot"
         assert snapshot2["device_id"] == "PC-01"

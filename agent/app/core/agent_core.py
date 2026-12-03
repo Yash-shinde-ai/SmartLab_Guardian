@@ -75,6 +75,8 @@ class AgentCore:
         self.stop_event = threading.Event()
         self.state = LifecycleState.STOPPED
         self.device_session_id = str(uuid.uuid4())
+        self._device_registered = False
+        self._device_session_confirmed = False
         self.sessions = ApplicationSessionManager()
 
         if presence_provider is not None:
@@ -211,15 +213,27 @@ class AgentCore:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def _ensure_backend_session(self) -> None:
+        if not self._device_registered:
+            reg_result = self.client.register_device(self.identity.as_dict())
+            self._device_registered = reg_result is not False
+        if not self._device_session_confirmed:
+            session_result = self.client.start_device_session({
+                "session_id": self.device_session_id,
+                "device_id": self.identity.device_id,
+                "mode": str(self.mode_manager.agent_mode),
+            })
+            if session_result is not None:
+                self.device_session_id = session_result
+                self._device_session_confirmed = True
+            elif not isinstance(self.client, BackendClient):
+                # Test doubles may not return a session string
+                self._device_session_confirmed = True
+
     def start(self) -> None:
         configure_logging(self.config.log_level)
         self.state = LifecycleState.STARTING
-        self.client.register_device(self.identity.as_dict())
-        self.client.start_device_session({
-            "session_id": self.device_session_id,
-            "device_id": self.identity.device_id,
-            "mode": str(self.mode_manager.agent_mode),
-        })
+        self._ensure_backend_session()
         if hasattr(self.client, "send_heartbeat"):
             self.client.send_heartbeat({
                 "device_id": self.identity.device_id,
@@ -246,6 +260,8 @@ class AgentCore:
         self.state = LifecycleState.RUNNING
 
     def run(self) -> None:
+        import logging
+        core_logger = logging.getLogger("agent.core")
         self.start()
         telemetry = SystemTelemetry()
         activity = UserActivityMonitor()
@@ -253,32 +269,57 @@ class AgentCore:
         web_activity = WebActivityMonitor(self.config.web_monitor_enabled)
         try:
             while not self.stop_event.is_set():
+                try:
+                    self._ensure_backend_session()
+                except Exception as e:
+                    core_logger.warning("Failed to ensure backend session: %s", e)
+
                 if hasattr(self.client, "send_heartbeat"):
-                    self.client.send_heartbeat({
+                    try:
+                        self.client.send_heartbeat({
+                            "device_id": self.identity.device_id,
+                            "pc_number": self.identity.pc_number,
+                            "status": "active",
+                            "timestamp": time.time(),
+                        })
+                    except Exception as e:
+                        core_logger.warning("Failed to send heartbeat: %s", e)
+
+                active_session_id = self.device_session_id if self._device_session_confirmed else None
+                snapshot = None
+                try:
+                    snapshot = telemetry.collect()
+                    self.client.send_telemetry({
                         "device_id": self.identity.device_id,
-                        "pc_number": self.identity.pc_number,
-                        "status": "active",
-                        "timestamp": time.time(),
+                        "device_session_id": active_session_id,
+                        **snapshot.as_dict(),
                     })
-                snapshot = telemetry.collect()
-                self.client.send_telemetry({
-                    "device_id": self.identity.device_id,
-                    "device_session_id": self.device_session_id,
-                    **snapshot.as_dict(),
-                })
-                state = activity.current_state()
-                self.client.send_activity({
-                    "device_id": self.identity.device_id,
-                    "device_session_id": self.device_session_id,
-                    **state.__dict__,
-                })
-                process_name = applications.active_process_name() if self.config.application_monitor_enabled else None
-                closed, current = self.sessions.observe(process_name, time.time())
-                if closed:
-                    self._send_application_session(closed)
-                web_event = web_activity.collect(self.identity.device_id, self.device_session_id)
-                if web_event:
-                    self.client.send_web_activity(web_event.as_dict())
+                except Exception as e:
+                    core_logger.warning("Telemetry collection/transmission failed: %s", e)
+
+                state = None
+                try:
+                    state = activity.current_state()
+                    self.client.send_activity({
+                        "device_id": self.identity.device_id,
+                        "device_session_id": active_session_id,
+                        "recorded_at": time.time(),
+                        **state.__dict__,
+                    })
+                except Exception as e:
+                    core_logger.warning("Activity collection/transmission failed: %s", e)
+
+                try:
+                    process_name = applications.active_process_name() if self.config.application_monitor_enabled else None
+                    closed, current = self.sessions.observe(process_name, time.time())
+                    if closed:
+                        self._send_application_session(closed)
+                    if self._device_session_confirmed:
+                        web_event = web_activity.collect(self.identity.device_id, self.device_session_id)
+                        if web_event:
+                            self.client.send_web_activity(web_event.as_dict())
+                except Exception as e:
+                    core_logger.warning("Application/web activity tracking failed: %s", e)
 
                 # Collect presence and evaluate Workstation Intelligence
                 try:
@@ -299,9 +340,9 @@ class AgentCore:
                     "presence": reading.state,
                     "presence_provider": reading.provider_name,
                     "idle_seconds": state.idle_seconds if state else None,
-                    "cpu_percent": snapshot.cpu_percent,
-                    "memory_percent": snapshot.memory_percent,
-                    "disk_percent": snapshot.disk_percent,
+                    "cpu_percent": snapshot.cpu_percent if snapshot else None,
+                    "memory_percent": snapshot.memory_percent if snapshot else None,
+                    "disk_percent": snapshot.disk_percent if snapshot else None,
                 }
                 try:
                     from .decision import WorkstationContext
@@ -310,7 +351,7 @@ class AgentCore:
                     if hasattr(self.client, 'send_decision'):
                         decision_payload = {
                             "device_id": self.identity.device_id,
-                            "device_session_id": self.device_session_id,
+                            "device_session_id": active_session_id,
                             "state": result.state.value if hasattr(result.state, "value") else str(result.state),
                             "decision": result.decision.value if hasattr(result.decision, "value") else str(result.decision),
                             "reason": ",".join(result.reasons) if result.reasons else "NONE",
@@ -320,8 +361,7 @@ class AgentCore:
                         }
                         self.client.send_decision(decision_payload)
                 except Exception as e:
-                    import logging
-                    logging.getLogger("agent.core").error(f"Failed to evaluate workstation: {e}")
+                    core_logger.error(f"Failed to evaluate workstation: {e}")
                 
                 # Isolated diagnostics-only webcam presence evaluation (metadata only)
                 if self.webcam_diagnostics_provider is not None and getattr(self.config, "webcam_presence_enabled", False):
@@ -331,10 +371,12 @@ class AgentCore:
                         diag_payload["device_id"] = self.identity.device_id
                         self.client.send_presence_diagnostics(diag_payload)
                     except Exception as e:
-                        import logging
-                        logging.getLogger("agent.core").warning(f"Webcam presence diagnostics evaluation failed: {e}")
+                        core_logger.warning(f"Webcam presence diagnostics evaluation failed: {e}")
 
-                self.client.flush()
+                try:
+                    self.client.flush()
+                except Exception as e:
+                    core_logger.warning("Failed to flush buffered events: %s", e)
                 self.stop_event.wait(self.config.telemetry_interval)
         except Exception:
             self.state = LifecycleState.ERROR
@@ -365,10 +407,11 @@ class AgentCore:
         closed = self.sessions.finish(time.time())
         if closed:
             self._send_application_session(closed)
-        self.client.end_device_session(
-            self.device_session_id,
-            {"ended_at": datetime.now(timezone.utc).timestamp(), "status": "stopped"},
-        )
+        if self.device_session_id and self._device_session_confirmed:
+            self.client.end_device_session(
+                self.device_session_id,
+                {"ended_at": datetime.now(timezone.utc).timestamp(), "status": "stopped"},
+            )
         self.client.flush(max_attempts=1)
         self.client.close()
         self.state = LifecycleState.STOPPED
@@ -380,5 +423,5 @@ class AgentCore:
             "started_at": session.started_at,
             "ended_at": session.ended_at,
             "duration_seconds": session.duration_seconds,
-            "device_session_id": self.device_session_id,
+            "device_session_id": self.device_session_id if self._device_session_confirmed else None,
         })

@@ -171,3 +171,98 @@ describe('ApiClient dashboard stats and audit logs', () => {
         );
     });
 });
+
+describe('ApiClient Stage 2B authentication and session lifecycle', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+    });
+
+    it('logs in using WEB_DASHBOARD identity rather than hardcoded PC-01 and stores session metadata', async () => {
+        const expiresAt = new Date(Date.now() + 30 * 60_000).toISOString();
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'PENDING' }), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({
+                admin_session_id: 'sess-123',
+                admin_id: 'adm-123',
+                device_id: 'WEB_DASHBOARD',
+                access_token: 'tok-xyz',
+                role: 'SUPER_ADMIN',
+                expires_at: expiresAt,
+            }), { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await ApiClient.login({ username: 'admin', password: 'SuperSecretPassword123!' });
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const attemptBody = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
+        const loginBody = JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string);
+        expect(attemptBody.device_id).toBe('WEB_DASHBOARD');
+        expect(attemptBody.device_id).not.toBe('PC-01');
+        expect(loginBody.device_id).toBe('WEB_DASHBOARD');
+        expect(loginBody.event_id).toBe(attemptBody.event_id);
+        expect(localStorage.getItem('access_token')).toBe('tok-xyz');
+        expect(localStorage.getItem('admin_id')).toBe('adm-123');
+        expect(localStorage.getItem('expires_at')).toBe(expiresAt);
+    });
+
+    it('uses an explicit or configured dynamic device_id when provided', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'PENDING' }), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({
+                access_token: 'tok-dyn',
+                role: 'LAB_ADMIN',
+                expires_at: new Date(Date.now() + 60_000).toISOString(),
+            }), { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await ApiClient.login({ username: 'lab', password: 'SecretPassword123!', device_id: 'PC-LAB-09' });
+
+        const attemptBody = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
+        expect(attemptBody.device_id).toBe('PC-LAB-09');
+    });
+
+    it('calls server-side POST /auth/admin/logout and clears local storage cleanly', async () => {
+        localStorage.setItem('access_token', 'tok-active');
+        localStorage.setItem('role', 'SUPER_ADMIN');
+        localStorage.setItem('admin_id', 'adm-1');
+        localStorage.setItem('expires_at', new Date(Date.now() + 60_000).toISOString());
+
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ status: 'LOGGED_OUT' }), { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await ApiClient.logout();
+
+        expect(fetchMock).toHaveBeenCalledWith(
+            '/api/v1/auth/admin/logout',
+            expect.objectContaining({
+                method: 'POST',
+                headers: expect.objectContaining({
+                    Authorization: 'Bearer tok-active',
+                }),
+            }),
+        );
+        expect(localStorage.getItem('access_token')).toBeNull();
+        expect(localStorage.getItem('role')).toBeNull();
+        expect(localStorage.getItem('admin_id')).toBeNull();
+        expect(localStorage.getItem('expires_at')).toBeNull();
+    });
+
+    it('clears expired local sessions consistently before making requests and on 401 responses', async () => {
+        localStorage.setItem('access_token', 'tok-expired');
+        localStorage.setItem('expires_at', new Date(Date.now() - 10_000).toISOString());
+        const fetchMock = vi.fn();
+        vi.stubGlobal('fetch', fetchMock);
+
+        await expect(ApiClient.getDevices()).rejects.toThrow('Session expired');
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(localStorage.getItem('access_token')).toBeNull();
+
+        localStorage.setItem('access_token', 'tok-revoked');
+        localStorage.setItem('expires_at', new Date(Date.now() + 60_000).toISOString());
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: 'Authentication required' }), { status: 401 })));
+
+        await expect(ApiClient.getDevices()).rejects.toThrow('Authentication required');
+        expect(localStorage.getItem('access_token')).toBeNull();
+    });
+});

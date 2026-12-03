@@ -13,6 +13,7 @@ class AuthService:
     session_minutes = 30
     max_failures = 5
     lock_minutes = 5
+    max_ip_failures = 20
 
     def create_account(self, db: Session, username: str, password: str, role: str) -> AdminAccount:
         if role not in {"SUPER_ADMIN", "LAB_ADMIN", "FACULTY", "STUDENT"}:
@@ -39,13 +40,21 @@ class AuthService:
         except (ValueError, TypeError):
             return False
 
-    def create_session(self, db: Session, account: AdminAccount, device_id: str) -> tuple[AdminSession, str]:
+    def create_session(self, db: Session, account: AdminAccount, device_id: str | None) -> tuple[AdminSession, str]:
         now = datetime.now(timezone.utc)
         token = secrets.token_urlsafe(32)
+        normalized_identity = (device_id or "").strip() or "WEB_DASHBOARD"
+        db_device_id = None if normalized_identity == "WEB_DASHBOARD" else normalized_identity
         session = AdminSession(
-            admin_session_id=str(uuid.uuid4()), admin_id=account.admin_id, device_id=device_id,
-            role=account.role, token_hash=hashlib.sha256(token.encode()).hexdigest(),
-            started_at=now, expires_at=now + timedelta(minutes=self.session_minutes), status="ACTIVE",
+            admin_session_id=str(uuid.uuid4()),
+            admin_id=account.admin_id,
+            device_id=db_device_id,
+            client_identity=normalized_identity,
+            role=account.role,
+            token_hash=hashlib.sha256(token.encode()).hexdigest(),
+            started_at=now,
+            expires_at=now + timedelta(minutes=self.session_minutes),
+            status="ACTIVE",
         )
         db.add(session)
         return session, token

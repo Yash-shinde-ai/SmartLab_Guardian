@@ -8,9 +8,9 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from .auth import require_session
-from ..core.database import SessionLocal
-from ..models.models import Device
+from .auth import require_roles
+from ..core.database import get_db as _core_get_db
+from ..models.models import AdminLabAssignment, Device, Lab
 from ..schemas.presence_diagnostics import (
     PresenceDiagnosticsReport,
     PresenceDiagnosticsResponse,
@@ -24,11 +24,7 @@ router = APIRouter(prefix="/api/v1/diagnostics", tags=["presence_diagnostics"])
 
 
 def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    yield from _core_get_db()
 
 
 @router.post("/presence", status_code=202)
@@ -65,18 +61,30 @@ async def report_presence_diagnostics(
 def get_presence_diagnostics(
     device_id: Optional[str] = Query(None, description="Target workstation device ID"),
     db: Session = Depends(get_db),
-    session=Depends(require_session),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
 ) -> PresenceDiagnosticsResponse:
     """Returns presence diagnostics metadata for a workstation.
     
     Enforces laboratory access scoping and staleness checks.
     """
     if device_id is None:
-        # Resolve to first device accessible by the admin
-        query = db.query(Device)
-        if session.role != "SUPER_ADMIN" and session.assigned_lab_ids:
-            query = query.filter(Device.lab_id.in_(session.assigned_lab_ids))
-        device = query.first()
+        # Resolve to first accessible workstation for the caller's scope
+        query = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD")
+        if session.role != "SUPER_ADMIN":
+            assigned_lab_ids = [
+                row[0]
+                for row in db.query(AdminLabAssignment.lab_id)
+                .filter_by(admin_id=session.admin_id, active=True)
+                .all()
+            ]
+            if not assigned_lab_ids:
+                raise HTTPException(status_code=403, detail="Laboratory access denied")
+            assigned_labs = db.query(Lab).filter(Lab.lab_id.in_(assigned_lab_ids)).all()
+            assigned_lab_names = [lab.name for lab in assigned_labs]
+            query = query.filter(
+                (Device.lab_id.in_(assigned_lab_ids)) | (Device.lab_name.in_(assigned_lab_names))
+            )
+        device = query.order_by(Device.device_id.asc()).first()
         if device is None:
             raise HTTPException(status_code=404, detail="No registered workstations found")
         device_id = device.device_id

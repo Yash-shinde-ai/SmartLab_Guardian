@@ -47,8 +47,9 @@ TABLE_ORDER = (
     "maintenance_records",
     "maintenance_audit_events",
     "alerts",
+    "auth_failure_records",
 )
-OPTIONAL_SOURCE_TABLES = {"maintenance_records", "maintenance_audit_events", "alerts"}
+OPTIONAL_SOURCE_TABLES = {"maintenance_records", "maintenance_audit_events", "alerts", "auth_failure_records"}
 
 
 class MigrationPreflightError(RuntimeError):

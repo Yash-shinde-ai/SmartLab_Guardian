@@ -54,12 +54,14 @@ class MaintenanceService:
         db.refresh(record)
         return record
 
-    def history(self, db: Session, device_id: str, session: AdminSession) -> list[MaintenanceRecord]:
+    def history(self, db: Session, device_id: str, session: AdminSession, limit: int = 100, offset: int = 0) -> list[MaintenanceRecord]:
         device = self.get_device(db, device_id)
         rows = (
             db.query(MaintenanceRecord)
             .filter(MaintenanceRecord.device_id == device.device_id)
             .order_by(MaintenanceRecord.maintenance_date.desc(), MaintenanceRecord.created_at.desc(), MaintenanceRecord.record_id.desc())
+            .offset(offset)
+            .limit(limit)
             .all()
         )
         if rows:

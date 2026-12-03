@@ -17,13 +17,79 @@ import type {
 } from '../types/models';
 
 const API_BASE = `${import.meta.env.VITE_API_BASE_URL || ''}/api/v1`.replace(/\/+$/, '');
+const ACCESS_TOKEN_KEY = 'access_token';
+const ROLE_KEY = 'role';
+const ADMIN_ID_KEY = 'admin_id';
+const EXPIRES_AT_KEY = 'expires_at';
+const DASHBOARD_DEVICE_ID_KEY = 'dashboard_device_id';
+const DEFAULT_DASHBOARD_IDENTITY = 'WEB_DASHBOARD';
 
 export class ApiClient {
-  private static getToken() {
-    return localStorage.getItem('access_token');
+  static clearSession(): void {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(ACCESS_TOKEN_KEY);
+    localStorage.removeItem(ROLE_KEY);
+    localStorage.removeItem(ADMIN_ID_KEY);
+    localStorage.removeItem(EXPIRES_AT_KEY);
+  }
+
+  static hasValidSession(): boolean {
+    if (typeof localStorage === 'undefined') return false;
+    const token = localStorage.getItem(ACCESS_TOKEN_KEY);
+    if (!token) return false;
+    const expiresAt = localStorage.getItem(EXPIRES_AT_KEY);
+    if (expiresAt) {
+      const expiresMs = Date.parse(expiresAt);
+      if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+        this.clearSession();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static getToken(): string | null {
+    return this.hasValidSession() ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
+  }
+
+  private static handleUnauthorized(): void {
+    this.clearSession();
+    if (typeof window !== 'undefined' && window.location && window.location.pathname !== '/login') {
+      window.location.href = '/login';
+    }
+  }
+
+  private static resolveLoginDeviceId(explicitDeviceId?: string): string {
+    const trimmedExplicit = typeof explicitDeviceId === 'string' ? explicitDeviceId.trim() : '';
+    if (trimmedExplicit) return trimmedExplicit;
+    const storedId = typeof localStorage !== 'undefined'
+      ? (localStorage.getItem(DASHBOARD_DEVICE_ID_KEY) || '').trim()
+      : '';
+    if (storedId) return storedId;
+    const configuredId = (import.meta.env.VITE_DASHBOARD_DEVICE_ID || '').trim();
+    if (configuredId) return configuredId;
+    return DEFAULT_DASHBOARD_IDENTITY;
+  }
+
+  private static createEventId(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    return `WEB-LOGIN-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   }
 
   private static async request<T>(path: string, options: RequestInit = {}): Promise<T> {
+    const isAuthAttemptOrLogin =
+      path.startsWith('/auth/admin/login') ||
+      path.startsWith('/admin/access-attempt') ||
+      path.startsWith('/auth/admin/logout');
+
+    const rawToken = typeof localStorage !== 'undefined' ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
+    if (rawToken && !isAuthAttemptOrLogin && !this.hasValidSession()) {
+      this.handleUnauthorized();
+      throw new Error('Session expired');
+    }
+
     const token = this.getToken();
     const headers = new Headers(options.headers);
 
@@ -41,11 +107,7 @@ export class ApiClient {
     });
 
     if (response.status === 401 && !path.startsWith('/auth/admin/login')) {
-      localStorage.removeItem('access_token');
-      localStorage.removeItem('role');
-      if (window.location.pathname !== '/login') {
-        window.location.href = '/login';
-      }
+      this.handleUnauthorized();
     }
 
     if (!response.ok) {
@@ -59,11 +121,10 @@ export class ApiClient {
   }
 
   // Auth
-  static async login(payload: any) {
-    const event_id = "WEB-LOGIN-" + Date.now();
-    const device_id = "PC-01";
+  static async login(payload: { username: string; password: string; device_id?: string }) {
+    const event_id = this.createEventId();
+    const device_id = this.resolveLoginDeviceId(payload?.device_id);
 
-    // Create access attempt for canonical PC-01
     await this.request<any>('/admin/access-attempt', {
       method: 'POST',
       body: JSON.stringify({
@@ -81,17 +142,34 @@ export class ApiClient {
         device_id,
       }),
     });
-    if (res.access_token) {
-      localStorage.setItem('access_token', res.access_token);
-      localStorage.setItem('role', res.role);
+    if (res.access_token && typeof localStorage !== 'undefined') {
+      localStorage.setItem(ACCESS_TOKEN_KEY, res.access_token);
+      if (res.role) localStorage.setItem(ROLE_KEY, res.role);
+      if (res.admin_id) localStorage.setItem(ADMIN_ID_KEY, res.admin_id);
+      if (res.expires_at) localStorage.setItem(EXPIRES_AT_KEY, res.expires_at);
     }
     return res;
   }
 
-  static logout() {
-    localStorage.removeItem('access_token');
-    localStorage.removeItem('role');
-    window.location.href = '/login';
+  static async logout(): Promise<void> {
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
+    try {
+      if (token) {
+        await fetch(`${API_BASE}/auth/admin/logout`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({}),
+        }).catch(() => undefined);
+      }
+    } finally {
+      this.clearSession();
+      if (typeof window !== 'undefined' && window.location) {
+        window.location.href = '/login';
+      }
+    }
   }
 
   // Assistant / RAG

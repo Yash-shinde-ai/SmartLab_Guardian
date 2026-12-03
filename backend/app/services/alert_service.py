@@ -15,6 +15,8 @@ class AlertService:
     def get_scoped_lab_ids(session: AdminSession, db: Session) -> Optional[set[str]]:
         if session.role == "SUPER_ADMIN":
             return None
+        if session.role not in {"LAB_ADMIN", "FACULTY"}:
+            raise PermissionError("Insufficient role")
         assignments = db.query(AdminLabAssignment).filter_by(admin_id=session.admin_id, active=True).all()
         return {a.lab_id for a in assignments}
 
@@ -67,9 +69,17 @@ class AlertService:
         )
 
         if scoped_labs is not None:
-            query = query.filter(or_(Alert.lab_id.in_(scoped_labs), Alert.lab_id.is_(None)))
+            if not scoped_labs:
+                query = query.filter(False)
+            else:
+                query = query.filter(Alert.lab_id.in_(scoped_labs))
 
         if lab_id and lab_id != "All Laboratories":
+            if scoped_labs is not None:
+                matched_labs = db.query(Lab).filter(or_(Lab.lab_id == lab_id, Lab.name == lab_id)).all()
+                matched_ids = {l.lab_id for l in matched_labs}
+                if (not matched_ids and lab_id not in scoped_labs) or (matched_ids and not matched_ids.issubset(scoped_labs)):
+                    raise PermissionError("Laboratory access denied")
             query = query.filter(or_(Alert.lab_id == lab_id, Device.lab_name == lab_id, Lab.name == lab_id))
 
         if severity and severity != "All Severity":
@@ -79,6 +89,15 @@ class AlertService:
             query = query.filter(func.upper(Alert.status) == status.upper())
 
         if device_id:
+            if scoped_labs is not None:
+                target_device = db.get(Device, device_id)
+                if target_device is not None:
+                    dev_lab_id = target_device.lab_id
+                    if dev_lab_id is None and target_device.lab_name:
+                        dev_lab = db.query(Lab).filter_by(name=target_device.lab_name).first()
+                        dev_lab_id = dev_lab.lab_id if dev_lab is not None else None
+                    if dev_lab_id not in scoped_labs:
+                        raise PermissionError("Laboratory access denied")
             query = query.filter(Alert.device_id == device_id)
 
         if category and category != "All":
@@ -105,7 +124,10 @@ class AlertService:
         # Calculate summary counts for scoped labs
         summary_query = db.query(Alert)
         if scoped_labs is not None:
-            summary_query = summary_query.filter(or_(Alert.lab_id.in_(scoped_labs), Alert.lab_id.is_(None)))
+            if not scoped_labs:
+                summary_query = summary_query.filter(False)
+            else:
+                summary_query = summary_query.filter(Alert.lab_id.in_(scoped_labs))
         all_scoped_alerts = summary_query.all()
 
         critical_count = sum(1 for a in all_scoped_alerts if a.severity.upper() == "CRITICAL" and a.status.upper() in ("OPEN", "ACKNOWLEDGED"))
