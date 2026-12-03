@@ -5,14 +5,11 @@ from sqlalchemy.orm import Session
 
 from ..models.models import ApplicationUsage, Device, DeviceSession, FileActivity, WebActivity
 from ..schemas.monitoring import FileActivityCreate, WebActivityCreate
-from ..core.database import commit_with_rollback, get_db as _core_get_db
+from ..core.database import commit_with_rollback, get_db
+from ..services.device_auth import require_device, require_device_for_id
 from .auth import require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1")
-
-
-def get_db():
-    yield from _core_get_db()
 
 
 def validate_context(db: Session, device_id: str, session_id: str) -> None:
@@ -24,7 +21,12 @@ def validate_context(db: Session, device_id: str, session_id: str) -> None:
 
 
 @router.post("/web-activity", status_code=202)
-def receive_web_activity(payload: WebActivityCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+def receive_web_activity(
+    payload: WebActivityCreate,
+    authenticated_device=Depends(require_device),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    require_device_for_id(authenticated_device, payload.device_id)
     validate_context(db, payload.device_id, payload.device_session_id)
     if db.query(WebActivity).filter_by(event_id=payload.event_id).first() is not None:
         return {"status": "already_accepted"}
@@ -36,7 +38,12 @@ def receive_web_activity(payload: WebActivityCreate, db: Session = Depends(get_d
 
 
 @router.post("/file-activity", status_code=202)
-def receive_file_activity(payload: FileActivityCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+def receive_file_activity(
+    payload: FileActivityCreate,
+    authenticated_device=Depends(require_device),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    require_device_for_id(authenticated_device, payload.device_id)
     validate_context(db, payload.device_id, payload.device_session_id)
     if db.query(FileActivity).filter_by(event_id=payload.event_id).first() is not None:
         return {"status": "already_accepted"}

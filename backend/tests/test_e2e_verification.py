@@ -13,6 +13,7 @@ from backend.app.services.auth import AuthService
 
 CLIENT = TestClient(app)
 AUTH = AuthService()
+E2E_DEVICE_TOKENS: dict[str, str] = {}
 
 
 def _seed_development_fixture() -> None:
@@ -35,12 +36,14 @@ def _seed_development_fixture() -> None:
         db.commit()
 
     for device_id, lab_name in (("E2E-PC-A", "E2E-LAB-A"), ("E2E-PC-B", "E2E-LAB-B"), ("E2E-LOGIN", "E2E-LAB-A")):
-        CLIENT.post("/api/v1/devices/register", json={
+        registration = CLIENT.post("/api/v1/devices/register", json={
             "device_id": device_id,
             "pc_number": device_id,
             "device_name": device_id,
             "lab_name": lab_name,
         })
+        assert registration.status_code == 200
+        E2E_DEVICE_TOKENS[device_id] = registration.json()["device_token"]
 
 
 def _login(username: str, password: str, device_id: str = "E2E-LOGIN") -> str:
@@ -62,6 +65,7 @@ def _headers(token: str) -> dict[str, str]:
 
 def setup_module() -> None:
     _seed_development_fixture()
+    device_headers = {"X-Device-Token": E2E_DEVICE_TOKENS["E2E-PC-A"]}
     telemetry = CLIENT.post("/api/v1/telemetry", json={
         "event_id": "e2e-telemetry-a",
         "device_id": "E2E-PC-A",
@@ -72,7 +76,7 @@ def setup_module() -> None:
         "bytes_sent": 1,
         "bytes_received": 2,
         "uptime_seconds": 100,
-    })
+    }, headers=device_headers)
     assert telemetry.status_code == 202
     session_id = str(uuid.uuid4())
     session = CLIENT.post("/api/v1/device-sessions", json={
@@ -80,7 +84,7 @@ def setup_module() -> None:
         "session_id": session_id,
         "device_id": "E2E-PC-A",
         "mode": "USER / STUDENT MODE",
-    })
+    }, headers=device_headers)
     assert session.status_code == 200
     assert CLIENT.post("/api/v1/application-sessions", json={
         "event_id": "e2e-application-a",
@@ -90,7 +94,7 @@ def setup_module() -> None:
         "started_at": time.time() - 60,
         "ended_at": None,
         "duration_seconds": 60,
-    }).status_code == 202
+    }, headers=device_headers).status_code == 202
     assert CLIENT.post("/api/v1/web-activity", json={
         "event_id": "e2e-web-a",
         "device_id": "E2E-PC-A",
@@ -99,7 +103,7 @@ def setup_module() -> None:
         "domain": "example.test",
         "url_path": None,
         "timestamp": time.time(),
-    }).status_code == 202
+    }, headers=device_headers).status_code == 202
     assert CLIENT.post("/api/v1/file-activity", json={
         "event_id": "e2e-file-a",
         "device_id": "E2E-PC-A",
@@ -110,7 +114,7 @@ def setup_module() -> None:
         "file_extension": ".txt",
         "directory": "C:/Development",
         "process_name": "python.exe",
-    }).status_code == 202
+    }, headers=device_headers).status_code == 202
 
 
 def test_authenticated_rest_path_and_unauthorized_rejection():

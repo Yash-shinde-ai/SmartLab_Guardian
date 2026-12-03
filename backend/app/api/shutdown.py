@@ -8,7 +8,9 @@ from ..core.database import commit_with_rollback
 from ..models.models import Device, ShutdownEvent, MonitoringPolicy
 from ..schemas.shutdown import ShutdownCancelRequest, ShutdownEventCreate, ShutdownEventResponse, ShutdownStatusResponse
 from ..services.device_sessions import resolve_device_session_id
-from .auth import get_db, require_lab_access, require_roles
+from ..services.device_auth import require_device, require_device_for_id
+from ..core.database import get_db
+from .auth import require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1")
 
@@ -29,7 +31,12 @@ def _authorize_resource(db: Session, session, lab_id: str, resource_type: str, r
 
 
 @router.post("/shutdown-events", status_code=202)
-def record_shutdown_event(payload: ShutdownEventCreate, db: Session = Depends(get_db)):
+def record_shutdown_event(
+    payload: ShutdownEventCreate,
+    authenticated_device=Depends(require_device),
+    db: Session = Depends(get_db),
+):
+    require_device_for_id(authenticated_device, payload.device_id)
     _device(db, payload.device_id)
     if db.get(ShutdownEvent, payload.event_id) is not None:
         return {"status": "already_accepted"}

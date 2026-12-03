@@ -24,6 +24,8 @@ class Device(Base):
     lab_name: Mapped[str] = mapped_column(String(255), nullable=False)
     lab_id: Mapped[str | None] = mapped_column(ForeignKey("labs.lab_id"), index=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    device_token_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    device_token_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class DeviceSession(Base):

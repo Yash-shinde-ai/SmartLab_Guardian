@@ -50,6 +50,21 @@ def test_db():
         if not admin:
             auth.create_account(session, "hb-admin", "adminpass123", "SUPER_ADMIN")
         session.commit()
+        with TestClient(app) as registration_client:
+            registration = registration_client.post(
+                "/api/v1/devices/register",
+                json={
+                    "device_id": "PC-01",
+                    "pc_number": "PC-01",
+                    "device_name": "Workstation PC-01",
+                    "lab_name": "Computer Lab 1",
+                },
+            )
+            assert registration.status_code == 200
+        with SessionLocal() as reset_session:
+            pc01 = reset_session.get(Device, "PC-01")
+            pc01.last_seen_at = None
+            reset_session.commit()
         yield session
 
 

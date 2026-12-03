@@ -1,5 +1,7 @@
 import logging
+import os
 import time
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -14,12 +16,77 @@ _PERMANENT_CLIENT_ERRORS = {400, 422}
 
 
 class BackendClient:
-    def __init__(self, base_url: str, buffer: EventBuffer, timeout: float = 5.0, transport: Any = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        buffer: EventBuffer,
+        timeout: float = 5.0,
+        transport: Any = None,
+        device_token_path: str | Path | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.buffer = buffer
         self.timeout = timeout
         self._client = httpx.Client(timeout=timeout, transport=transport)
         self._last_status_code: int | None = None
+        if device_token_path is None:
+            token_path = os.getenv("SMARTLAB_DEVICE_TOKEN_PATH")
+            device_token_path = token_path if token_path else buffer.path.parent / "device.token"
+        self.device_token_path = Path(device_token_path)
+        self._device_token: str | None = None
+        self._load_device_token()
+
+    def _load_device_token(self) -> None:
+        try:
+            if self.device_token_path.exists():
+                token = self.device_token_path.read_text(encoding="utf-8").strip()
+                if token:
+                    self._device_token = token
+        except OSError:
+            self._device_token = None
+
+    def load_persisted_device_token(self) -> bool:
+        """Reload a persisted token before lifecycle registration attempts."""
+        self._load_device_token()
+        return self._device_token is not None
+
+    def _persist_device_token(self, raw_token: str) -> None:
+        try:
+            self.device_token_path.parent.mkdir(parents=True, exist_ok=True)
+            # Restrict the token file to the owning account: os.open 0600 creates
+            # an owner read/write-only file descriptor before writing is attempted.
+            fd = os.open(
+                str(self.device_token_path),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o600,
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as token_file:
+                token_file.write(raw_token)
+            if os.name == "nt":
+                os.chmod(str(self.device_token_path), 0o600)
+        except OSError:
+            logger.warning("Device token could not be persisted", extra={"event_type": "device_auth"})
+
+    def _set_device_token(self, raw_token: str | None) -> None:
+        if not raw_token:
+            return
+        self._device_token = raw_token
+        self._persist_device_token(raw_token)
+
+    def _device_headers(self) -> dict[str, str]:
+        if self._device_token:
+            return {"X-Device-Token": self._device_token}
+        return {}
+
+    def _record_registration_token(self, response: httpx.Response) -> None:
+        if not response.request.url.path.endswith("/api/v1/devices/register"):
+            return
+        try:
+            raw_token = response.json().get("device_token")
+        except (ValueError, AttributeError):
+            return
+        if isinstance(raw_token, str) and raw_token:
+            self._set_device_token(raw_token)
 
     def close(self) -> None:
         self._client.close()
@@ -36,8 +103,13 @@ class BackendClient:
         if include_event_id:
             payload.setdefault("event_id", str(uuid4()))
         try:
-            response = self._client.post(f"{self.base_url}{path}", json=payload)
+            response = self._client.post(
+                f"{self.base_url}{path}",
+                json=payload,
+                headers=self._device_headers(),
+            )
             self._last_status_code = response.status_code
+            self._record_registration_token(response)
             response.raise_for_status()
             return True
         except httpx.HTTPStatusError as e:
@@ -142,8 +214,14 @@ class BackendClient:
         self._last_status_code = None
         payload.setdefault("event_id", str(uuid4()))
         try:
-            response = self._client.request(method, f"{self.base_url}{path}", json=payload)
+            response = self._client.request(
+                method,
+                f"{self.base_url}{path}",
+                json=payload,
+                headers=self._device_headers(),
+            )
             self._last_status_code = response.status_code
+            self._record_registration_token(response)
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as e:

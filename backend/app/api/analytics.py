@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from ..core.database import get_db as _core_get_db
+from ..core.database import get_db
 from ..models.models import Device, PCTelemetry
 from ..schemas.analytics import EnergyAnalyticsResponse
 from ..schemas.energy_estimation import (
@@ -21,12 +21,9 @@ from ..services.energy_estimation import (
     TariffConfig,
 )
 from .auth import require_lab_access, require_roles, require_session
+from ..services.device_auth import require_device, require_device_for_id
 
 router = APIRouter(prefix="/api/v1")
-
-
-def get_db():
-    yield from _core_get_db()
 
 
 @router.get("/analytics/energy", response_model=EnergyAnalyticsResponse)
@@ -63,8 +60,8 @@ def get_energy_analytics(
 @router.post("/energy/estimate", response_model=EnergyEstimationResponse)
 def estimate_energy(
     payload: EnergyEstimationRequest,
+    authenticated_device=Depends(require_device),
     db: Session = Depends(get_db),
-    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
 ) -> EnergyEstimationResponse:
     """Estimates workstation energy consumption and potential avoided savings over an observation interval.
 
@@ -72,6 +69,10 @@ def estimate_energy(
     Strictly read-only; never triggers shutdown, modifies state, or claims physical measurement without a meter.
     """
     try:
+        if payload.device_id is None:
+            payload.device_id = authenticated_device.device_id
+        else:
+            require_device_for_id(authenticated_device, payload.device_id)
         # 1. Device Validation & Lab Authorization (if device_id supplied)
         device: Device | None = None
         if payload.device_id is not None:
@@ -81,13 +82,6 @@ def estimate_energy(
                     status_code=404,
                     detail=f"Device '{payload.device_id}' is not registered",
                 )
-            require_lab_access(
-                session,
-                device.lab_id or device.lab_name,
-                db,
-                resource_type="ENERGY_ESTIMATION",
-                resource_id=payload.device_id,
-            )
 
         if payload.use_telemetry and payload.device_id is None:
             raise HTTPException(

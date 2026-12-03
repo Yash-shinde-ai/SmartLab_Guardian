@@ -185,6 +185,59 @@ def test_flush_drops_unrecoverable_404_and_completes_duplicate_telemetry_retry(t
         client.close()
 
 
+def test_device_token_persisted_and_added_to_buffered_retries(tmp_path: Path):
+    buffer = EventBuffer(tmp_path / "events.jsonl")
+    seen_headers: list[str | None] = []
+    saw_registration = {"value": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/devices/register":
+            saw_registration["value"] = True
+            return httpx.Response(
+                200,
+                json={"device_id": "PC-01", "device_token": "raw-test-device-token"},
+            )
+        seen_headers.append(request.headers.get("X-Device-Token"))
+        return httpx.Response(202, json={"status": "accepted"})
+
+    token_path = tmp_path / "device.token"
+    client = BackendClient(
+        "http://backend",
+        buffer,
+        transport=httpx.MockTransport(handler),
+        device_token_path=token_path,
+    )
+    try:
+        assert client.register_device({
+            "device_id": "PC-01",
+            "pc_number": "PC-01",
+            "device_name": "PC-01",
+            "lab_name": "LAB-01",
+        }) is True
+        assert saw_registration["value"] is True
+        assert token_path.read_text(encoding="utf-8") == "raw-test-device-token"
+
+        assert client.send_activity({
+            "device_id": "PC-01",
+            "recorded_at": 1764736500.0,
+        }) is True
+        assert seen_headers[-1] == "raw-test-device-token"
+
+        reloaded = BackendClient(
+            "http://backend",
+            buffer,
+            transport=httpx.MockTransport(handler),
+            device_token_path=token_path,
+        )
+        try:
+            assert reloaded.load_persisted_device_token() is True
+            assert reloaded._device_token == "raw-test-device-token"
+        finally:
+            reloaded.close()
+    finally:
+        client.close()
+
+
 def test_flush_preserves_404_when_device_session_start_is_also_pending(tmp_path: Path):
     """If a matching device_session_start is pending in the buffer, 404 on child activity must retry rather than drop."""
     buffer = EventBuffer(tmp_path / "events.jsonl")

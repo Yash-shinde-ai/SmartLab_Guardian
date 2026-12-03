@@ -40,7 +40,21 @@ def client():
 def admin_headers():
     with SessionLocal() as db:
         _, token = create_admin_session(db, f"energy-est-super-{uuid4().hex[:6]}", "SUPER_ADMIN", [])
-    return {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as registration_client:
+        registration = registration_client.post(
+            "/api/v1/devices/register",
+            json={
+                "device_id": "PC-ENERGY-TEST",
+                "pc_number": "PC-ENERGY-TEST",
+                "device_name": "Energy Test PC",
+                "lab_name": "TEST-LAB",
+            },
+        )
+    assert registration.status_code == 200
+    return {
+        "Authorization": f"Bearer {token}",
+        "X-Device-Token": registration.json()["device_token"],
+    }
 
 
 def test_valid_energy_calculation_custom_watts(client, admin_headers):
@@ -161,13 +175,26 @@ def test_missing_telemetry_for_registered_device(client, admin_headers):
             last_seen_at=datetime.now(timezone.utc),
         ))
         db.commit()
+    with TestClient(app) as registration_client:
+        registration = registration_client.post(
+            "/api/v1/devices/register",
+            json={
+                "device_id": dev_id,
+                "pc_number": "PC-01",
+                "device_name": "No-Telemetry PC",
+                "lab_name": "Lab 1",
+            },
+        )
+    assert registration.status_code == 200
+    device_headers = {"X-Device-Token": registration.json()["device_token"]}
+    headers = {**admin_headers, **device_headers}
 
     payload = {
         "device_id": dev_id,
         "duration_seconds": 3600.0,
         "use_telemetry": True,
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=headers)
     assert response.status_code == 400
     assert "Missing telemetry" in response.json()["detail"]
 
@@ -197,13 +224,25 @@ def test_stale_telemetry_rejected(client, admin_headers):
             uptime_seconds=3600.0,
         ))
         db.commit()
+    with TestClient(app) as registration_client:
+        registration = registration_client.post(
+            "/api/v1/devices/register",
+            json={
+                "device_id": dev_id,
+                "pc_number": "PC-01",
+                "device_name": "Stale PC",
+                "lab_name": "Lab 1",
+            },
+        )
+    assert registration.status_code == 200
+    headers = {**admin_headers, "X-Device-Token": registration.json()["device_token"]}
 
     payload = {
         "device_id": dev_id,
         "duration_seconds": 3600.0,
         "use_telemetry": True,
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=headers)
     assert response.status_code == 400
     assert "Stale telemetry" in response.json()["detail"]
 
@@ -233,6 +272,18 @@ def test_fresh_telemetry_load_model_estimation(client, admin_headers):
             uptime_seconds=3600.0,
         ))
         db.commit()
+    with TestClient(app) as registration_client:
+        registration = registration_client.post(
+            "/api/v1/devices/register",
+            json={
+                "device_id": dev_id,
+                "pc_number": "PC-01",
+                "device_name": "Fresh PC",
+                "lab_name": "Lab 1",
+            },
+        )
+    assert registration.status_code == 200
+    headers = {**admin_headers, "X-Device-Token": registration.json()["device_token"]}
 
     payload = {
         "device_id": dev_id,
@@ -240,7 +291,7 @@ def test_fresh_telemetry_load_model_estimation(client, admin_headers):
         "use_telemetry": True,
         "tariff_per_kwh": 10.0,
     }
-    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
+    response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=headers)
     assert response.status_code == 200
     data = response.json()
 
@@ -280,16 +331,16 @@ def test_hardware_measured_provenance(client, admin_headers):
     assert consumption["cost"] == pytest.approx(0.68, abs=1e-6)
 
 
-def test_unknown_device_identifier_returns_404(client, admin_headers):
-    """Test that passing an unknown device_id returns 404."""
+def test_unknown_device_identifier_returns_403_for_token_mismatch(client, admin_headers):
+    """Test that a valid token cannot claim an unknown or different device_id."""
     payload = {
         "device_id": f"NONEXISTENT-{uuid4().hex[:8]}",
         "duration_seconds": 3600.0,
         "power_watts": 100.0,
     }
     response = client.post("/api/v1/analytics/energy/estimate", json=payload, headers=admin_headers)
-    assert response.status_code == 404
-    assert "is not registered" in response.json()["detail"]
+    assert response.status_code == 403
+    assert "does not match" in response.json()["detail"]
 
 
 def test_malformed_request_returns_422(client, admin_headers):

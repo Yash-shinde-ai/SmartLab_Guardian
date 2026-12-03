@@ -330,11 +330,18 @@ def test_unauthorized_rest_endpoints_rejected():
 
 def test_invalid_telemetry_payload_rejected_safely():
     """Invalid telemetry (e.g. missing device_id or string cpu_percent) returns HTTP 422."""
+    registration = CLIENT.post("/api/v1/devices/register", json={
+        "device_id": "E2E-PC-A",
+        "pc_number": "E2E-PC-A",
+        "device_name": "E2E PC A",
+        "lab_name": "E2E-INTEG-LAB-A",
+    })
+    assert registration.status_code == 200
     res = CLIENT.post("/api/v1/telemetry", json={
         "event_id": "bad-tel-event",
-        # missing device_id
+        "device_id": "E2E-PC-A",
         "cpu_percent": "NOT_A_FLOAT",
-    })
+    }, headers={"X-Device-Token": registration.json()["device_token"]})
     assert res.status_code == 422
     assert "detail" in res.json()
 

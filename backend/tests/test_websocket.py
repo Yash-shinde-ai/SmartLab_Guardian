@@ -225,7 +225,7 @@ def test_ws_failed_telemetry_does_not_broadcast(setup_ws_users):
             "bytes_received": 0,
             "uptime_seconds": 10,
         })
-        assert resp.status_code == 404
+        assert resp.status_code == 401
 
         # Test heartbeat ping works to ensure socket is clean and no stray event arrived
         ws.send_text("ping")

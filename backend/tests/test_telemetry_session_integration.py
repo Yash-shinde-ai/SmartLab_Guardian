@@ -42,7 +42,7 @@ def request(method: str, url: str, **kwargs) -> httpx.Response:
     return asyncio.run(send())
 
 
-def _register_device(device_id: str, lab_name: str = "INTEGRATION-LAB") -> None:
+def _register_device(device_id: str, lab_name: str = "INTEGRATION-LAB") -> str:
     resp = request(
         "POST",
         "/api/v1/devices/register",
@@ -54,6 +54,7 @@ def _register_device(device_id: str, lab_name: str = "INTEGRATION-LAB") -> None:
         },
     )
     assert resp.status_code == 200, resp.text
+    return resp.json()["device_token"]
 
 
 def _super_headers(device_id: str) -> dict[str, str]:
@@ -81,7 +82,7 @@ def _super_headers(device_id: str) -> dict[str, str]:
 def test_telemetry_above_2gb_persists_complete_network_counters():
     """Verify >2GB (signed 32-bit INT overflow) counters persist with exact 64-bit values."""
     device_id = f"PC-BIGINT-{uuid4().hex[:6]}"
-    _register_device(device_id)
+    device_token = _register_device(device_id)
     headers = _super_headers(device_id)
 
     bytes_sent = 2_011_591_028
@@ -1390,6 +1391,13 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
             ).scalar_one()
             assert pre_dec == "ACTIVE"
 
+        command.upgrade(alembic_cfg, "f3a7c2d9e801")
+        with disp_engine.begin() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "f3a7c2d9e801"
+            device_cols = {col["name"] for col in inspect(conn).get_columns("devices")}
+            assert "device_token_hash" in device_cols
+            assert "device_token_created_at" in device_cols
+
         # 3. Verify idempotency ONLY on c8f1a4d9e2b3 (which explicitly supports it)
         import importlib
         mig_mod = importlib.import_module("backend.alembic.versions.c8f1a4d9e2b3_add_workstation_state_history_is_fresh")
@@ -1478,6 +1486,7 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
                         recorded_at=(now_utc - timedelta(seconds=1)).timestamp(),
                         idle_seconds=1.0,
                     ),
+                    authenticated_device=s1.get(Device, "PC-01"),
                     db=s1,
                 )
             )
@@ -1491,6 +1500,7 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
                         last_interaction=replayed_derived - 900.0,
                         idle_seconds=900.0,
                     ),
+                    authenticated_device=s1.get(Device, "PC-01"),
                     db=s1,
                 )
             )
@@ -1502,6 +1512,7 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
                         recorded_at=(now_utc - timedelta(seconds=3600)).timestamp(),
                         idle_seconds=900.0,
                     ),
+                    authenticated_device=s1.get(Device, "PC-01"),
                     db=s1,
                 )
             )
@@ -1694,15 +1705,19 @@ from backend.app.models.models import Device, WorkstationStateHistory
 now_ts = time.time()
 now_utc = datetime.now(timezone.utc)
 with TestClient(app) as client:
-    assert client.post(
+    restart_registration = client.post(
         "/api/v1/devices/register",
         json={"device_id": "PC-RESTART", "pc_number": "PC-RESTART", "device_name": "PC-RESTART", "lab_name": "RESTART-LAB"},
-    ).status_code == 200
+    )
+    assert restart_registration.status_code == 200
+    restart_token = restart_registration.json()["device_token"]
 
-    assert client.post(
+    offline_registration = client.post(
         "/api/v1/devices/register",
         json={"device_id": "PC-OFFLINE-APP", "pc_number": "PC-OFFLINE-APP", "device_name": "PC-OFFLINE-APP", "lab_name": "RESTART-LAB"},
-    ).status_code == 200
+    )
+    assert offline_registration.status_code == 200
+    offline_token = offline_registration.json()["device_token"]
 
     with SessionLocal() as db:
         off_dev = db.get(Device, "PC-OFFLINE-APP")
@@ -1721,6 +1736,7 @@ with TestClient(app) as client:
             "ended_at": now_ts - 3600.0,
             "duration_seconds": 100.0,
         },
+        headers={"X-Device-Token": offline_token},
     ).status_code == 202
 
     assert client.post(
@@ -1736,6 +1752,7 @@ with TestClient(app) as client:
             "bytes_received": 2048,
             "uptime_seconds": 600.0,
         },
+        headers={"X-Device-Token": offline_token},
     ).status_code == 202
 
     assert client.post(
@@ -1751,6 +1768,7 @@ with TestClient(app) as client:
             "bytes_received": 6_653_425_693,
             "uptime_seconds": 3600.0,
         },
+        headers={"X-Device-Token": restart_token},
     ).status_code == 202
 
     assert client.post(
@@ -1762,6 +1780,7 @@ with TestClient(app) as client:
             "idle_seconds": 5.0,
             "last_user_interaction": now_ts - 15.0,
         },
+        headers={"X-Device-Token": restart_token},
     ).status_code == 202
 
     # Legacy buffered payload without recorded_at whose derived timestamp (now_ts - 1s)
@@ -1776,6 +1795,7 @@ with TestClient(app) as client:
             "last_interaction": legacy_derived - 777.0,
             "idle_seconds": 777.0,
         },
+        headers={"X-Device-Token": restart_token},
     ).status_code == 202
 
     # Legacy payload without any timestamp at all must be rejected
@@ -1786,6 +1806,7 @@ with TestClient(app) as client:
             "device_id": "PC-RESTART",
             "idle_seconds": 999.0,
         },
+        headers={"X-Device-Token": restart_token},
     ).status_code == 422
 
     # Stale explicit-recorded_at payload (> 120s old)
@@ -1797,6 +1818,7 @@ with TestClient(app) as client:
             "recorded_at": now_ts - 3600.0,
             "idle_seconds": 888.0,
         },
+        headers={"X-Device-Token": restart_token},
     ).status_code == 202
 
 with SessionLocal() as db:
@@ -1939,7 +1961,7 @@ def test_activity_timestamp_validation_dedup_and_decision_transition():
     from backend.app.services.intelligence import WorkstationIntelligenceEngine, select_latest_fresh_activity
 
     device_id = f"PC-ACT-VAL-{uuid4().hex[:6]}"
-    _register_device(device_id)
+    device_token = _register_device(device_id)
     headers = _super_headers(device_id)
     now_ts = datetime.now(timezone.utc).timestamp()
 
@@ -1990,7 +2012,12 @@ def test_activity_timestamp_validation_dedup_and_decision_transition():
 
     nan_id = str(uuid4())
     nan_raw = json.dumps({"event_id": nan_id, "device_id": device_id, "idle_seconds": 1.0})[:-1] + ', "recorded_at": NaN}'
-    assert request("POST", "/api/v1/activity", content=nan_raw.encode("utf-8"), headers={"Content-Type": "application/json"}).status_code == 422
+    assert request(
+        "POST",
+        "/api/v1/activity",
+        content=nan_raw.encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Device-Token": device_token},
+    ).status_code == 422
 
     # Stale explicit timestamp (> 120s old) -> 202 with is_fresh=False
     stale_ev = str(uuid4())

@@ -8,7 +8,9 @@ from ..core.database import commit_with_rollback
 from ..models.models import AdminLabAssignment, DecisionEvent, Device, Lab, LabSchedule, MonitoringPolicy, WorkstationOverride
 from ..schemas.decision import DecisionCreate, OverrideCreate, OverrideResponse, PolicyCreate, ScheduleCreate, ScheduleResponse, _as_utc
 from ..services.device_sessions import resolve_device_session_id
-from .auth import get_db, require_lab_access, require_roles
+from ..services.device_auth import require_device, require_device_for_id
+from ..core.database import get_db
+from .auth import require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1")
 
@@ -213,7 +215,12 @@ def cancel_override(override_id: str, db: Session = Depends(get_db), _session=De
 
 
 @router.post("/decisions", status_code=202)
-async def record_decision(payload: DecisionCreate, db: Session = Depends(get_db)):
+async def record_decision(
+    payload: DecisionCreate,
+    authenticated_device=Depends(require_device),
+    db: Session = Depends(get_db),
+):
+    require_device_for_id(authenticated_device, payload.device_id)
     device = _device(db, payload.device_id)
     if db.get(DecisionEvent, payload.event_id) is not None:
         return {"status": "already_accepted"}

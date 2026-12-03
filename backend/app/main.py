@@ -1,9 +1,11 @@
 from datetime import datetime, timezone
 import math
+import hashlib
+import secrets
 from threading import Lock
 from time import monotonic
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -47,8 +49,14 @@ from .schemas.schemas import (
     DeviceHeartbeatResponse,
     DeviceRegister,
     DeviceResponse,
+    DeviceRegistrationResponse,
     DeviceTelemetryResponse,
     TelemetryCreate,
+)
+from .services.device_auth import (
+    authenticate_device_token,
+    require_device,
+    require_device_for_id,
 )
 from .api.monitoring import router as monitoring_router
 from .api.maintenance import router as maintenance_router
@@ -77,7 +85,7 @@ app.add_middleware(
     allow_origins=list(ALLOWED_ORIGINS),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Device-Token"],
 )
 
 
@@ -141,8 +149,12 @@ def list_labs(
     return labs
 
 
-@app.post("/api/v1/devices/register", response_model=DeviceResponse)
-async def register_device(payload: DeviceRegister, db: Session = Depends(get_db)) -> Device:
+@app.post("/api/v1/devices/register", response_model=DeviceRegistrationResponse)
+async def register_device(
+    payload: DeviceRegister,
+    x_device_token: str | None = Header(default=None, alias="X-Device-Token"),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
     lab = db.get(Lab, payload.lab_name) or db.query(Lab).filter_by(name=payload.lab_name).first()
     if lab is None:
         lab = Lab(lab_id=payload.lab_name, name=payload.lab_name)
@@ -153,9 +165,15 @@ async def register_device(payload: DeviceRegister, db: Session = Depends(get_db)
         device = Device(**payload.model_dump(), lab_id=lab.lab_id)
         db.add(device)
     else:
+        if device.device_token_hash is not None:
+            authenticate_device_token(x_device_token, db, payload.device_id)
         for key, value in payload.model_dump().items():
             setattr(device, key, value)
         device.lab_id = lab.lab_id
+
+    raw_device_token = secrets.token_urlsafe(32)
+    device.device_token_hash = hashlib.sha256(raw_device_token.encode("utf-8")).hexdigest()
+    device.device_token_created_at = datetime.now(timezone.utc)
     device.last_seen_at = datetime.now(timezone.utc)
     commit_with_rollback(db)
     db.refresh(device)
@@ -179,7 +197,15 @@ async def register_device(payload: DeviceRegister, db: Session = Depends(get_db)
         }
     }, lab_id=device.lab_id)
 
-    return device
+    return {
+        "device_id": device.device_id,
+        "pc_number": device.pc_number,
+        "device_name": device.device_name,
+        "lab_name": device.lab_name,
+        "lab_id": device.lab_id,
+        "last_seen_at": device.last_seen_at,
+        "device_token": raw_device_token,
+    }
 
 
 HEARTBEAT_TIMEOUT_SECONDS = float(os.getenv("SMARTLAB_HEARTBEAT_TIMEOUT", "30.0"))
@@ -197,25 +223,13 @@ def is_device_online(device: Device, now_utc: datetime | None = None) -> bool:
 async def receive_heartbeat(
     device_id: str,
     payload: DeviceHeartbeatRequest,
-    db: Session = Depends(get_db),
+    authenticated_device: Device = Depends(require_device),
+    db: Session = Depends(_core_get_db),
 ) -> dict[str, object]:
     receipt_time = datetime.now(timezone.utc)
-    device = db.get(Device, device_id)
-    if device is None:
-        lab = db.query(Lab).first()
-        lab_id = lab.lab_id if lab else "LAB-01"
-        lab_name = lab.name if lab else "LAB-01"
-        device = Device(
-            device_id=device_id,
-            pc_number=payload.pc_number or device_id,
-            device_name=payload.pc_number or device_id,
-            lab_id=lab_id,
-            lab_name=lab_name,
-            last_seen_at=receipt_time,
-        )
-        db.add(device)
-    else:
-        device.last_seen_at = receipt_time
+    require_device_for_id(authenticated_device, device_id)
+    device = authenticated_device
+    device.last_seen_at = receipt_time
 
     commit_with_rollback(db)
     db.refresh(device)
@@ -317,7 +331,12 @@ def ensure_device(db: Session, device_id: str, *, update_last_seen: bool = True)
 
 
 @app.post("/api/v1/device-sessions")
-def start_device_session(payload: DeviceSessionCreate, db: Session = Depends(get_db)) -> dict[str, int | str]:
+def start_device_session(
+    payload: DeviceSessionCreate,
+    authenticated_device: Device = Depends(require_device),
+    db: Session = Depends(_core_get_db),
+) -> dict[str, int | str]:
+    require_device_for_id(authenticated_device, payload.device_id)
     ensure_device(db, payload.device_id)
     existing = db.get(DeviceSession, payload.session_id)
     if existing is not None:
@@ -330,10 +349,16 @@ def start_device_session(payload: DeviceSessionCreate, db: Session = Depends(get
 
 
 @app.post("/api/v1/device-sessions/{session_id}/end")
-def end_device_session(session_id: str, payload: DeviceSessionEnd, db: Session = Depends(get_db)) -> dict[str, str]:
+def end_device_session(
+    session_id: str,
+    payload: DeviceSessionEnd,
+    authenticated_device: Device = Depends(require_device),
+    db: Session = Depends(_core_get_db),
+) -> dict[str, str]:
     session = db.get(DeviceSession, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Device session not found")
+    require_device_for_id(authenticated_device, session.device_id)
     session.ended_at = datetime.fromtimestamp(payload.ended_at, timezone.utc)
     session.duration_seconds = max(0.0, (session.ended_at - session.started_at.replace(tzinfo=timezone.utc)).total_seconds())
     session.status = payload.status
@@ -342,7 +367,12 @@ def end_device_session(session_id: str, payload: DeviceSessionEnd, db: Session =
 
 
 @app.post("/api/v1/telemetry", status_code=202)
-async def receive_telemetry(payload: TelemetryCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+async def receive_telemetry(
+    payload: TelemetryCreate,
+    authenticated_device: Device = Depends(require_device),
+    db: Session = Depends(_core_get_db),
+) -> dict[str, str]:
+    require_device_for_id(authenticated_device, payload.device_id)
     device = ensure_device(db, payload.device_id, update_last_seen=False)
     values = payload.model_dump()
     collected_at = datetime.fromtimestamp(values["collected_at"], timezone.utc)
@@ -573,7 +603,12 @@ def _validated_activity_timestamp(
 
 
 @app.post("/api/v1/activity", status_code=202)
-async def receive_activity(payload: ActivityCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+async def receive_activity(
+    payload: ActivityCreate,
+    authenticated_device: Device = Depends(require_device),
+    db: Session = Depends(_core_get_db),
+) -> dict[str, str]:
+    require_device_for_id(authenticated_device, payload.device_id)
     device = ensure_device(db, payload.device_id, update_last_seen=False)
     if db.query(WorkstationStateHistory).filter_by(event_id=payload.event_id).first() is not None:
         return {"status": "already_accepted"}
@@ -664,7 +699,12 @@ async def receive_activity(payload: ActivityCreate, db: Session = Depends(get_db
 
 
 @app.post("/api/v1/application-sessions", status_code=202)
-def receive_application_session(payload: ApplicationSessionCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+def receive_application_session(
+    payload: ApplicationSessionCreate,
+    authenticated_device: Device = Depends(require_device),
+    db: Session = Depends(_core_get_db),
+) -> dict[str, str]:
+    require_device_for_id(authenticated_device, payload.device_id)
     device = ensure_device(db, payload.device_id, update_last_seen=False)
     if db.query(ApplicationUsage).filter_by(event_id=payload.event_id).first() is not None:
         return {"status": "already_accepted"}

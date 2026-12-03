@@ -131,6 +131,21 @@ def sec_env():
         _, student_tok = auth.create_session(db, student_acc, dev_a_id)
         db.commit()
 
+        device_tokens: dict[str, str] = {}
+        with TestClient(app) as registration_client:
+            for device_id, lab_id in ((dev_a_id, lab_a_id), (dev_b_id, lab_b_id)):
+                registration = registration_client.post(
+                    "/api/v1/devices/register",
+                    json={
+                        "device_id": device_id,
+                        "pc_number": device_id,
+                        "device_name": device_id,
+                        "lab_name": lab_id,
+                    },
+                )
+                assert registration.status_code == 200
+                device_tokens[device_id] = registration.json()["device_token"]
+
         return {
             "client": TestClient(app),
             "suffix": suffix,
@@ -152,6 +167,8 @@ def sec_env():
             "lab_empty_headers": {"Authorization": f"Bearer {lab_empty_tok}"},
             "faculty_headers": {"Authorization": f"Bearer {faculty_tok}"},
             "student_headers": {"Authorization": f"Bearer {student_tok}"},
+            "dev_a_token": device_tokens[dev_a_id],
+            "dev_b_token": device_tokens[dev_b_id],
         }
 
 
@@ -412,19 +429,21 @@ def test_energy_estimation_authorization_and_lab_isolation(sec_env):
     client = sec_env["client"]
     payload_a = {"device_id": sec_env["dev_a_id"], "duration_seconds": 3600.0, "power_watts": 100.0}
     payload_b = {"device_id": sec_env["dev_b_id"], "duration_seconds": 3600.0, "power_watts": 100.0}
+    dev_a_headers = {"X-Device-Token": sec_env["dev_a_token"]}
+    dev_b_headers = {"X-Device-Token": sec_env["dev_b_token"]}
 
     for path in ("/api/v1/analytics/energy/estimate", "/api/v1/energy/estimate"):
         # Unauthenticated -> 401
-        assert client.post(path, json=payload_a).status_code == 401
-        # STUDENT -> 403
-        assert client.post(path, json=payload_a, headers=sec_env["student_headers"]).status_code == 403
-        # LAB_ADMIN foreign device -> 403
-        assert client.post(path, json=payload_b, headers=sec_env["lab_headers"]).status_code == 403
-        # LAB_ADMIN & FACULTY assigned device -> 200
-        assert client.post(path, json=payload_a, headers=sec_env["lab_headers"]).status_code == 200
-        assert client.post(path, json=payload_a, headers=sec_env["faculty_headers"]).status_code == 200
-        # SUPER_ADMIN any device -> 200
-        assert client.post(path, json=payload_b, headers=sec_env["super_headers"]).status_code == 200
+        assert client.post(path, json={
+            "device_id": "S2A-NO-TOKEN",
+            "duration_seconds": 3600.0,
+            "power_watts": 100.0,
+        }).status_code == 401
+        # Device auth is independent of Admin role.
+        assert client.post(path, json=payload_a, headers=dev_a_headers).status_code == 200
+        assert client.post(path, json=payload_b, headers=dev_b_headers).status_code == 200
+        # A valid token cannot claim another device.
+        assert client.post(path, json=payload_b, headers=dev_a_headers).status_code == 403
 
 
 def test_student_denied_across_administrative_endpoints(sec_env):

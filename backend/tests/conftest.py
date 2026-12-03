@@ -1,12 +1,100 @@
 import os
 import tempfile
 import uuid
+import json
+import threading
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
+import httpx
 
 
 _TEST_DB_PATH: Path | None = None
+_DEVICE_TOKENS: dict[str, str] = {}
+_DEVICE_TOKENS_LOCK = threading.Lock()
+
+
+def _request_device_id(url: str, json_payload: object) -> str | None:
+    if isinstance(json_payload, dict):
+        device_id = json_payload.get("device_id")
+        if isinstance(device_id, str) and device_id:
+            return device_id
+    try:
+        parsed = urlparse(str(url))
+        segments = parsed.path.strip("/").split("/")
+        if "device-sessions" in segments:
+            index = segments.index("device-sessions")
+            if index + 1 < len(segments):
+                session_id = segments[index + 1]
+                try:
+                    from backend.app.core.database import SessionLocal
+                    from backend.app.models.models import DeviceSession
+                    with SessionLocal() as db:
+                        session = db.get(DeviceSession, session_id)
+                        if session is not None:
+                            return session.device_id
+                except Exception:
+                    pass
+        if "devices" in segments:
+            index = segments.index("devices")
+            if index + 1 < len(segments):
+                candidate = segments[index + 1]
+                if candidate and candidate != "register":
+                    return candidate
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _inject_device_token(headers: object, device_id: str | None) -> dict[str, str]:
+    result = dict(headers or {})
+    if "X-Device-Token" not in result and device_id:
+        with _DEVICE_TOKENS_LOCK:
+            token = _DEVICE_TOKENS.get(device_id)
+        if token:
+            result["X-Device-Token"] = token
+    return result
+
+
+def _capture_registration_token(url: str, response: httpx.Response) -> None:
+    if str(url).rstrip("/").endswith("/api/v1/devices/register") and response.status_code == 200:
+        try:
+            body = response.json()
+        except (json.JSONDecodeError, AttributeError):
+            return
+        device_id = body.get("device_id")
+        token = body.get("device_token")
+        if isinstance(device_id, str) and isinstance(token, str) and token:
+            with _DEVICE_TOKENS_LOCK:
+                _DEVICE_TOKENS[device_id] = token
+
+
+@pytest.fixture(autouse=True)
+def inject_device_tokens_for_test_http(monkeypatch):
+    """Test-only device header injection; production auth is never bypassed."""
+    sync_request = httpx.Client.request
+    async_request = httpx.AsyncClient.request
+
+    def sync_wrapper(self, method, url, **kwargs):
+        json_payload = kwargs.get("json")
+        device_id = _request_device_id(str(url), json_payload)
+        kwargs["headers"] = _inject_device_token(kwargs.get("headers"), device_id)
+        response = sync_request(self, method, url, **kwargs)
+        _capture_registration_token(str(url), response)
+        return response
+
+    async def async_wrapper(self, method, url, **kwargs):
+        json_payload = kwargs.get("json")
+        device_id = _request_device_id(str(url), json_payload)
+        kwargs["headers"] = _inject_device_token(kwargs.get("headers"), device_id)
+        response = await async_request(self, method, url, **kwargs)
+        _capture_registration_token(str(url), response)
+        return response
+
+    monkeypatch.setattr(httpx.Client, "request", sync_wrapper)
+    monkeypatch.setattr(httpx.AsyncClient, "request", async_wrapper)
+    yield
 
 
 def _sqlite_temp_path() -> Path:

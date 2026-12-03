@@ -215,6 +215,8 @@ class AgentCore:
 
     def _ensure_backend_session(self) -> None:
         if not self._device_registered:
+            if hasattr(self.client, "load_persisted_device_token"):
+                self.client.load_persisted_device_token()
             reg_result = self.client.register_device(self.identity.as_dict())
             self._device_registered = reg_result is not False
         if not self._device_session_confirmed:
