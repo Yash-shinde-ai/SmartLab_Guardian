@@ -102,6 +102,13 @@ Place a `.env` file (or set system environment variables) before installing:
 | `SMARTLAB_TELEMETRY_INTERVAL`     | Monitoring loop interval (s)      | `5`              |
 | `SMARTLAB_LOG_LEVEL`              | Logging verbosity                 | `INFO`           |
 
+Activity timestamps sent by the Agent are Unix epoch seconds (UTC instants).
+The backend's shared freshness window is 120 seconds, or 24 times the default
+5-second monitoring interval; it also allows up to 300 seconds of future clock
+skew. Buffered activity is sent with `replayed: true` and remains historical,
+not live state. The API remains compatible with older Agents that omit this
+optional field.
+
 ## Limitations
 
 * Only one interactive Windows session is supported (no terminal server /

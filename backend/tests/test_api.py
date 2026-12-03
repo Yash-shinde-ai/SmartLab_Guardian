@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import httpx
 import uuid
+import pytest
 
 # IMPORTANT: set the test database URL before importing the app so each pytest run
 # gets a unique SQLite database and does not share a fixed temporary file.
@@ -29,6 +30,17 @@ def request(method: str, url: str, **kwargs) -> httpx.Response:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             return await client.request(method, url, **kwargs)
     return asyncio.run(send())
+
+
+@pytest.fixture(autouse=True)
+def register_test_pc():
+    response = request("POST", "/api/v1/devices/register", json={
+        "device_id": "TEST-PC",
+        "pc_number": "TEST-PC",
+        "device_name": "Test PC",
+        "lab_name": "TEST-LAB",
+    })
+    assert response.status_code == 200, response.text
 
 
 def test_health():
@@ -85,13 +97,16 @@ def test_activity_idle_value_persists_and_is_returned_for_dashboard():
         "lab_name": "IDLE-PIPELINE-LAB",
     }).status_code == 200
 
+    import time
+    now_ts = time.time()
     idle_seconds = 123.456
     event_id = str(uuid4())
     assert request("POST", "/api/v1/activity", json={
         "event_id": event_id,
         "device_id": device_id,
-        "last_user_interaction": 1_700_000_000.0 - idle_seconds,
-        "last_interaction": 1_700_000_000.0 - idle_seconds,
+        "recorded_at": now_ts,
+        "last_user_interaction": now_ts - idle_seconds,
+        "last_interaction": now_ts - idle_seconds,
         "idle_seconds": idle_seconds,
     }).status_code == 202
 

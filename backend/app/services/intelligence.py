@@ -16,12 +16,14 @@ State vocabulary:
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
+from ..core.database import commit_with_rollback
+from ..core.freshness import FUTURE_CLOCK_SKEW_SECONDS, TELEMETRY_FRESH_SECONDS
 from ..models.models import (
     ApplicationUsage,
     DecisionEvent,
@@ -54,6 +56,68 @@ DEFAULT_ACTIVE_IDLE_SECONDS = 300.0        # 5 minutes
 DEFAULT_UNUSED_IDLE_SECONDS = 1800.0       # 30 minutes
 DEFAULT_OFFLINE_THRESHOLD_SECONDS = 60.0   # 1 minute without last_seen
 DEFAULT_LOW_RESOURCE_PERCENT = 20.0        # < 20% CPU / disk
+
+
+def _normalize_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_activity_fresh(activity: Optional[WorkstationStateHistory], now_utc: Optional[datetime] = None) -> bool:
+    """Return True only when an activity record has is_fresh=True and a fresh timestamp."""
+    if activity is None:
+        return False
+    if getattr(activity, "is_fresh", True) is not True:
+        return False
+    recorded_at = _normalize_utc(activity.recorded_at)
+    if recorded_at is None:
+        return False
+    ref_time = _normalize_utc(now_utc) or datetime.now(timezone.utc)
+    age_seconds = (ref_time - recorded_at).total_seconds()
+    return -FUTURE_CLOCK_SKEW_SECONDS <= age_seconds <= TELEMETRY_FRESH_SECONDS
+
+
+def select_latest_fresh_activity(
+    db: Session,
+    device_id: str,
+    now_utc: Optional[datetime] = None,
+) -> Optional[WorkstationStateHistory]:
+    """Return the newest verified fresh (is_fresh=True and within freshness window) activity record, or None."""
+    ref_time = _normalize_utc(now_utc) or datetime.now(timezone.utc)
+    min_ts = ref_time - timedelta(seconds=TELEMETRY_FRESH_SECONDS)
+    max_ts = ref_time + timedelta(seconds=FUTURE_CLOCK_SKEW_SECONDS)
+    candidates = (
+        db.query(WorkstationStateHistory)
+        .filter(
+            WorkstationStateHistory.device_id == device_id,
+            WorkstationStateHistory.is_fresh.is_(True),
+            WorkstationStateHistory.recorded_at >= min_ts,
+            WorkstationStateHistory.recorded_at <= max_ts,
+        )
+        .order_by(WorkstationStateHistory.recorded_at.desc(), WorkstationStateHistory.id.desc())
+        .limit(20)
+        .all()
+    )
+    for candidate in candidates:
+        if is_activity_fresh(candidate, ref_time):
+            return candidate
+    return None
+
+
+def get_latest_activity(db: Session, device_id: str) -> Optional[WorkstationStateHistory]:
+    """Return the newest non-historical (is_fresh=True) WorkstationStateHistory row for a device."""
+    return (
+        db.query(WorkstationStateHistory)
+        .filter(
+            WorkstationStateHistory.device_id == device_id,
+            WorkstationStateHistory.is_fresh.is_(True),
+        )
+        .order_by(WorkstationStateHistory.recorded_at.desc(), WorkstationStateHistory.id.desc())
+        .first()
+    )
 
 
 @dataclass(frozen=True)
@@ -209,7 +273,7 @@ class WorkstationIntelligenceEngine:
         if telemetry is not None:
             collected_at = telemetry.collected_at.replace(tzinfo=timezone.utc) if telemetry.collected_at.tzinfo is None else telemetry.collected_at
             telemetry_age = (eval_time - collected_at).total_seconds()
-            if telemetry_age <= 120.0:
+            if telemetry_age <= TELEMETRY_FRESH_SECONDS:
                 telemetry_fresh = True
                 evidence["cpu_percent"] = telemetry.cpu_percent
                 evidence["memory_percent"] = telemetry.memory_percent
@@ -252,9 +316,24 @@ class WorkstationIntelligenceEngine:
                 policy_version=policy_version,
             )
 
+        if getattr(activity, "is_fresh", True) is not True:
+            missing_signals.append("fresh_user_activity")
+            return WorkstationIntelligence(
+                state="UNKNOWN",
+                decision="KEEP_ON",
+                reason="ACTIVITY_STALE",
+                explanation="User activity telemetry is historical/unverified; state cannot be reliably determined.",
+                evidence=evidence,
+                missing_signals=missing_signals,
+                presence=presence_state,
+                last_evaluated_at=eval_time,
+                policy_id=policy_id,
+                policy_version=policy_version,
+            )
+
         activity_recorded = activity.recorded_at.replace(tzinfo=timezone.utc) if activity.recorded_at.tzinfo is None else activity.recorded_at
         activity_age = (eval_time - activity_recorded).total_seconds()
-        if activity_age > 120.0:
+        if activity_age > TELEMETRY_FRESH_SECONDS or activity_age < -FUTURE_CLOCK_SKEW_SECONDS:
             missing_signals.append("fresh_user_activity")
             return WorkstationIntelligence(
                 state="UNKNOWN",
@@ -515,6 +594,6 @@ def persist_evaluation(
         recorded_at=now,
     )
     db.add(event)
-    db.commit()
+    commit_with_rollback(db)
     db.refresh(event)
     return event

@@ -57,6 +57,7 @@ class DeviceActivityResponse(BaseModel):
     event_id: str
     recorded_at: datetime
     idle_seconds: float | None = None
+    is_stale: bool = False
 
 
 class DeviceIntelligenceResponse(BaseModel):
@@ -84,6 +85,9 @@ class DeviceDashboardResponse(DeviceResponse):
     activity: DeviceActivityResponse | None = None
 
 
+MAX_BIGINT = 9_223_372_036_854_775_807
+
+
 class TelemetryCreate(BaseModel):
     event_id: str
     device_id: str
@@ -91,17 +95,19 @@ class TelemetryCreate(BaseModel):
     cpu_percent: float = Field(ge=0, le=100)
     memory_percent: float = Field(ge=0, le=100)
     disk_percent: float = Field(ge=0, le=100)
-    bytes_sent: int = Field(ge=0)
-    bytes_received: int = Field(ge=0)
+    bytes_sent: int = Field(ge=0, le=MAX_BIGINT)
+    bytes_received: int = Field(ge=0, le=MAX_BIGINT)
     uptime_seconds: float = Field(ge=0)
 
 
 class ActivityCreate(BaseModel):
     event_id: str
     device_id: str
-    last_user_interaction: float | None = None
-    last_interaction: float | None = None
-    idle_seconds: float | None = Field(default=None, ge=0)
+    recorded_at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    replayed: bool = False
+    last_user_interaction: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    last_interaction: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    idle_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class ApplicationSessionCreate(BaseModel):

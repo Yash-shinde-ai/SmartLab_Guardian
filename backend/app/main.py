@@ -1,11 +1,16 @@
 from datetime import datetime, timezone
+import math
+from threading import Lock
+from time import monotonic
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .core.database import SessionLocal
+from .core.database import SessionLocal, commit_with_rollback, get_db as _core_get_db
+from .core.freshness import FUTURE_CLOCK_SKEW_SECONDS, TELEMETRY_FRESH_SECONDS
+from .services.device_sessions import resolve_device_session_id
 from .models.models import (
     ApplicationUsage,
     AdminAccount,
@@ -23,7 +28,13 @@ from .models.models import (
     WorkstationStateHistory,
 )
 import os
-from .services.intelligence import WorkstationIntelligenceEngine, persist_evaluation
+from .services.intelligence import (
+    WorkstationIntelligenceEngine,
+    get_latest_activity,
+    is_activity_fresh,
+    persist_evaluation,
+    select_latest_fresh_activity,
+)
 from .schemas.device_sessions import DeviceSessionCreate, DeviceSessionEnd
 from .schemas.schemas import (
     ActivityCreate,
@@ -41,7 +52,7 @@ from .schemas.schemas import (
 )
 from .api.monitoring import router as monitoring_router
 from .api.maintenance import router as maintenance_router
-from .api.auth import require_lab_access, require_session, router as auth_router
+from .api.auth import require_lab_access, require_roles, require_session, router as auth_router
 from .api.decision import router as decision_router
 from .api.shutdown import router as shutdown_router
 from .api.ws import router as ws_router
@@ -65,7 +76,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=list(ALLOWED_ORIGINS),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -93,11 +104,7 @@ app.include_router(alerts_router)
 
 
 def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+    yield from _core_get_db()
 
 
 @app.get("/health")
@@ -106,7 +113,12 @@ def health() -> dict[str, str]:
 
 
 @app.get("/api/v1/labs")
-def list_labs(db: Session = Depends(get_db), session=Depends(require_session)) -> list[dict[str, object]]:
+def list_labs(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+) -> list[dict[str, object]]:
     query = db.query(Lab).filter(Lab.active.is_(True))
     if session.role != "SUPER_ADMIN":
         assigned_lab_ids = select(AdminLabAssignment.lab_id).where(
@@ -115,15 +127,16 @@ def list_labs(db: Session = Depends(get_db), session=Depends(require_session)) -
         )
         query = query.filter(Lab.lab_id.in_(assigned_lab_ids))
 
+    now_utc = datetime.now(timezone.utc)
     labs: list[dict[str, object]] = []
-    for lab in query.order_by(Lab.name).all():
+    for lab in query.order_by(Lab.name).offset(offset).limit(limit).all():
         devices = db.query(Device).filter(Device.lab_id == lab.lab_id).all()
         labs.append({
             "lab_id": lab.lab_id,
             "name": lab.name,
             "description": lab.description,
             "total_devices": len(devices),
-            "online_devices": sum(1 for device in devices if device.last_seen_at is not None),
+            "online_devices": sum(1 for device in devices if is_device_online(device, now_utc)),
         })
     return labs
 
@@ -144,7 +157,7 @@ async def register_device(payload: DeviceRegister, db: Session = Depends(get_db)
             setattr(device, key, value)
         device.lab_id = lab.lab_id
     device.last_seen_at = datetime.now(timezone.utc)
-    db.commit()
+    commit_with_rollback(db)
     db.refresh(device)
 
     # Broadcast device.online event
@@ -172,6 +185,14 @@ async def register_device(payload: DeviceRegister, db: Session = Depends(get_db)
 HEARTBEAT_TIMEOUT_SECONDS = float(os.getenv("SMARTLAB_HEARTBEAT_TIMEOUT", "30.0"))
 
 
+def is_device_online(device: Device, now_utc: datetime | None = None) -> bool:
+    last_seen = _as_utc_dt(device.last_seen_at)
+    if last_seen is None:
+        return False
+    ref_time = _as_utc_dt(now_utc) or datetime.now(timezone.utc)
+    return (ref_time - last_seen).total_seconds() <= HEARTBEAT_TIMEOUT_SECONDS
+
+
 @app.post("/api/v1/devices/{device_id}/heartbeat", response_model=DeviceHeartbeatResponse)
 async def receive_heartbeat(
     device_id: str,
@@ -196,12 +217,12 @@ async def receive_heartbeat(
     else:
         device.last_seen_at = receipt_time
 
-    db.commit()
+    commit_with_rollback(db)
     db.refresh(device)
 
     # Evaluate intelligence based on live heartbeat
     telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
-    activity = db.query(WorkstationStateHistory).filter_by(device_id=device.device_id).order_by(WorkstationStateHistory.recorded_at.desc()).first()
+    activity = select_latest_fresh_activity(db, device.device_id, receipt_time) or get_latest_activity(db, device.device_id)
     intel = evaluate_device_intelligence(db, device, telemetry, activity)
     effective_state = intel.state
     if effective_state in {"UNKNOWN", "OFFLINE"}:
@@ -252,11 +273,46 @@ async def receive_heartbeat(
     }
 
 
-def ensure_device(db: Session, device_id: str) -> Device:
+def _as_utc_dt(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+LEGACY_ACTIVITY_WARNING_INTERVAL_SECONDS = 300.0
+legacy_activity_missing_recorded_at_total = 0
+_legacy_activity_warning_last_logged: dict[str, float] = {}
+_legacy_activity_warning_lock = Lock()
+
+
+def _record_legacy_activity_without_timestamp(device_id: str, event_id: str) -> None:
+    global legacy_activity_missing_recorded_at_total
+    with _legacy_activity_warning_lock:
+        legacy_activity_missing_recorded_at_total += 1
+        now_monotonic = monotonic()
+        last_logged = _legacy_activity_warning_last_logged.get(device_id)
+        should_log = (
+            last_logged is None
+            or now_monotonic - last_logged >= LEGACY_ACTIVITY_WARNING_INTERVAL_SECONDS
+        )
+        if should_log:
+            _legacy_activity_warning_last_logged[device_id] = now_monotonic
+
+    if should_log:
+        api_logger.warning(
+            "Legacy activity received without recorded_at; storing as not fresh",
+            extra={"device_id": device_id, "event_id": event_id, "event_type": "activity"},
+        )
+
+
+def ensure_device(db: Session, device_id: str, *, update_last_seen: bool = True) -> Device:
     device = db.get(Device, device_id)
     if device is None:
         raise HTTPException(status_code=404, detail="Device is not registered")
-    device.last_seen_at = datetime.now(timezone.utc)
+    if update_last_seen:
+        device.last_seen_at = datetime.now(timezone.utc)
     return device
 
 
@@ -268,7 +324,7 @@ def start_device_session(payload: DeviceSessionCreate, db: Session = Depends(get
         return {"session_id": existing.session_id, "status": existing.status}
     session = DeviceSession(session_id=payload.session_id, device_id=payload.device_id, mode=payload.mode, status="active")
     db.add(session)
-    db.commit()
+    commit_with_rollback(db)
     db.refresh(session)
     return {"session_id": session.session_id, "status": session.status}
 
@@ -281,28 +337,56 @@ def end_device_session(session_id: str, payload: DeviceSessionEnd, db: Session =
     session.ended_at = datetime.fromtimestamp(payload.ended_at, timezone.utc)
     session.duration_seconds = max(0.0, (session.ended_at - session.started_at.replace(tzinfo=timezone.utc)).total_seconds())
     session.status = payload.status
-    db.commit()
+    commit_with_rollback(db)
     return {"status": "updated"}
 
 
 @app.post("/api/v1/telemetry", status_code=202)
 async def receive_telemetry(payload: TelemetryCreate, db: Session = Depends(get_db)) -> dict[str, str]:
-    device = ensure_device(db, payload.device_id)
+    device = ensure_device(db, payload.device_id, update_last_seen=False)
     values = payload.model_dump()
-    values["collected_at"] = datetime.fromtimestamp(values["collected_at"], timezone.utc)
+    collected_at = datetime.fromtimestamp(values["collected_at"], timezone.utc)
+    values["collected_at"] = collected_at
+
     existing = db.query(PCTelemetry).filter_by(event_id=payload.event_id).first()
     if existing is not None:
-        db.commit()
         return {"status": "already_accepted"}
+
+    latest_telemetry = (
+        db.query(PCTelemetry)
+        .filter_by(device_id=device.device_id)
+        .order_by(PCTelemetry.collected_at.desc())
+        .first()
+    )
+    latest_collected_at = _as_utc_dt(latest_telemetry.collected_at) if latest_telemetry else None
+    is_latest = (latest_collected_at is None) or (collected_at >= latest_collected_at)
+
+    now_utc = datetime.now(timezone.utc)
+    age_seconds = (now_utc - collected_at).total_seconds()
+    is_fresh = (-FUTURE_CLOCK_SKEW_SECONDS <= age_seconds <= TELEMETRY_FRESH_SECONDS)
+
+    if is_latest and is_fresh:
+        device.last_seen_at = now_utc
+
     telemetry_record = PCTelemetry(**values)
     db.add(telemetry_record)
-    db.commit()
+    commit_with_rollback(db)
     db.refresh(telemetry_record)
 
-    # Broadcast telemetry.updated event
+    if not (is_latest and is_fresh):
+        api_logger.info(
+            "Stored historical/out-of-order telemetry %s for %s (collected_at=%s, age=%.1fs) without modifying live status",
+            telemetry_record.event_id,
+            device.device_id,
+            collected_at.isoformat(),
+            age_seconds,
+        )
+        return {"status": "accepted"}
+
+    # Broadcast telemetry.updated event only for fresh, newest telemetry
     await manager.broadcast({
         "type": "telemetry.updated",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": now_utc.isoformat(),
         "device_id": device.device_id,
         "lab_id": device.lab_id,
         "data": {
@@ -311,7 +395,7 @@ async def receive_telemetry(payload: TelemetryCreate, db: Session = Depends(get_
         }
     }, lab_id=device.lab_id)
 
-    # Re-evaluate workstation intelligence on telemetry update and persist
+    # Re-evaluate workstation intelligence on fresh telemetry update and persist
     intel = evaluate_device_intelligence(db, device, telemetry=telemetry_record)
     persist_evaluation(db, device.device_id, intel)
 
@@ -360,10 +444,11 @@ intelligence_engine = WorkstationIntelligenceEngine()
 
 
 def evaluate_device_intelligence(db: Session, device: Device, telemetry=None, activity=None):
+    now_utc = datetime.now(timezone.utc)
     if telemetry is None:
         telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
     if activity is None:
-        activity = db.query(WorkstationStateHistory).filter_by(device_id=device.device_id).order_by(WorkstationStateHistory.recorded_at.desc()).first()
+        activity = select_latest_fresh_activity(db, device.device_id, now_utc) or get_latest_activity(db, device.device_id)
     application = db.query(ApplicationUsage).filter_by(device_id=device.device_id).order_by(ApplicationUsage.started_at.desc()).first()
     override = db.query(WorkstationOverride).filter_by(device_id=device.device_id, status="ACTIVE").first()
     policy = db.query(MonitoringPolicy).filter(
@@ -380,16 +465,22 @@ def evaluate_device_intelligence(db: Session, device: Device, telemetry=None, ac
         override=override,
         policy=policy,
         schedule=schedule,
+        now=now_utc,
     )
 
 
 @app.get("/api/v1/devices", response_model=list[DeviceDashboardResponse])
-def list_devices(db: Session = Depends(get_db), session=Depends(require_session)) -> list[dict[str, object]]:
+def list_devices(
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    session=Depends(require_session),
+) -> list[dict[str, object]]:
     if session.role == "SUPER_ADMIN":
-        devices = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD").order_by(Device.pc_number).all()
+        devices = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD").order_by(Device.pc_number).offset(offset).limit(limit).all()
     elif session.role in {"LAB_ADMIN", "FACULTY"}:
         lab_ids = select(AdminLabAssignment.lab_id).where(AdminLabAssignment.admin_id == session.admin_id, AdminLabAssignment.active.is_(True))
-        devices = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD", Device.lab_id.in_(lab_ids)).order_by(Device.pc_number).all()
+        devices = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD", Device.lab_id.in_(lab_ids)).order_by(Device.pc_number).offset(offset).limit(limit).all()
     else:
         raise HTTPException(status_code=403, detail="Insufficient role")
 
@@ -397,14 +488,13 @@ def list_devices(db: Session = Depends(get_db), session=Depends(require_session)
     response: list[dict[str, object]] = []
     for device in devices:
         telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
-        activity = db.query(WorkstationStateHistory).filter_by(device_id=device.device_id).order_by(WorkstationStateHistory.recorded_at.desc()).first()
-        intel = evaluate_device_intelligence(db, device, telemetry, activity)
+        fresh_activity = select_latest_fresh_activity(db, device.device_id, now_utc)
+        latest_activity = get_latest_activity(db, device.device_id)
+        activity_for_eval = fresh_activity if fresh_activity is not None else latest_activity
+        intel = evaluate_device_intelligence(db, device, telemetry, activity_for_eval)
 
-        last_seen = device.last_seen_at
-        if last_seen is not None and last_seen.tzinfo is None:
-            last_seen = last_seen.replace(tzinfo=timezone.utc)
-
-        is_recent_heartbeat = (last_seen is not None) and ((now_utc - last_seen).total_seconds() <= HEARTBEAT_TIMEOUT_SECONDS)
+        last_seen = _as_utc_dt(device.last_seen_at)
+        is_recent_heartbeat = is_device_online(device, now_utc)
         effective_state = intel.state
         if is_recent_heartbeat and effective_state in {"UNKNOWN", "OFFLINE"}:
             effective_state = "ACTIVE"
@@ -417,7 +507,7 @@ def list_devices(db: Session = Depends(get_db), session=Depends(require_session)
         # Distinguish stale telemetry from current telemetry (stale when offline or older than HEARTBEAT_TIMEOUT_SECONDS)
         telemetry_dto = None
         if telemetry:
-            col_at = telemetry.collected_at.replace(tzinfo=timezone.utc) if telemetry.collected_at.tzinfo is None else telemetry.collected_at
+            col_at = _as_utc_dt(telemetry.collected_at)
             age_sec = (now_utc - col_at).total_seconds()
             is_stale = (effective_state == "OFFLINE") or (age_sec > HEARTBEAT_TIMEOUT_SECONDS)
             telemetry_dto = DeviceTelemetryResponse(
@@ -432,13 +522,16 @@ def list_devices(db: Session = Depends(get_db), session=Depends(require_session)
                 is_stale=is_stale,
             )
 
+        display_activity = fresh_activity if fresh_activity is not None else latest_activity
         activity_dto = None
-        if activity:
-            rec_at = activity.recorded_at.replace(tzinfo=timezone.utc) if activity.recorded_at.tzinfo is None else activity.recorded_at
+        if display_activity:
+            rec_at = _as_utc_dt(display_activity.recorded_at)
+            act_is_stale = (effective_state == "OFFLINE") or (not is_activity_fresh(display_activity, now_utc))
             activity_dto = DeviceActivityResponse(
-                event_id=activity.event_id,
+                event_id=display_activity.event_id,
                 recorded_at=rec_at,
-                idle_seconds=None if effective_state == "OFFLINE" else activity.idle_seconds,
+                idle_seconds=None if effective_state == "OFFLINE" else display_activity.idle_seconds,
+                is_stale=act_is_stale,
             )
 
         response.append({
@@ -456,18 +549,89 @@ def list_devices(db: Session = Depends(get_db), session=Depends(require_session)
     return response
 
 
+def _validated_activity_timestamp(
+    epoch_seconds: float,
+    field_name: str,
+    now_utc: datetime,
+    *,
+    max_future_seconds: float = FUTURE_CLOCK_SKEW_SECONDS,
+) -> datetime:
+    if not math.isfinite(epoch_seconds) or epoch_seconds < 0:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid {field_name}: timestamp must be a finite non-negative epoch",
+        )
+    if epoch_seconds > now_utc.timestamp() + max_future_seconds:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name} cannot exceed current time by more than {int(max_future_seconds)}s",
+        )
+    try:
+        return datetime.fromtimestamp(epoch_seconds, timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid {field_name} timestamp") from exc
+
+
 @app.post("/api/v1/activity", status_code=202)
 async def receive_activity(payload: ActivityCreate, db: Session = Depends(get_db)) -> dict[str, str]:
-    device = ensure_device(db, payload.device_id)
-    if db.query(WorkstationStateHistory).filter_by(event_id=payload.event_id).first() is None:
-        activity_record = WorkstationStateHistory(**payload.model_dump(), recorded_at=datetime.now(timezone.utc))
-        db.add(activity_record)
-        db.commit()
-        db.refresh(activity_record)
+    device = ensure_device(db, payload.device_id, update_last_seen=False)
+    if db.query(WorkstationStateHistory).filter_by(event_id=payload.event_id).first() is not None:
+        return {"status": "already_accepted"}
 
+    now_utc = datetime.now(timezone.utc)
+    has_explicit_recorded_at = payload.recorded_at is not None
+    if has_explicit_recorded_at:
+        recorded_at = _validated_activity_timestamp(payload.recorded_at, "recorded_at", now_utc)
+    else:
+        _record_legacy_activity_without_timestamp(device.device_id, payload.event_id)
+        interaction_ts = (
+            payload.last_user_interaction
+            if payload.last_user_interaction is not None
+            else payload.last_interaction
+        )
+        if interaction_ts is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Activity event must include recorded_at or an interaction timestamp",
+            )
+        # Legacy events lack recorded_at; derive collection time from interaction + idle_seconds
+        # rather than assigning current server time, and never treat them as fresh live activity.
+        derived_epoch = interaction_ts + (payload.idle_seconds or 0.0)
+        recorded_at = _validated_activity_timestamp(derived_epoch, "derived legacy activity timestamp", now_utc)
+
+    latest_activity = (
+        db.query(WorkstationStateHistory)
+        .filter_by(device_id=device.device_id)
+        .order_by(WorkstationStateHistory.recorded_at.desc(), WorkstationStateHistory.id.desc())
+        .first()
+    )
+    latest_recorded_at = _as_utc_dt(latest_activity.recorded_at) if latest_activity else None
+    is_latest = (latest_recorded_at is None) or (recorded_at >= latest_recorded_at)
+    age_seconds = (now_utc - recorded_at).total_seconds()
+    is_fresh = (
+        has_explicit_recorded_at
+        and not payload.replayed
+        and is_latest
+        and -FUTURE_CLOCK_SKEW_SECONDS <= age_seconds <= TELEMETRY_FRESH_SECONDS
+    )
+
+    if is_latest and is_fresh:
+        device.last_seen_at = now_utc
+
+    values = payload.model_dump(exclude={"recorded_at", "replayed"})
+    activity_record = WorkstationStateHistory(
+        **values,
+        recorded_at=recorded_at,
+        is_fresh=is_fresh,
+    )
+    db.add(activity_record)
+    commit_with_rollback(db)
+    db.refresh(activity_record)
+
+    if is_latest and is_fresh:
         await manager.broadcast({
             "type": "activity.updated",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_utc.isoformat(),
             "device_id": device.device_id,
             "lab_id": device.lab_id,
             "data": {
@@ -485,7 +649,7 @@ async def receive_activity(payload: ActivityCreate, db: Session = Depends(get_db
         persist_evaluation(db, device.device_id, intel)
         await manager.broadcast({
             "type": "state.changed",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_utc.isoformat(),
             "device_id": device.device_id,
             "lab_id": device.lab_id,
             "data": {
@@ -496,26 +660,36 @@ async def receive_activity(payload: ActivityCreate, db: Session = Depends(get_db
                 "intelligence": intel.as_dict(),
             }
         }, lab_id=device.lab_id)
-    else:
-        db.commit()
     return {"status": "accepted"}
 
 
 @app.post("/api/v1/application-sessions", status_code=202)
 def receive_application_session(payload: ApplicationSessionCreate, db: Session = Depends(get_db)) -> dict[str, str]:
-    ensure_device(db, payload.device_id)
+    device = ensure_device(db, payload.device_id, update_last_seen=False)
+    if db.query(ApplicationUsage).filter_by(event_id=payload.event_id).first() is not None:
+        return {"status": "already_accepted"}
+    now_utc = datetime.now(timezone.utc)
+    ref_epoch = payload.ended_at if payload.ended_at is not None else payload.started_at
+    age_seconds = now_utc.timestamp() - ref_epoch
+    if -FUTURE_CLOCK_SKEW_SECONDS <= age_seconds <= TELEMETRY_FRESH_SECONDS:
+        device.last_seen_at = now_utc
     values = payload.model_dump()
+    values["device_session_id"] = resolve_device_session_id(
+        db,
+        payload.device_id,
+        payload.device_session_id,
+        allow_inactive=True,
+    )
     values["started_at"] = datetime.fromtimestamp(values["started_at"], timezone.utc)
     if values["ended_at"] is not None:
         values["ended_at"] = datetime.fromtimestamp(values["ended_at"], timezone.utc)
-    if db.query(ApplicationUsage).filter_by(event_id=payload.event_id).first() is None:
-        db.add(ApplicationUsage(**values))
-    db.commit()
+    db.add(ApplicationUsage(**values))
+    commit_with_rollback(db)
     return {"status": "accepted"}
 
 
 @app.get("/api/v1/devices/{device_id}", response_model=DeviceResponse)
-def get_device(device_id: str, db: Session = Depends(get_db), session=Depends(require_session)) -> Device:
+def get_device(device_id: str, db: Session = Depends(get_db), session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))) -> Device:
     device = db.get(Device, device_id)
     if device is None:
         raise HTTPException(status_code=404, detail="Device not found")
@@ -559,44 +733,19 @@ def get_dashboard_stats(
     total_devices = len(devices)
 
     now_utc = datetime.now(timezone.utc)
-    online_device_ids = []
-    for d in devices:
-        if d.last_seen_at is not None:
-            last_seen = d.last_seen_at if d.last_seen_at.tzinfo else d.last_seen_at.replace(tzinfo=timezone.utc)
-            if (now_utc - last_seen).total_seconds() <= HEARTBEAT_TIMEOUT_SECONDS:
-                online_device_ids.append(d.device_id)
+    online_device_ids = [d.device_id for d in devices if is_device_online(d, now_utc)]
 
     online_count = len(online_device_ids)
     offline_count = max(0, total_devices - online_count)
 
     idle_count = 0
     active_count = 0
-    if online_device_ids:
-        subq = (
-            db.query(
-                WorkstationStateHistory.device_id,
-                func.max(WorkstationStateHistory.recorded_at).label("max_recorded_at"),
-            )
-            .filter(WorkstationStateHistory.device_id.in_(online_device_ids))
-            .group_by(WorkstationStateHistory.device_id)
-            .subquery()
-        )
-        latest_histories = (
-            db.query(WorkstationStateHistory)
-            .join(
-                subq,
-                (WorkstationStateHistory.device_id == subq.c.device_id)
-                & (WorkstationStateHistory.recorded_at == subq.c.max_recorded_at),
-            )
-            .all()
-        )
-        latest_by_device = {h.device_id: h for h in latest_histories}
-        for dev_id in online_device_ids:
-            h = latest_by_device.get(dev_id)
-            if h and h.idle_seconds is not None and h.idle_seconds >= 300.0:
-                idle_count += 1
-            else:
-                active_count += 1
+    for dev_id in online_device_ids:
+        h = select_latest_fresh_activity(db, dev_id, now_utc)
+        if h and h.idle_seconds is not None and h.idle_seconds >= 300.0:
+            idle_count += 1
+        else:
+            active_count += 1
 
     return {
         "total_labs": total_labs,

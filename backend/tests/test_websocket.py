@@ -67,6 +67,16 @@ def get_token(client: TestClient, username: str) -> str:
     return res.json()["access_token"]
 
 
+def register_online_test_pc(client: TestClient) -> None:
+    response = client.post("/api/v1/devices/register", json={
+        "device_id": "WS-ONLINE-TEST-PC",
+        "pc_number": "PC-ONLINE-01",
+        "device_name": "Online Workstation",
+        "lab_name": "WS-LAB-A",
+    })
+    assert response.status_code == 200, response.text
+
+
 def test_ws_unauthenticated_rejected():
     client = TestClient(app)
     with pytest.raises(Exception):
@@ -77,7 +87,15 @@ def test_ws_unauthenticated_rejected():
 def test_ws_invalid_token_rejected():
     client = TestClient(app)
     with pytest.raises(Exception):
-        with client.websocket_connect("/api/v1/ws?token=invalid_token_123") as ws:
+        with client.websocket_connect("/api/v1/ws", subprotocols=["bearer.invalid_token_123"]) as ws:
+            ws.receive_json()
+
+
+def test_ws_query_token_rejected(setup_ws_users):
+    client = TestClient(app)
+    token = get_token(client, "ws-super")
+    with pytest.raises(Exception):
+        with client.websocket_connect(f"/api/v1/ws?token={token}") as ws:
             ws.receive_json()
 
 
@@ -85,14 +103,14 @@ def test_ws_student_role_rejected(setup_ws_users):
     client = TestClient(app)
     token = get_token(client, "ws-student")
     with pytest.raises(Exception):
-        with client.websocket_connect(f"/api/v1/ws?token={token}") as ws:
+        with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{token}"]) as ws:
             ws.receive_json()
 
 
 def test_ws_authenticated_connect_and_ping(setup_ws_users):
     client = TestClient(app)
     token = get_token(client, "ws-super")
-    with client.websocket_connect(f"/api/v1/ws?token={token}") as ws:
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{token}"]) as ws:
         ws.send_text("ping")
         data = ws.receive_text()
         assert data == "pong"
@@ -101,10 +119,18 @@ def test_ws_authenticated_connect_and_ping(setup_ws_users):
 def test_ws_sec_websocket_protocol_auth(setup_ws_users):
     client = TestClient(app)
     token = get_token(client, "ws-super")
-    with client.websocket_connect("/api/v1/ws", subprotocols=[token]) as ws:
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{token}"]) as ws:
         ws.send_text("ping")
         data = ws.receive_text()
         assert data == "pong"
+
+
+def test_ws_raw_subprotocol_token_rejected(setup_ws_users):
+    client = TestClient(app)
+    token = get_token(client, "ws-super")
+    with pytest.raises(Exception):
+        with client.websocket_connect("/api/v1/ws", subprotocols=[token]) as ws:
+            ws.receive_json()
 
 
 def test_ws_telemetry_broadcast_and_scoping(setup_ws_users):
@@ -126,7 +152,7 @@ def test_ws_telemetry_broadcast_and_scoping(setup_ws_users):
         "lab_name": "WS-LAB-B",
     })
 
-    with client.websocket_connect(f"/api/v1/ws?token={lab_a_token}") as ws_lab_a:
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{lab_a_token}"]) as ws_lab_a:
         # Post telemetry for Device A (WS-LAB-A)
         event_id_a = str(uuid.uuid4())
         resp = client.post("/api/v1/telemetry", json={
@@ -186,7 +212,7 @@ def test_ws_failed_telemetry_does_not_broadcast(setup_ws_users):
     client = TestClient(app)
     token = get_token(client, "ws-super")
 
-    with client.websocket_connect(f"/api/v1/ws?token={token}") as ws:
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{token}"]) as ws:
         # Posting to unexisting device fails with 404
         resp = client.post("/api/v1/telemetry", json={
             "device_id": "NON-EXISTENT-PC",
@@ -219,7 +245,7 @@ def test_ws_device_online_broadcast(setup_ws_users):
     client = TestClient(app)
     lab_a_token = get_token(client, "ws-lab-a")
 
-    with client.websocket_connect(f"/api/v1/ws?token={lab_a_token}") as ws:
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{lab_a_token}"]) as ws:
         resp = client.post("/api/v1/devices/register", json={
             "device_id": "WS-ONLINE-TEST-PC",
             "pc_number": "PC-ONLINE-01",
@@ -238,8 +264,9 @@ def test_ws_device_online_broadcast(setup_ws_users):
 def test_ws_activity_broadcast(setup_ws_users):
     client = TestClient(app)
     lab_a_token = get_token(client, "ws-lab-a")
+    register_online_test_pc(client)
 
-    with client.websocket_connect(f"/api/v1/ws?token={lab_a_token}") as ws:
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{lab_a_token}"]) as ws:
         event_id = str(uuid.uuid4())
         resp = client.post("/api/v1/activity", json={
             "device_id": "WS-ONLINE-TEST-PC",
@@ -258,8 +285,9 @@ def test_ws_activity_broadcast(setup_ws_users):
 def test_ws_state_changed_broadcast(setup_ws_users):
     client = TestClient(app)
     lab_a_token = get_token(client, "ws-lab-a")
+    register_online_test_pc(client)
 
-    with client.websocket_connect(f"/api/v1/ws?token={lab_a_token}") as ws:
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{lab_a_token}"]) as ws:
         event_id = str(uuid.uuid4())
         resp = client.post("/api/v1/decisions", json={
             "device_id": "WS-ONLINE-TEST-PC",
@@ -283,7 +311,7 @@ def test_ws_state_changed_broadcast(setup_ws_users):
 def test_ws_arbitrary_message_does_not_crash(setup_ws_users):
     client = TestClient(app)
     token = get_token(client, "ws-super")
-    with client.websocket_connect(f"/api/v1/ws?token={token}") as ws:
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{token}"]) as ws:
         ws.send_text("hello-server-unrecognized-message")
         ws.send_text("ping")
         assert ws.receive_text() == "pong"
@@ -294,7 +322,7 @@ def test_ws_connection_manager_cleanup(setup_ws_users):
     token = get_token(client, "ws-super")
 
     initial_active = len(manager.active_connections)
-    with client.websocket_connect(f"/api/v1/ws?token={token}"):
+    with client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{token}"]):
         assert len(manager.active_connections) == initial_active + 1
 
     # After exiting context manager, connection should be disconnected and cleaned up

@@ -10,12 +10,16 @@ from .buffer import EventBuffer
 logger = logging.getLogger("agent.backend")
 
 
+_PERMANENT_CLIENT_ERRORS = {400, 422}
+
+
 class BackendClient:
     def __init__(self, base_url: str, buffer: EventBuffer, timeout: float = 5.0, transport: Any = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.buffer = buffer
         self.timeout = timeout
         self._client = httpx.Client(timeout=timeout, transport=transport)
+        self._last_status_code: int | None = None
 
     def close(self) -> None:
         self._client.close()
@@ -28,13 +32,16 @@ class BackendClient:
         buffer_on_failure: bool = True,
         include_event_id: bool = True,
     ) -> bool:
+        self._last_status_code = None
         if include_event_id:
             payload.setdefault("event_id", str(uuid4()))
         try:
             response = self._client.post(f"{self.base_url}{path}", json=payload)
+            self._last_status_code = response.status_code
             response.raise_for_status()
             return True
         except httpx.HTTPStatusError as e:
+            self._last_status_code = e.response.status_code
             logger.warning(
                 "Request failed with status %d for %s: %s",
                 e.response.status_code,
@@ -42,7 +49,11 @@ class BackendClient:
                 e.response.text[:200],
                 extra={"event_type": event_type, "status_code": e.response.status_code},
             )
-            if buffer_on_failure and not self.buffer.append(event_type, payload):
+            if (
+                buffer_on_failure
+                and e.response.status_code not in _PERMANENT_CLIENT_ERRORS
+                and not self.buffer.append(event_type, payload)
+            ):
                 logger.error("Event buffer is full", extra={"event_type": event_type})
             return False
         except (httpx.HTTPError, OSError):
@@ -110,7 +121,7 @@ class BackendClient:
     def start_device_session(self, payload: dict[str, Any]) -> str | None:
         payload.setdefault("event_id", str(uuid4()))
         response = self._request("POST", "/api/v1/device-sessions", payload, "device_session_start")
-        return response.get("session_id") if response else payload.get("session_id")
+        return response.get("session_id") if response else None
 
     def end_device_session(self, session_id: str, payload: dict[str, Any]) -> bool:
         return self._post(f"/api/v1/device-sessions/{session_id}/end", {"session_id": session_id, **payload}, "device_session_end")
@@ -128,11 +139,22 @@ class BackendClient:
         return self._post(path, payload, event_type)
 
     def _request(self, method: str, path: str, payload: dict[str, Any], event_type: str, buffer_on_failure: bool = True) -> dict[str, Any] | None:
+        self._last_status_code = None
         payload.setdefault("event_id", str(uuid4()))
         try:
             response = self._client.request(method, f"{self.base_url}{path}", json=payload)
+            self._last_status_code = response.status_code
             response.raise_for_status()
             return response.json()
+        except httpx.HTTPStatusError as e:
+            self._last_status_code = e.response.status_code
+            if (
+                buffer_on_failure
+                and e.response.status_code not in _PERMANENT_CLIENT_ERRORS
+                and not self.buffer.append(event_type, payload)
+            ):
+                logger.error("Event buffer is full", extra={"event_type": event_type})
+            return None
         except (httpx.HTTPError, OSError):
             if buffer_on_failure and not self.buffer.append(event_type, payload):
                 logger.error("Event buffer is full", extra={"event_type": event_type})
@@ -141,6 +163,11 @@ class BackendClient:
     def flush(self, max_attempts: int = 3, base_delay: float = 0.5) -> int:
         events = self.buffer.pending()
         sent = 0
+        pending_session_starts = {
+            ev.get("payload", {}).get("session_id")
+            for ev in events
+            if ev.get("event_type") == "device_session_start"
+        }
         for event in events:
             path = {
                 "device_registration": "/api/v1/devices/register",
@@ -159,7 +186,9 @@ class BackendClient:
             if path is None:
                 continue
             for attempt in range(max_attempts):
-                payload = event["payload"]
+                payload = dict(event["payload"])
+                if event["event_type"] == "activity":
+                    payload["replayed"] = True
                 if event["event_type"] == "device_session_end":
                     payload = {key: value for key, value in payload.items() if key != "session_id"}
                 if event["event_type"] == "device_session_start":
@@ -168,6 +197,23 @@ class BackendClient:
                     success = self._post(path, payload, event["event_type"], buffer_on_failure=False)
                 if success:
                     sent += 1
+                    self.buffer.remove(event.get("event_id", ""))
+                    if event["event_type"] == "device_session_start":
+                        pending_session_starts.discard(event.get("payload", {}).get("session_id"))
+                    break
+                session_ref = event.get("payload", {}).get("device_session_id") or event.get("payload", {}).get("session_id")
+                unrecoverable_404 = (
+                    self._last_status_code == 404
+                    and event["event_type"] in {"web_activity", "file_activity", "device_session_end"}
+                    and session_ref not in pending_session_starts
+                )
+                if self._last_status_code in _PERMANENT_CLIENT_ERRORS or unrecoverable_404:
+                    logger.warning(
+                        "Dropping permanently rejected buffered %s event %s (status=%d)",
+                        event["event_type"],
+                        event.get("event_id", ""),
+                        self._last_status_code,
+                    )
                     self.buffer.remove(event.get("event_id", ""))
                     break
                 if attempt < max_attempts - 1:
