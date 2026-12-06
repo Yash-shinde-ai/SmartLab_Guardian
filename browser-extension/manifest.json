@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "SmartLab Guardian Lab Pages",
+  "version": "0.1.0",
+  "description": "Reports approved active pages through SmartLab Guardian during scheduled lab sessions.",
+  "permissions": ["alarms", "storage"],
+  "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "SmartLab Guardian Lab Pages", "default_popup": "setup.html" },
+  "options_ui": { "page": "setup.html", "open_in_tab": true },
+  "incognito": "not_allowed"
+}

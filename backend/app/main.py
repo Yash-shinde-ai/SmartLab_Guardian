@@ -14,14 +14,18 @@ from .schemas.schemas import (
     TelemetryCreate,
 )
 from .api.monitoring import router as monitoring_router
+from .api.browser_visits import router as browser_visits_router
 from .api.auth import require_lab_access, require_session, router as auth_router
 from .api.decision import router as decision_router
+from .api.intelligence import router as intelligence_router
 from .api.shutdown import router as shutdown_router
 
 app = FastAPI(title="SmartLab Guardian API", version="0.1.0")
 app.include_router(monitoring_router)
+app.include_router(browser_visits_router)
 app.include_router(auth_router)
 app.include_router(decision_router)
+app.include_router(intelligence_router)
 app.include_router(shutdown_router)
 
 

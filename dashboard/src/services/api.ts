@@ -1,5 +1,21 @@
 const API_BASE = '/api/v1';
 
+export type ActivityCount = { name: string; workstations: number };
+
+type ActiveSession = { schedule_id: string; lab: string; batch: string };
+export type ScheduledActivity = {
+  sessions: ActiveSession[];
+  pages: (ActiveSession & { url: string; workstations: number })[];
+};
+
+export type IntelligenceSummary = {
+  summary: string;
+  model: string;
+  sampled_workstations: number;
+  applications: ActivityCount[];
+  browsers: ActivityCount[];
+};
+
 export class ApiClient {
   private static getToken() {
     return localStorage.getItem('access_token');
@@ -80,6 +96,14 @@ export class ApiClient {
   }
 
   // Devices & Monitoring
+  static getIntelligenceSummary() {
+    return this.request<IntelligenceSummary>('/intelligence/summary', { method: 'POST' });
+  }
+
+  static getScheduledActivity(signal: AbortSignal) {
+    return this.request<ScheduledActivity>('/intelligence/scheduled-activity', { signal });
+  }
+
   static async getDeviceState(deviceId: string) {
     return this.request<any>(`/devices/${deviceId}/state`);
   }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import {
   Bell,
+  BrainCircuit,
   Calendar,
   ChevronDown,
   FileCheck,
@@ -21,6 +22,7 @@ import {
 
 const navItems = [
   { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} /> },
+  { name: 'Smart Lab Intelligence', path: '/intelligence', icon: <BrainCircuit size={17} /> },
   { name: 'Lab View', path: '/lab-view', icon: <Server size={17} /> },
   { name: 'Workstations', path: '/computers', icon: <Monitor size={17} /> },
   { name: 'Energy Analytics', path: '/energy-analytics', icon: <Zap size={17} /> },

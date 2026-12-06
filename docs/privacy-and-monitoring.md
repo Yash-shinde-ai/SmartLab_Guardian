@@ -6,6 +6,8 @@ The activity monitor records only combined Windows last-user-interaction time an
 
 Web monitoring detects supported browser processes. Safe real-time URL extraction is not provided by the Windows process APIs used here; therefore the default adapter reports browser metadata with empty domain/path fields. No HTTPS interception, root certificate, cookie, token, form, password, or credential access is used. URL-capable browser adapters must remain separate and privacy-reviewed.
 
+The optional SmartLab Lab Pages extension reports the active tab on configured websites through the lab backend. It checks that the workstation is in an active schedule before submitting a URL. It drops fragments and query parameters, with an exception for the validated YouTube video ID on watch pages. The Intelligence page shows these records to authorized lab staff. URLs stay on the lab backend and are excluded from Gemini requests.
+
 Administrator mode remains a UI selection only until a later authentication phase. Monitoring data is correlated to a workstation device session, never to student identity.
 
 ## Privacy Policy Matrix

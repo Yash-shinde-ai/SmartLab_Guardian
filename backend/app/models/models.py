@@ -149,6 +149,18 @@ class LabSchedule(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 
+class BrowserVisit(Base):
+    __tablename__ = "browser_visits"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
+    lab_id: Mapped[str] = mapped_column(String(100), index=True)
+    schedule_id: Mapped[str] = mapped_column(String(36))
+    schedule_name: Mapped[str] = mapped_column(String(255))
+    url: Mapped[str] = mapped_column(String(2048))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class MonitoringPolicy(Base):
     __tablename__ = "monitoring_policies"
     policy_id: Mapped[str] = mapped_column(String(36), primary_key=True)

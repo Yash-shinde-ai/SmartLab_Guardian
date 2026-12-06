@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>SmartLab browser reporting</title>
+<style>
+  body { font: 14px system-ui; width: 300px; margin: 16px; }
+  label { display: block; margin: 10px 0; }
+  input { box-sizing: border-box; width: 100%; margin-top: 4px; }
+</style>
+<h1>Lab page reporting</h1>
+<p>Reports approved active pages during scheduled lab sessions.</p>
+<form>
+  <label>Backend address <input name="server" type="url" placeholder="http://127.0.0.1:8000" required></label>
+  <label>Workstation ID <input name="deviceId" maxlength="100" required></label>
+  <label>Browser reporting token <input name="token" type="password" required></label>
+  <label>Approved websites <input name="sites" placeholder="www.youtube.com, example.org" required></label>
+  <button>Enable reporting</button>
+</form>
+<p id="status" role="status"></p>
+<script src="setup.js"></script>
+</html>
