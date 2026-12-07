@@ -96,6 +96,32 @@ describe('ApiClient device requests', () => {
     });
 });
 
+describe('ApiClient system health', () => {
+    afterEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+    });
+
+    it('fetches the existing public health endpoint', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(
+            new Response(JSON.stringify({ status: 'ok' }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        await expect(ApiClient.getHealth()).resolves.toEqual({ status: 'ok' });
+        expect(fetchMock).toHaveBeenCalledWith('/health');
+    });
+
+    it('surfaces an unavailable health endpoint', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 503 })));
+
+        await expect(ApiClient.getHealth()).rejects.toThrow('Health check failed with HTTP 503');
+    });
+});
+
 describe('ApiClient dashboard stats and audit logs', () => {
     beforeEach(() => {
         localStorage.setItem('access_token', 'test-token');
@@ -304,6 +330,7 @@ describe('ApiClient Stage 2B authentication and session lifecycle', () => {
         expect(loginBody.event_id).toBe(attemptBody.event_id);
         expect(localStorage.getItem('access_token')).toBe('tok-xyz');
         expect(localStorage.getItem('admin_id')).toBe('adm-123');
+        expect(ApiClient.getAdminId()).toBe('adm-123');
         expect(localStorage.getItem('expires_at')).toBe(expiresAt);
     });
 

@@ -35,6 +35,61 @@ describe('SmartLab Guardian dashboard', () => {
         await waitFor(() => expect(screen.getByText('No workstations registered')).toBeInTheDocument());
     });
 
+    it('shows session identity, links every available route, and counts real open alerts', async () => {
+        window.localStorage.setItem('access_token', 'session-token');
+        window.localStorage.setItem('role', 'SUPER_ADMIN');
+        window.localStorage.setItem('admin_id', 'admin-1');
+        fetchMock.mockImplementation((input) => {
+            if (String(input).startsWith('/api/v1/alerts?')) {
+                return Promise.resolve(new Response(JSON.stringify({
+                    alerts: [],
+                    summary: {
+                        critical_count: 0,
+                        warning_count: 0,
+                        info_count: 0,
+                        unresolved_count: 4,
+                        total_count: 4,
+                    },
+                    filtered_count: 4,
+                    limit: 1,
+                    offset: 0,
+                }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+            }
+            return Promise.resolve(new Response(JSON.stringify([]), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }));
+        });
+
+        render(<AppRouter />);
+
+        expect(await screen.findByRole('link', { name: 'Alerts, 4 unacknowledged' })).toBeInTheDocument();
+        expect(screen.getAllByText('Admin admin-1')).toHaveLength(2);
+        expect(screen.getAllByText('Super Admin')).toHaveLength(2);
+        expect(screen.getByRole('navigation', { name: 'Sidebar navigation' })).toContainElement(
+            screen.getByRole('link', { name: 'Labs' }),
+        );
+        expect(screen.getByRole('link', { name: 'Activity' })).toHaveAttribute('href', '/activity');
+        expect(screen.getByRole('link', { name: 'Intelligence' })).toHaveAttribute('href', '/intelligence');
+        expect(screen.getByRole('link', { name: 'Audit Logs' })).toHaveAttribute('href', '/audit-logs');
+        expect(screen.queryByRole('link', { name: 'Users' })).not.toBeInTheDocument();
+        expect(document.querySelector('.sidebar-admin-block')?.textContent).not.toContain('Online');
+    });
+
+    it('hides the alert count if the alerts API does not provide a real count', async () => {
+        window.localStorage.setItem('access_token', 'session-token');
+        fetchMock.mockResolvedValue(new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        }));
+
+        render(<AppRouter />);
+
+        await screen.findByRole('button', { name: 'Sign out' });
+        await waitFor(() => expect(document.querySelector('.notification-button')).toHaveAttribute('aria-label', 'Alerts'));
+        expect(document.querySelector('.notification-button .notification-badge')).not.toBeInTheDocument();
+    });
+
     it('redirects expired local sessions to the login view cleanly', async () => {
         window.localStorage.setItem('access_token', 'expired-token');
         window.localStorage.setItem('expires_at', new Date(Date.now() - 60_000).toISOString());
@@ -43,6 +98,15 @@ describe('SmartLab Guardian dashboard', () => {
 
         await waitFor(() => expect(screen.getByText('Welcome Back!')).toBeInTheDocument());
         expect(window.localStorage.getItem('access_token')).toBeNull();
+    });
+
+    it('does not present fabricated workstation or uptime metrics on the login screen', async () => {
+        render(<AppRouter />);
+
+        expect(await screen.findByText('Welcome Back!')).toBeInTheDocument();
+        expect(screen.getByText('Not connected to live system data')).toBeInTheDocument();
+        expect(screen.getByText('Not available')).toBeInTheDocument();
+        expect(screen.queryByText(/24 Workstations Online|99\.2%|99\.9% system uptime/)).not.toBeInTheDocument();
     });
 
     it('clears the session and redirects when a protected API request returns 401', async () => {

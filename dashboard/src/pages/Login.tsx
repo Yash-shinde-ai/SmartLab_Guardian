@@ -93,15 +93,15 @@ export default function Login() {
 
           <div className="mini-dashboard">
             <div className="mini-card mini-card--wide">
-              <div className="mini-card__label">Laboratory Status</div>
-              <div className="mini-card__title">Computer Lab 1</div>
-              <div className="mini-card__status"><span className="status-bullet" /> Active</div>
-              <div className="mini-card__meta">24 Workstations Online</div>
+              <div className="mini-card__label">Pilot preview</div>
+              <div className="mini-card__title">Workstation monitoring</div>
+              <div className="mini-card__status">Illustrative interface</div>
+              <div className="mini-card__meta">Not connected to live system data</div>
             </div>
             <div className="mini-card mini-card--stack">
-              <div className="mini-card__label">System Health</div>
-              <div className="mini-card__value">99.2%</div>
-              <div className="mini-card__meta">Uptime</div>
+              <div className="mini-card__label">System health</div>
+              <div className="mini-card__value">Not available</div>
+              <div className="mini-card__meta">See pilot status after sign-in</div>
             </div>
           </div>
 
@@ -109,22 +109,22 @@ export default function Login() {
             <div className="trust-item">
               <div className="trust-icon"><ShieldCheck size={16} /></div>
               <div>
-                <strong>Secure</strong>
-                <span>End-to-end encryption</span>
+                <strong>Authentication</strong>
+                <span>Server-verified administrator sign-in</span>
               </div>
             </div>
             <div className="trust-item">
               <div className="trust-icon"><Gauge size={16} /></div>
               <div>
-                <strong>Reliable</strong>
-                <span>99.9% system uptime</span>
+                <strong>Workstations</strong>
+                <span>Enrolled devices report status</span>
               </div>
             </div>
             <div className="trust-item">
               <div className="trust-icon"><Sparkles size={16} /></div>
               <div>
-                <strong>Smart</strong>
-                <span>AI-driven decisions</span>
+                <strong>Pilot scope</strong>
+                <span>See available features and limitations</span>
               </div>
             </div>
           </div>

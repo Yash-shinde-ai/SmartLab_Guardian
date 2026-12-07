@@ -33,7 +33,8 @@ import type {
   WorkstationOverrideExtend,
 } from '../types/models';
 
-const API_BASE = `${import.meta.env.VITE_API_BASE_URL || ''}/api/v1`.replace(/\/+$/, '');
+const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+const API_BASE = `${API_ORIGIN}/api/v1`;
 const ACCESS_TOKEN_KEY = 'access_token';
 const ROLE_KEY = 'role';
 const ADMIN_ID_KEY = 'admin_id';
@@ -76,6 +77,10 @@ export class ApiClient {
 
   static getCurrentRole(): string | null {
     return typeof localStorage === 'undefined' ? null : localStorage.getItem(ROLE_KEY);
+  }
+
+  static getAdminId(): string | null {
+    return typeof localStorage === 'undefined' ? null : localStorage.getItem(ADMIN_ID_KEY);
   }
 
   private static handleUnauthorized(): void {
@@ -238,6 +243,14 @@ export class ApiClient {
   }
 
   // Devices & Monitoring
+  static async getHealth(): Promise<{ status: string }> {
+    const response = await fetch(`${API_ORIGIN}/health`);
+    if (!response.ok) {
+      throw new Error(`Health check failed with HTTP ${response.status}`);
+    }
+    return response.json();
+  }
+
   static async getDeviceState(deviceId: string) {
     return this.request<any>(`/devices/${deviceId}/state`);
   }
