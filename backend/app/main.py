@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 import math
 from threading import Lock
@@ -73,8 +75,10 @@ from .api.analytics import router as analytics_router
 from .api.presence_diagnostics import router as presence_diagnostics_router
 from .api.alerts import router as alerts_router
 from .api.workstation_enrollment import router as workstation_enrollment_router
+from .api.security import router as security_router
 from .services.energy_analytics import EnergyAnalyticsService
 from .services.connection_manager import manager
+from .services.security_retention import configured_retention_days, run_security_event_retention
 import logging
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -84,7 +88,21 @@ from .core.config import ALLOWED_ORIGINS
 
 api_logger = logging.getLogger("backend.api")
 
-app = FastAPI(title="SmartLab Guardian API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    retention_days = configured_retention_days()
+    task = asyncio.create_task(run_security_event_retention(retention_days))
+    application.state.security_event_retention_task = task
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="SmartLab Guardian API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(ALLOWED_ORIGINS),
@@ -116,6 +134,7 @@ app.include_router(presence_diagnostics_router)
 app.include_router(alerts_router)
 app.include_router(device_tokens_router)
 app.include_router(workstation_enrollment_router)
+app.include_router(security_router)
 
 
 def get_db():

@@ -139,18 +139,29 @@ class AlertService:
         )
 
     @classmethod
-    async def _broadcast_alert(cls, event_type: str, response: AlertResponse, now: datetime) -> None:
+    async def _broadcast_alert(
+        cls,
+        event_type: str,
+        response: AlertResponse,
+        now: datetime,
+        recipient_roles: set[str] | None = None,
+    ) -> None:
         try:
-            await manager.broadcast(
-                {
-                    "type": event_type,
-                    "timestamp": now.isoformat(),
-                    "device_id": response.device_id,
-                    "lab_id": response.lab_id,
-                    "data": response.model_dump(mode="json"),
-                },
-                lab_id=response.lab_id,
-            )
+            event_data = {
+                "type": event_type,
+                "timestamp": now.isoformat(),
+                "device_id": response.device_id,
+                "lab_id": response.lab_id,
+                "data": response.model_dump(mode="json"),
+            }
+            if recipient_roles is None:
+                await manager.broadcast(event_data, lab_id=response.lab_id)
+            else:
+                await manager.broadcast(
+                    event_data,
+                    lab_id=response.lab_id,
+                    recipient_roles=recipient_roles,
+                )
         except Exception:
             logger.warning(
                 "Could not broadcast %s for alert_id=%s",
@@ -387,6 +398,7 @@ class AlertService:
         db: Session,
         payload: AlertCreate,
         deduplicate_minutes: int = 5,
+        recipient_roles: set[str] | None = None,
     ) -> AlertResponse:
         now = datetime.now(timezone.utc)
 
@@ -436,7 +448,7 @@ class AlertService:
         res = cls._to_response(alert, device, lab)
 
         # Broadcast real-time event to authorized WebSocket subscribers
-        await cls._broadcast_alert("alert.created", res, now)
+        await cls._broadcast_alert("alert.created", res, now, recipient_roles=recipient_roles)
 
         return res
 

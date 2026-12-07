@@ -397,7 +397,7 @@ class SmartLabGuardianUI:
     def _show_mode_selection(self, notice: str | None = None) -> None:
         self._clear()
         needs_enrollment = not self._is_backend_authenticated()
-        self._centre(520, 600 if needs_enrollment else 360)
+        self._centre(520, 640 if needs_enrollment else 420)
         self._header(self.root)
         self._render_backend_auth_banner()
         self._render_enrollment_pairing()
@@ -422,6 +422,19 @@ class SmartLabGuardianUI:
             BTN_ADMIN,
             BTN_HOVER_A,
         )
+        tk.Label(
+            self.root,
+            text=(
+                "Application usage is monitored in Student Mode. Login-event monitoring is not "
+                "active in this pilot. The Windows username is recorded for security events; "
+                "events are retained for 30 days."
+            ),
+            font=self._font_small,
+            bg=DARK_BG,
+            fg=TEXT_DIM,
+            wraplength=460,
+            justify="center",
+        ).pack(padx=24, pady=(8, 2))
         self._handoff_status_label = tk.Label(
             self.root,
             text=notice or "",

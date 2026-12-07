@@ -63,7 +63,7 @@ def _seed_source(engine, *, include_orphans: bool = True):
 
 def _make_source(path: Path, *, include_orphans: bool = True, revision: str = migration.TARGET_REVISION):
     engine = create_engine(f"sqlite:///{path}")
-    Base.metadata.create_all(engine)
+    migration._model_metadata().create_all(engine)
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
         connection.execute(text("INSERT INTO alembic_version (version_num) VALUES (:revision)"), {"revision": revision})
@@ -95,7 +95,7 @@ def _make_alembic_target(path: Path):
         project_root = Path(__file__).resolve().parents[2]
         config = Config(str(project_root / "alembic.ini"))
         config.set_main_option("sqlalchemy.url", target_url.replace("%", "%%"))
-        command.upgrade(config, "head")
+        command.upgrade(config, migration.TARGET_REVISION)
     finally:
         if previous_url is None:
             os.environ.pop("SMARTLAB_DATABASE_URL", None)
@@ -113,7 +113,7 @@ def _make_target(path: Path):
     @__import__("sqlalchemy").event.listens_for(engine, "connect")
     def _enable_foreign_keys(dbapi_connection, _connection_record):
         dbapi_connection.execute("PRAGMA foreign_keys=ON")
-    Base.metadata.create_all(engine)
+    migration._model_metadata().create_all(engine)
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
         connection.execute(text("INSERT INTO alembic_version (version_num) VALUES (:revision)"), {"revision": migration.TARGET_REVISION})

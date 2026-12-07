@@ -171,7 +171,12 @@ class ConnectionManager:
             db.close()
         return valid, revoked
 
-    async def broadcast(self, event_data: dict[str, Any], lab_id: str | None = None) -> None:
+    async def broadcast(
+        self,
+        event_data: dict[str, Any],
+        lab_id: str | None = None,
+        recipient_roles: set[str] | None = None,
+    ) -> None:
         """
         Revalidates active sessions and broadcasts an event dictionary strictly to authorized active connections.
         """
@@ -196,6 +201,8 @@ class ConnectionManager:
         dead_connections: list[WebSocket] = []
         target_lab = lab_id if lab_id is not None else event_data.get("lab_id")
         for client in valid_connections:
+            if recipient_roles is not None and client.role not in recipient_roles:
+                continue
             if not client.is_authorized_for_lab(target_lab):
                 continue
 

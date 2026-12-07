@@ -37,6 +37,7 @@ _KNOWN_DIAGNOSTIC_ENDPOINTS = {
     "/api/v1/diagnostics/presence",
     "/api/v1/admin/access-attempt",
     "/api/v1/shutdown-events",
+    "/api/v1/security/events",
     "/api/v1/decisions",
     "/api/v1/auth/admin/login",
     "/api/v1/auth/admin/logout",
@@ -99,6 +100,9 @@ class BackendClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.buffer = buffer
+        self.restricted_applications_cache_path = buffer.path.with_name("restricted-applications.json")
+        self.restricted_applications_debounce_path = buffer.path.with_name("restricted-applications-debounce.json")
+        self._restricted_applications_cache = self._read_restricted_applications_cache()
         self.timeout = timeout
         self._client = httpx.Client(timeout=timeout, transport=transport)
         self._last_status_code: int | None = None
@@ -634,6 +638,97 @@ class BackendClient:
     def send_application_session(self, payload: dict[str, Any]) -> bool:
         return self._post("/api/v1/application-sessions", payload, "application_session")
 
+    def fetch_restricted_applications(self) -> list[dict[str, str]] | None:
+        if self._auth_blocked:
+            return None
+        path = "/api/v1/security/restricted-applications/effective"
+        if not backend_url_uses_secure_transport(self.base_url):
+            self._latch_auth_failure("Backend requests require HTTPS outside loopback.")
+            return None
+        try:
+            response = self._client.get(
+                f"{self.base_url}{path}",
+                headers=self._device_headers(),
+            )
+            self._last_status_code = response.status_code
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+                raise ValueError("Invalid restricted-application response")
+            items = [
+                {"policy_id": item["policy_id"], "process_name": item["process_name"]}
+                for item in payload["items"]
+                if isinstance(item, dict)
+                and isinstance(item.get("policy_id"), str)
+                and isinstance(item.get("process_name"), str)
+                and item["process_name"].strip()
+            ]
+            self._restricted_applications_cache = items
+            self._write_restricted_applications_cache(items)
+            self._record_recoverable_success(device_authenticated=True)
+            return [item.copy() for item in items]
+        except httpx.HTTPStatusError as exc:
+            self._last_status_code = exc.response.status_code
+            self._log_delivery_failure("GET", path, exc.response.status_code, exc.response)
+            if exc.response.status_code in _AUTH_REJECTION_CODES:
+                self._latch_auth_failure(
+                    f"Device authentication failed (HTTP {exc.response.status_code}) on restricted-application policy fetch; stopping protected requests.",
+                    status_code=exc.response.status_code,
+                    token=self._device_token,
+                )
+                return None
+            if exc.response.status_code in {408, 425, 429} or exc.response.status_code >= 500:
+                self._record_recoverable_failure("Backend unavailable during restricted-application policy fetch; using cached policy.")
+                return self.cached_restricted_applications
+            return None
+        except (httpx.HTTPError, OSError):
+            self._log_delivery_failure("GET", path, None)
+            self._record_recoverable_failure("Backend unavailable during restricted-application policy fetch; using cached policy.")
+            return self.cached_restricted_applications
+        except (ValueError, KeyError, TypeError):
+            logger.warning("Backend returned an invalid restricted-application policy list")
+            return self.cached_restricted_applications
+
+    @property
+    def cached_restricted_applications(self) -> list[dict[str, str]]:
+        return [item.copy() for item in self._restricted_applications_cache]
+
+    def _read_restricted_applications_cache(self) -> list[dict[str, str]]:
+        try:
+            raw_items = json.loads(self.restricted_applications_cache_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        except (OSError, json.JSONDecodeError):
+            logger.warning("Restricted-application policy cache could not be read")
+            return []
+        if not isinstance(raw_items, list):
+            logger.warning("Restricted-application policy cache has an invalid format")
+            return []
+        return [
+            {"policy_id": item["policy_id"], "process_name": item["process_name"].strip().lower()}
+            for item in raw_items
+            if isinstance(item, dict)
+            and isinstance(item.get("policy_id"), str)
+            and isinstance(item.get("process_name"), str)
+            and item["process_name"].strip()
+        ]
+
+    def _write_restricted_applications_cache(self, items: list[dict[str, str]]) -> None:
+        temporary_path = self.restricted_applications_cache_path.with_suffix(".tmp")
+        try:
+            self.restricted_applications_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary_path.write_text(json.dumps(items, separators=(",", ":")), encoding="utf-8")
+            os.replace(temporary_path, self.restricted_applications_cache_path)
+        except OSError:
+            logger.warning("Restricted-application policy cache could not be persisted")
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Temporary restricted-application policy cache could not be removed")
+
+    def send_security_event(self, payload: dict[str, Any]) -> bool:
+        return self._post("/api/v1/security/events", payload, "security_event")
+
     def send_web_activity(self, payload: dict[str, Any]) -> bool:
         return self._post("/api/v1/web-activity", payload, "web_activity")
 
@@ -788,6 +883,7 @@ class BackendClient:
                 "file_activity": "/api/v1/file-activity",
                 "admin_access_attempt": "/api/v1/admin/access-attempt",
                 "shutdown_event": "/api/v1/shutdown-events",
+                "security_event": "/api/v1/security/events",
                 "decision": "/api/v1/decisions",
             }.get(event_type)
             if event_type == "device_session_end":

@@ -49,7 +49,7 @@ from ..communication.secure_storage import write_restricted_secret_file
 from ..ipc.protocol import IPCCommand, IPCError, error_response
 from ..ipc.server import IPCServer
 from ..monitoring.activity import UserActivityMonitor
-from ..monitoring.applications import ApplicationMonitor
+from ..monitoring.applications import ApplicationMonitor, RestrictedApplicationMonitor
 from ..monitoring.file_activity import FileActivityMonitor
 from ..monitoring.sessions import ApplicationSessionManager
 from ..monitoring.telemetry import SystemTelemetry
@@ -96,6 +96,9 @@ class AgentCore:
         self._device_registered = False
         self._device_session_confirmed = False
         self.sessions = ApplicationSessionManager()
+        self.restricted_application_monitor = RestrictedApplicationMonitor(
+            state_path=getattr(self.client, "restricted_applications_debounce_path", None)
+        )
 
         if presence_provider is not None:
             self.presence_provider = presence_provider
@@ -459,6 +462,7 @@ class AgentCore:
         activity = UserActivityMonitor()
         applications = ApplicationMonitor()
         web_activity = WebActivityMonitor(self.config.web_monitor_enabled)
+        restricted_policy_refresh_at = 0.0
         try:
             while not self.stop_event.is_set():
                 try:
@@ -521,6 +525,47 @@ class AgentCore:
                             self._sync_auth_from_client()
                 except Exception as e:
                     core_logger.warning("Application/web activity tracking failed: %s", e)
+
+                if self.config.application_monitor_enabled:
+                    has_device_token = bool(getattr(self.client, "has_device_token", False))
+                    can_monitor_restricted_apps = (
+                        has_device_token
+                        and not getattr(self.client, "is_auth_blocked", False)
+                        and hasattr(self.client, "fetch_restricted_applications")
+                        and hasattr(self.client, "send_security_event")
+                    )
+                    if can_monitor_restricted_apps:
+                        now_monotonic = time.monotonic()
+                        if now_monotonic - restricted_policy_refresh_at >= 300:
+                            try:
+                                policies = self.client.fetch_restricted_applications()
+                                if policies is not None:
+                                    self.restricted_application_monitor.update_policies(policies)
+                                restricted_policy_refresh_at = now_monotonic
+                            except Exception as e:
+                                core_logger.warning("Restricted-application policy refresh failed: %s", e)
+                                restricted_policy_refresh_at = now_monotonic
+                        if self.mode_manager.state is ModeState.USER:
+                            try:
+                                violations = self.restricted_application_monitor.collect_violations(
+                                    applications.running_processes(),
+                                    applications.active_session_username(),
+                                    student_mode=True,
+                                )
+                                for violation in violations:
+                                    self.client.send_security_event({
+                                        "event_id": str(uuid.uuid4()),
+                                        "event_type": "APP_VIOLATION",
+                                        "severity": "WARNING",
+                                        "subject_username": violation["subject_username"],
+                                        "details": {
+                                            "process_name": violation["process_name"],
+                                            "policy_id": violation["policy_id"],
+                                        },
+                                        "occurred_at": datetime.now(timezone.utc).isoformat(),
+                                    })
+                            except Exception as e:
+                                core_logger.warning("Restricted-application detection failed: %s", e)
 
                 # Collect presence and evaluate Workstation Intelligence
                 try:
