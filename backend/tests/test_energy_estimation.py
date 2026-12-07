@@ -307,19 +307,19 @@ def test_separation_of_consumption_and_hypothetical_savings():
 
 
 # -----------------------------------------------------------------------------
-# 10. Measured Power Inputs Labeled as MEASURED, not ESTIMATED
+# 10. Caller-Supplied Power Remains an Estimate
 # -----------------------------------------------------------------------------
-def test_measured_power_input_labeled_as_measured():
-    """When a measured power reading is supplied, result must be tagged MEASURED with HARDWARE_MEASURED method."""
-    result_measured = EnergyEstimationService.estimate_state_energy(
+def test_caller_supplied_power_is_not_labeled_as_measured():
+    """A wattage argument alone is not trusted hardware-meter evidence."""
+    result_custom = EnergyEstimationService.estimate_state_energy(
         state="ACTIVE",
         duration_seconds=3600.0,
         measured_watts=115.4,
     )
-    assert result_measured.measurement_type == MeasurementType.MEASURED
-    assert result_measured.power_method == PowerMethod.HARDWARE_MEASURED
-    assert result_measured.is_calibrated is True
-    assert result_measured.power_watts == 115.4
+    assert result_custom.measurement_type == MeasurementType.ESTIMATED
+    assert result_custom.power_method == PowerMethod.PROFILE_CUSTOM
+    assert result_custom.is_calibrated is False
+    assert result_custom.power_watts == 115.4
 
     # Default estimation without measured_watts must remain ESTIMATED
     result_estimated = EnergyEstimationService.estimate_state_energy(

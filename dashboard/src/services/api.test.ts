@@ -51,6 +51,49 @@ describe('ApiClient device requests', () => {
 
         await expect(ApiClient.getDevices()).rejects.toThrow('Backend unavailable');
     });
+
+    it('sends authenticated update and decommission requests for a workstation', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(new Response(JSON.stringify({
+                device_id: 'PC/07',
+                pc_number: 'PC/07',
+                device_name: 'Updated workstation',
+                hostname: 'PC-07-HOST',
+                details: 'Workstation notes',
+                lab_name: 'Lab B',
+                lab_id: 'LAB-B',
+                last_seen_at: null,
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({
+                device_id: 'PC/07',
+                status: 'DECOMMISSIONED',
+                decommissioned_at: '2026-12-01T12:00:00Z',
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await ApiClient.updateWorkstation('PC/07', {
+            device_name: 'Updated workstation',
+            hostname: 'PC-07-HOST',
+            details: 'Workstation notes',
+            lab_id: 'LAB-B',
+        });
+        await ApiClient.decommissionWorkstation('PC/07');
+
+        expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/v1/workstation-enrollments/PC%2F07', expect.objectContaining({
+            method: 'PUT',
+            headers: expect.any(Headers),
+            body: JSON.stringify({
+                device_name: 'Updated workstation',
+                hostname: 'PC-07-HOST',
+                details: 'Workstation notes',
+                lab_id: 'LAB-B',
+            }),
+        }));
+        expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/v1/workstation-enrollments/PC%2F07', expect.objectContaining({
+            method: 'DELETE',
+            headers: expect.any(Headers),
+        }));
+    });
 });
 
 describe('ApiClient dashboard stats and audit logs', () => {
@@ -153,22 +196,80 @@ describe('ApiClient dashboard stats and audit logs', () => {
             labs: [],
         };
 
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(mockEnergyResponse), {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(mockEnergyResponse), {
             status: 200,
             headers: { 'Content-Type': 'application/json' },
-        })));
+        }));
+        vi.stubGlobal('fetch', fetchMock);
 
-        const result = await ApiClient.getEnergyAnalytics({ time_range: 'today', lab_id: 'LAB-01' });
+        const result = await ApiClient.getEnergyAnalytics({
+            time_range: 'today',
+            start_time: '2026-10-31T00:00:00Z',
+            end_time: '2026-11-01T00:00:00Z',
+            lab_id: 'LAB-01',
+            device_id: 'PC-01',
+            granularity: 'weekly',
+        });
 
         expect(result.is_estimated).toBe(true);
         expect(result.total_energy_saved_kwh).toBe(0.945);
         expect(result.assumptions.delta_wattage).toBe(63);
-        expect(fetch).toHaveBeenCalledWith(
-            expect.stringContaining('/api/v1/analytics/energy?time_range=today&lab_id=LAB-01'),
+        expect(fetchMock).toHaveBeenCalledWith(
+            expect.stringContaining('/api/v1/analytics/energy?'),
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+        const requestUrl = new URL(fetchMock.mock.calls[0][0] as string, 'http://localhost');
+        expect(requestUrl.searchParams.get('time_range')).toBe('today');
+        expect(requestUrl.searchParams.get('start_time')).toBe('2026-10-31T00:00:00Z');
+        expect(requestUrl.searchParams.get('end_time')).toBe('2026-11-01T00:00:00Z');
+        expect(requestUrl.searchParams.get('lab_id')).toBe('LAB-01');
+        expect(requestUrl.searchParams.get('device_id')).toBe('PC-01');
+        expect(requestUrl.searchParams.get('granularity')).toBe('weekly');
+        const requestHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Headers;
+        expect(requestHeaders.get('Authorization')).toBe('Bearer test-token');
+    });
+
+    it('sends dashboard estimates to the admin-authenticated endpoint', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            device_id: 'PC-01',
+            consumption: {
+                duration_seconds: 3600,
+                power_watts: 100,
+                energy_kwh: 0.1,
+                cost: null,
+                currency: null,
+                measurement_type: 'ESTIMATED',
+                power_method: 'PROFILE_CUSTOM',
+                is_calibrated: false,
+                is_energy_measured: false,
+            },
+            potential_savings: null,
+            is_calibrated: false,
+            physically_verified_power_off: false,
+            verification_note: 'Not independently verified',
+            profile_note: 'Unmetered estimate',
+            read_only: true,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+        const payload = {
+            device_id: 'PC-01',
+            duration_seconds: 3600,
+            power_watts: 100,
+        };
+
+        await ApiClient.estimateEnergy(payload);
+
+        expect(fetchMock).toHaveBeenCalledWith(
+            '/api/v1/analytics/energy/admin-estimate',
             expect.objectContaining({
+                method: 'POST',
                 headers: expect.any(Headers),
+                body: JSON.stringify(payload),
             }),
         );
+        const requestHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Headers;
+        expect(requestHeaders.get('Authorization')).toBe('Bearer test-token');
+        expect(requestHeaders.get('X-Device-Token')).toBeNull();
     });
 });
 
@@ -231,21 +332,73 @@ describe('ApiClient Stage 2B authentication and session lifecycle', () => {
         const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ status: 'LOGGED_OUT' }), { status: 200 }));
         vi.stubGlobal('fetch', fetchMock);
 
-        await ApiClient.logout();
+        await expect(ApiClient.logout()).resolves.toBe('logged-out');
 
-        expect(fetchMock).toHaveBeenCalledWith(
-            '/api/v1/auth/admin/logout',
-            expect.objectContaining({
-                method: 'POST',
-                headers: expect.objectContaining({
-                    Authorization: 'Bearer tok-active',
-                }),
-            }),
-        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe('/api/v1/auth/admin/logout');
+        expect((init as RequestInit).method).toBe('POST');
+        expect((init as RequestInit).body).toBeUndefined();
+        const headers = new Headers((init as RequestInit).headers);
+        expect(headers.get('Authorization')).toBe('Bearer tok-active');
+        expect(headers.has('Content-Type')).toBe(false);
         expect(localStorage.getItem('access_token')).toBeNull();
         expect(localStorage.getItem('role')).toBeNull();
         expect(localStorage.getItem('admin_id')).toBeNull();
         expect(localStorage.getItem('expires_at')).toBeNull();
+    });
+
+    it('treats a 204 logout response as confirmed revocation', async () => {
+        localStorage.setItem('access_token', 'tok-active');
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 204 })));
+
+        await expect(ApiClient.logout()).resolves.toBe('logged-out');
+        expect(localStorage.getItem('access_token')).toBeNull();
+    });
+
+    it.each([401, 403])('clears local state when logout returns %s because the server session is invalid', async (status) => {
+        localStorage.setItem('access_token', 'tok-expired');
+        localStorage.setItem('role', 'SUPER_ADMIN');
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status })));
+
+        await expect(ApiClient.logout()).resolves.toBe('already-expired');
+        expect(localStorage.getItem('access_token')).toBeNull();
+        expect(localStorage.getItem('role')).toBeNull();
+    });
+
+    it('preserves local state when logout fails due to a network error', async () => {
+        localStorage.setItem('access_token', 'tok-active');
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('network detail')));
+
+        await expect(ApiClient.logout()).rejects.toThrow('Unable to reach the server.');
+        expect(localStorage.getItem('access_token')).toBe('tok-active');
+    });
+
+    it('preserves local state when the server does not confirm logout', async () => {
+        localStorage.setItem('access_token', 'tok-active');
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 503 })));
+
+        await expect(ApiClient.logout()).rejects.toThrow('HTTP 503');
+        expect(localStorage.getItem('access_token')).toBe('tok-active');
+    });
+
+    it('shares one in-flight request across concurrent logout calls', async () => {
+        localStorage.setItem('access_token', 'tok-active');
+        let resolveResponse: (response: Response) => void = () => {
+            throw new Error('Logout fetch was not initialized.');
+        };
+        const fetchMock = vi.fn(() => new Promise<Response>((resolve) => {
+            resolveResponse = resolve;
+        }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const first = ApiClient.logout();
+        const second = ApiClient.logout();
+
+        expect(second).toBe(first);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        resolveResponse(new Response(null, { status: 204 }));
+        await Promise.all([first, second]);
     });
 
     it('clears expired local sessions consistently before making requests and on 401 responses', async () => {
@@ -264,5 +417,505 @@ describe('ApiClient Stage 2B authentication and session lifecycle', () => {
 
         await expect(ApiClient.getDevices()).rejects.toThrow('Authentication required');
         expect(localStorage.getItem('access_token')).toBeNull();
+    });
+
+    it('calls POST /devices/{id}/token/revoke via revokeWorkstationToken', async () => {
+        localStorage.setItem('access_token', 'tok-admin');
+        localStorage.setItem('expires_at', new Date(Date.now() + 60_000).toISOString());
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            device_id: 'PC-01',
+            status: 'REVOKED',
+            enrolled: false,
+            device_token: 'must-not-reach-the-page',
+            device_token_created_at: null,
+        }), { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const result = await ApiClient.revokeWorkstationToken('PC-01');
+
+        expect(result.status).toBe('REVOKED');
+        expect(result.enrolled).toBe(false);
+        expect(result).not.toHaveProperty('device_token');
+        expect(result).not.toHaveProperty('device_token_created_at');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe('/api/v1/devices/PC-01/token/revoke');
+        expect((init as RequestInit).method).toBe('POST');
+        expect(new Headers((init as RequestInit).headers).get('Authorization')).toBe('Bearer tok-admin');
+    });
+});
+
+describe('ApiClient monitoring policies requests', () => {
+    beforeEach(() => {
+        localStorage.setItem('access_token', 'test-policy-token');
+        localStorage.setItem('expires_at', new Date(Date.now() + 60_000).toISOString());
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+    });
+
+    it('fetches policies via GET /policies', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify([
+            {
+                policy_id: 'pol-1',
+                lab_id: 'LAB-01',
+                policy_name: 'Evening Lab Shutdown Policy',
+                version: 2,
+                effective_from: '2026-10-01T00:00:00Z',
+                effective_until: null,
+                idle_threshold_seconds: 1800,
+                minimum_confidence: 0.75,
+                warning_duration_seconds: 120,
+                allowed_shutdown_start: '20:00:00',
+                allowed_shutdown_end: '06:00:00',
+                protected_workloads: 'ffmpeg.exe,python.exe',
+                presence_required: true,
+                enabled: true,
+                created_by: 'admin-1',
+            },
+        ]), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const policies = await ApiClient.getPolicies();
+
+        expect(policies).toHaveLength(1);
+        expect(policies[0].policy_name).toBe('Evening Lab Shutdown Policy');
+        expect(policies[0].version).toBe(2);
+        expect(fetchMock).toHaveBeenCalledWith(
+            '/api/v1/policies',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+    });
+
+    it('creates a monitoring policy via POST /policies', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            policy_id: 'pol-new',
+            version: 1,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const payload = {
+            lab_id: 'LAB-01',
+            policy_name: 'Lab 01 Policy',
+            effective_from: '2026-10-01T00:00:00Z',
+            idle_threshold_seconds: 1800,
+            warning_duration_seconds: 120,
+            allowed_shutdown_start: '20:00:00',
+            allowed_shutdown_end: '06:00:00',
+            protected_workloads: ['python.exe'],
+            presence_required: true,
+            enabled: true,
+        };
+        const result = await ApiClient.createPolicy(payload);
+
+        expect(result).toEqual({ policy_id: 'pol-new', version: 1 });
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe('/api/v1/policies');
+        expect((init as RequestInit).method).toBe('POST');
+        expect(JSON.parse(String((init as RequestInit).body))).toEqual(payload);
+    });
+
+    it('revises an existing monitoring policy via PUT /policies/{policy_id}', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            policy_id: 'pol-v2',
+            version: 2,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const payload = {
+            lab_id: 'LAB-01',
+            policy_name: 'Lab 01 Policy',
+            effective_from: '2026-10-02T00:00:00Z',
+            idle_threshold_seconds: 2400,
+            warning_duration_seconds: 180,
+            allowed_shutdown_start: '21:00:00',
+            allowed_shutdown_end: '06:00:00',
+            protected_workloads: ['matlab.exe'],
+            presence_required: true,
+            enabled: true,
+        };
+        const result = await ApiClient.updatePolicy('pol-1/v1', payload);
+
+        expect(result).toEqual({ policy_id: 'pol-v2', version: 2 });
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe('/api/v1/policies/pol-1%2Fv1');
+        expect((init as RequestInit).method).toBe('PUT');
+    });
+
+    it('propagates backend errors on policy mutations', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            detail: 'Both allowed_shutdown_start and allowed_shutdown_end must be set together',
+        }), { status: 422, headers: { 'Content-Type': 'application/json' } })));
+
+        await expect(ApiClient.createPolicy({
+            lab_id: 'LAB-01',
+            policy_name: 'Broken Policy',
+            effective_from: '2026-10-01T00:00:00Z',
+            idle_threshold_seconds: 1800,
+            allowed_shutdown_start: '20:00:00',
+        })).rejects.toThrow('Both allowed_shutdown_start and allowed_shutdown_end must be set together');
+    });
+
+    it('fetches filtered policies, policy detail, effective lab policy, status toggles, and archive endpoints', async () => {
+        const policyObj = {
+            policy_id: 'pol-1',
+            lab_id: 'LAB-01',
+            policy_name: 'Evening Guard',
+            version: 1,
+            effective_from: '2026-12-06T00:00:00Z',
+            effective_until: null,
+            idle_threshold_seconds: 1800,
+            minimum_confidence: 0.75,
+            warning_duration_seconds: 120,
+            allowed_shutdown_start: '20:00:00',
+            allowed_shutdown_end: '07:00:00',
+            protected_workloads: 'python.exe',
+            presence_required: true,
+            enabled: true,
+            created_by: 'admin-1',
+        };
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(new Response(JSON.stringify([policyObj]), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify(policyObj), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify(policyObj), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({ policy_id: 'pol-2', version: 2, enabled: false }), { status: 200 }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'archived', policy_id: 'pol-2', version: 2 }), { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const list = await ApiClient.getPolicies({ lab_id: 'LAB-01', enabled: true, active_only: true, limit: 50, offset: 0 });
+        expect(list).toHaveLength(1);
+        expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/policies?lab_id=LAB-01&enabled=true&active_only=true&limit=50&offset=0');
+
+        const detail = await ApiClient.getPolicy('pol-1');
+        expect(detail.policy_name).toBe('Evening Guard');
+        expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/policies/pol-1');
+
+        const effective = await ApiClient.getLabEffectivePolicy('LAB-01');
+        expect(effective?.policy_id).toBe('pol-1');
+        expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/labs/LAB-01/effective-policy');
+
+        const toggled = await ApiClient.updatePolicyStatus('pol-1', false);
+        expect(toggled).toEqual({ policy_id: 'pol-2', version: 2, enabled: false });
+        expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/policies/pol-1/status');
+        expect((fetchMock.mock.calls[3][1] as RequestInit).method).toBe('PATCH');
+
+        const archived = await ApiClient.archivePolicy('pol-2');
+        expect(archived).toEqual({ status: 'archived', policy_id: 'pol-2', version: 2 });
+        expect(fetchMock.mock.calls[4][0]).toBe('/api/v1/policies/pol-2');
+        expect((fetchMock.mock.calls[4][1] as RequestInit).method).toBe('DELETE');
+    });
+});
+
+describe('ApiClient alerts requests', () => {
+    beforeEach(() => {
+        localStorage.setItem('access_token', 'test-alerts-token');
+        localStorage.setItem('expires_at', new Date(Date.now() + 60_000).toISOString());
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+    });
+
+    it('passes filter, search, and pagination query parameters to GET /alerts', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            alerts: [],
+            summary: {
+                critical_count: 0,
+                warning_count: 0,
+                info_count: 0,
+                unresolved_count: 0,
+                total_count: 0,
+            },
+            filtered_count: 0,
+            limit: 15,
+            offset: 15,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const res = await ApiClient.getAlerts({
+            lab_id: 'LAB-01',
+            severity: 'CRITICAL',
+            status: 'OPEN',
+            search: 'CPU',
+            limit: 15,
+            offset: 15,
+        });
+
+        expect(res.filtered_count).toBe(0);
+        const [url] = fetchMock.mock.calls[0];
+        expect(url).toBe('/api/v1/alerts?severity=CRITICAL&status=OPEN&lab_id=LAB-01&search=CPU&limit=15&offset=15');
+    });
+
+    it('calls POST /alerts/{id}/acknowledge and /resolve', async () => {
+        const ackPayload = {
+            alert_id: 'alt-1',
+            title: 'Test',
+            description: 'Test',
+            severity: 'HIGH',
+            category: 'System',
+            status: 'ACKNOWLEDGED',
+            source: 'PC Agent',
+            created_at: '2026-11-01T10:00:00Z',
+        };
+        const resPayload = {
+            ...ackPayload,
+            status: 'RESOLVED',
+        };
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(new Response(JSON.stringify(ackPayload), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+            .mockResolvedValueOnce(new Response(JSON.stringify(resPayload), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        await ApiClient.acknowledgeAlert('alt-1/sub');
+        expect(fetchMock).toHaveBeenCalledWith(
+            '/api/v1/alerts/alt-1%2Fsub/acknowledge',
+            expect.objectContaining({ method: 'POST' }),
+        );
+
+        await ApiClient.resolveAlert('alt-1/sub');
+        expect(fetchMock).toHaveBeenCalledWith(
+            '/api/v1/alerts/alt-1%2Fsub/resolve',
+            expect.objectContaining({ method: 'POST' }),
+        );
+    });
+});
+
+describe('ApiClient workstation overrides requests', () => {
+    beforeEach(() => {
+        localStorage.setItem('access_token', 'test-override-token');
+        localStorage.setItem('expires_at', new Date(Date.now() + 60_000).toISOString());
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+    });
+
+    it('lists device overrides via GET /devices/{id}/overrides', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify([
+            {
+                override_id: 'ovr-1',
+                device_id: 'PC-01',
+                admin_session_id: 'sess-1',
+                reason: 'ML practical',
+                started_at: '2026-12-06T05:00:00Z',
+                expires_at: '2026-12-06T06:00:00Z',
+                status: 'ACTIVE',
+            },
+        ]), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const list = await ApiClient.getDeviceOverrides('PC/01', { limit: 50, offset: 0 });
+        expect(list).toHaveLength(1);
+        expect(list[0].override_id).toBe('ovr-1');
+        expect(fetchMock).toHaveBeenCalledWith(
+            '/api/v1/devices/PC%2F01/overrides?limit=50&offset=0',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+    });
+
+    it('creates a workstation override via POST /devices/{id}/overrides', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            override_id: 'ovr-new',
+            device_id: 'PC-01',
+            admin_session_id: 'sess-1',
+            reason: 'Exam session',
+            started_at: '2026-12-06T05:00:00Z',
+            expires_at: '2026-12-06T06:00:00Z',
+            status: 'ACTIVE',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const created = await ApiClient.createDeviceOverride('PC-01', {
+            reason: 'Exam session',
+            expires_at: '2026-12-06T06:00:00Z',
+        });
+        expect(created.override_id).toBe('ovr-new');
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe('/api/v1/devices/PC-01/overrides');
+        expect((init as RequestInit).method).toBe('POST');
+    });
+
+    it('cancels an override via DELETE /overrides/{id} and propagates errors', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'CANCELLED' }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+            .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Override must expire in the future' }), { status: 400, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const res = await ApiClient.cancelOverride('ovr/1');
+        expect(res.status).toBe('CANCELLED');
+        expect(fetchMock).toHaveBeenNthCalledWith(
+            1,
+            '/api/v1/overrides/ovr%2F1',
+            expect.objectContaining({ method: 'DELETE' }),
+        );
+
+        await expect(ApiClient.createDeviceOverride('PC-01', {
+            reason: 'Past expiry',
+            expires_at: '2020-01-01T00:00:00Z',
+        })).rejects.toThrow('Override must expire in the future');
+    });
+
+    it('extends an active override atomically via POST /overrides/{id}/extend', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+            override_id: 'ovr/1',
+            device_id: 'PC-01',
+            admin_session_id: 'sess-1',
+            reason: 'Extended session',
+            started_at: '2026-12-06T05:00:00Z',
+            expires_at: '2026-12-06T07:00:00Z',
+            status: 'ACTIVE',
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+        vi.stubGlobal('fetch', fetchMock);
+
+        const extended = await ApiClient.extendOverride('ovr/1', {
+            expires_at: '2026-12-06T07:00:00Z',
+            reason: 'Extended session',
+        });
+        expect(extended.override_id).toBe('ovr/1');
+        expect(fetchMock).toHaveBeenCalledWith(
+            '/api/v1/overrides/ovr%2F1/extend',
+            expect.objectContaining({
+                method: 'POST',
+                body: JSON.stringify({
+                    expires_at: '2026-12-06T07:00:00Z',
+                    reason: 'Extended session',
+                }),
+            }),
+        );
+    });
+});
+
+describe('ApiClient operational reports', () => {
+    beforeEach(() => {
+        localStorage.setItem('access_token', 'test-token');
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+        localStorage.clear();
+    });
+
+    it('requests operational reports with query parameters and omits ALL placeholders', async () => {
+        const mockReport = {
+            category: 'ALERTS_INCIDENTS',
+            generated_at: '2026-12-06T08:00:00Z',
+            timezone: 'UTC',
+            reporting_period: 'this_week',
+            start_time: '2026-11-29T08:00:00Z',
+            end_time: '2026-12-06T08:00:00Z',
+            applied_filters: {
+                category: 'ALERTS_INCIDENTS',
+                time_range: 'week',
+                start_time: '2026-11-29T08:00:00Z',
+                end_time: '2026-12-06T08:00:00Z',
+                lab_id: 'LAB-01',
+                lab_name: 'AI Lab',
+                device_id: 'PC-01',
+                device_label: 'PC-01',
+                granularity: 'daily',
+                status_filter: 'OPEN',
+                severity_filter: 'CRITICAL',
+                search: 'CPU',
+            },
+            coverage: {
+                total_devices_in_scope: 1,
+                online_devices: 1,
+                offline_devices: 0,
+                fresh_telemetry_devices: 1,
+                stale_or_missing_telemetry_devices: 0,
+                fresh_activity_devices: 1,
+                stale_or_missing_activity_devices: 0,
+                devices_with_period_evidence: 1,
+                data_coverage_percent: 100,
+                latest_telemetry_at: '2026-12-06T07:59:50Z',
+                latest_activity_at: '2026-12-06T07:59:50Z',
+                freshness_threshold_seconds: 120,
+                offline_threshold_seconds: 30,
+                coverage_status: 'GOOD',
+                data_notes: [],
+            },
+            summary: {
+                total_labs: 1,
+                total_workstations: 1,
+                online_workstations: 1,
+                offline_workstations: 0,
+                active_workstations: 1,
+                idle_workstations: 0,
+                background_workstations: 0,
+                likely_unused_workstations: 0,
+                unknown_workstations: 0,
+                average_utilization_percent: 82.5,
+                active_duration_seconds: 3600,
+                idle_duration_seconds: 760,
+                background_work_duration_seconds: 0,
+                unused_idle_share_percent: 17.4,
+                total_energy_consumed_kwh: 0.42,
+                idle_energy_consumed_kwh: 0.05,
+                total_potential_energy_avoided_kwh: 0.1,
+                estimated_consumption_cost: null,
+                potential_cost_avoided: null,
+                co2_avoided_kg: 0.082,
+                currency: 'INR',
+                is_energy_estimated: true,
+                is_energy_measured: false,
+                physically_verified_power_off: false,
+                measurement_type: 'ESTIMATED',
+                energy_verification_note: 'Model estimate',
+                total_alerts: 1,
+                open_alerts: 1,
+                acknowledged_alerts: 0,
+                resolved_alerts: 0,
+                critical_alerts: 1,
+                warning_alerts: 0,
+                info_alerts: 0,
+                mean_alert_resolution_minutes: null,
+                total_shutdown_events: 0,
+                completed_shutdown_events: 0,
+                cancelled_shutdown_events: 0,
+                failed_shutdown_events: 0,
+                simulated_shutdown_events: 0,
+                active_overrides_count: 0,
+                enabled_schedules_count: 1,
+                active_policies_count: 1,
+                audit_events_total: null,
+                audit_events_denied: null,
+            },
+            audit_access: { authorized: false, reason: 'Admin role required' },
+            trend_series: [],
+            breakdown_series: [],
+            workstation_rows: [],
+            energy_rows: [],
+            alert_rows: [],
+            audit_rows: [],
+            assumptions: {},
+        };
+        const fetchMock = vi.fn().mockResolvedValue(
+            new Response(JSON.stringify(mockReport), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        const result = await ApiClient.getReports({
+            category: 'ALERTS_INCIDENTS',
+            time_range: 'week',
+            lab_id: 'LAB-01',
+            device_id: 'PC-01',
+            granularity: 'daily',
+            status_filter: 'OPEN',
+            severity_filter: 'CRITICAL',
+            search: 'CPU',
+        });
+
+        expect(result.category).toBe('ALERTS_INCIDENTS');
+        expect(fetchMock).toHaveBeenCalledWith(
+            '/api/v1/analytics/reports?category=ALERTS_INCIDENTS&time_range=week&lab_id=LAB-01&device_id=PC-01&granularity=daily&status_filter=OPEN&severity_filter=CRITICAL&search=CPU',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
     });
 });

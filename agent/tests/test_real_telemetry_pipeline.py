@@ -121,7 +121,7 @@ def test_backend_client_error_handling_and_buffering(tmp_path: Path):
 
     # Mock server returning 503 Service Unavailable
     mock_transport = httpx.MockTransport(lambda req: httpx.Response(503))
-    client = BackendClient("http://backend.mock", buffer, transport=mock_transport)
+    client = BackendClient("https://backend.mock", buffer, transport=mock_transport)
 
     telemetry_payload = {
         "device_id": "PC-TEST-01",
@@ -194,7 +194,7 @@ def test_device_registration_and_telemetry_persistence(tmp_path: Path):
         return httpx.Response(202, json={"status": "accepted"})
 
     transport = httpx.MockTransport(mock_backend_handler)
-    client = BackendClient("http://backend.mock", EventBuffer(tmp_path / "buf.jsonl"), transport=transport)
+    client = BackendClient("https://backend.mock", EventBuffer(tmp_path / "buf.jsonl"), transport=transport)
 
     identity = DeviceIdentity("PC-TEST-REAL", "PC-TEST-REAL", "Test Workstation", "LAB-01")
     assert client.register_device(identity.as_dict()) is True
@@ -229,7 +229,7 @@ def test_activity_idle_value_is_preserved_in_http_request(tmp_path: Path):
         return httpx.Response(202, json={"status": "accepted"})
 
     client = BackendClient(
-        "http://backend.mock",
+        "https://backend.mock",
         EventBuffer(tmp_path / "activity_buffer.jsonl"),
         transport=httpx.MockTransport(mock_backend_handler),
     )

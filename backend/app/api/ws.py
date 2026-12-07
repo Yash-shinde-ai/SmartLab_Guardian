@@ -52,7 +52,7 @@ def _select_authorized_snapshot_device(
         if requested_device_id == "WEB_DASHBOARD":
             return None, "Requested identifier is not a workstation"
         pc = db.get(Device, requested_device_id)
-        if pc is None:
+        if pc is None or pc.decommissioned_at is not None:
             return None, "Device not found"
         target_lab = _resolve_device_lab(db, pc)
         if not client.is_authorized_for_lab(target_lab):
@@ -61,10 +61,13 @@ def _select_authorized_snapshot_device(
 
     # Default snapshot (no explicit device_id requested): return PC-01 only if accessible to caller
     pc01 = db.get(Device, "PC-01")
-    if pc01 is not None and client.is_authorized_for_lab(_resolve_device_lab(db, pc01)):
+    if pc01 is not None and pc01.decommissioned_at is None and client.is_authorized_for_lab(_resolve_device_lab(db, pc01)):
         return pc01, None
 
-    query = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD")
+    query = db.query(Device).filter(
+        Device.device_id != "WEB_DASHBOARD",
+        Device.decommissioned_at.is_(None),
+    )
     if client.role == "SUPER_ADMIN":
         return query.order_by(Device.device_id.asc()).first(), None
 

@@ -218,3 +218,36 @@ def test_mode_manager_timeout_scenario_defaults_to_user():
     # No calls made — represents timeout with no selection
     assert mgr.state is ModeState.USER
     assert mgr.agent_mode is AgentMode.STUDENT
+
+
+def test_pending_admin_attempt_can_be_cancelled_without_exposing_its_event_id():
+    mgr = ModeManager()
+    mgr.begin_admin_attempt("evt-private")
+
+    cancelled, event_id = mgr.cancel_pending_admin_attempt("evt-private")
+
+    assert cancelled is True
+    assert event_id == "evt-private"
+    assert mgr.state is ModeState.USER
+    assert mgr.agent_mode is AgentMode.STUDENT
+    assert "evt-private" not in str(mgr.state_snapshot())
+
+
+def test_pending_admin_attempt_rejects_stale_cancel_and_expires_at_ttl():
+    mgr = ModeManager()
+    mgr.begin_admin_attempt("evt-private", now_monotonic=10.0)
+
+    cancelled, event_id = mgr.cancel_pending_admin_attempt("evt-stale")
+    assert cancelled is False
+    assert event_id is None
+    assert mgr.state is ModeState.ADMIN_PENDING
+
+    expired, event_id = mgr.expire_pending_admin_attempt(300, now_monotonic=309.0)
+    assert expired is False
+    assert event_id is None
+
+    expired, event_id = mgr.expire_pending_admin_attempt(300, now_monotonic=310.0)
+    assert expired is True
+    assert event_id == "evt-private"
+    assert mgr.state is ModeState.USER
+    assert mgr.agent_mode is AgentMode.STUDENT

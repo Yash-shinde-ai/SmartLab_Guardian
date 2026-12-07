@@ -16,7 +16,7 @@ State vocabulary:
 """
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -28,6 +28,7 @@ from ..models.models import (
     ApplicationUsage,
     DecisionEvent,
     Device,
+    Lab,
     LabSchedule,
     MonitoringPolicy,
     PCTelemetry,
@@ -64,6 +65,81 @@ def _normalize_utc(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def is_policy_in_window(policy: MonitoringPolicy, now_utc: Optional[datetime] = None) -> bool:
+    """Return True when policy effective window includes now_utc."""
+    ref_time = _normalize_utc(now_utc) or datetime.now(timezone.utc)
+    eff_from = _normalize_utc(policy.effective_from)
+    eff_until = _normalize_utc(policy.effective_until)
+    if eff_from is not None and eff_from > ref_time:
+        return False
+    if eff_until is not None and eff_until <= ref_time:
+        return False
+    return True
+
+
+def _is_within_time_window(current: time, start: time, end: time) -> bool:
+    """Evaluate wall-clock window [start, end], supporting overnight wrap-around."""
+    current_naive = current.replace(tzinfo=None)
+    start_naive = start.replace(tzinfo=None)
+    end_naive = end.replace(tzinfo=None)
+    if start_naive <= end_naive:
+        return start_naive <= current_naive <= end_naive
+    return current_naive >= start_naive or current_naive <= end_naive
+
+
+def select_active_monitoring_policy(
+    db: Session,
+    device: Device,
+    now_utc: Optional[datetime] = None,
+) -> Optional[MonitoringPolicy]:
+    """Resolve the authoritative active policy for a device respecting versions and effective windows."""
+    ref_time = _normalize_utc(now_utc) or datetime.now(timezone.utc)
+    target_lab_id = device.lab_id
+    if not target_lab_id and (device.lab_name or "").strip():
+        lab_ref = device.lab_name.strip()
+        resolved_lab = db.get(Lab, lab_ref) or db.query(Lab).filter_by(name=lab_ref).first()
+        target_lab_id = resolved_lab.lab_id if resolved_lab is not None else lab_ref
+
+    query = db.query(MonitoringPolicy)
+    if target_lab_id is not None:
+        query = query.filter(
+            (MonitoringPolicy.lab_id == target_lab_id) | (MonitoringPolicy.lab_id.is_(None))
+        )
+    else:
+        query = query.filter(MonitoringPolicy.lab_id.is_(None))
+
+    in_window = [policy for policy in query.all() if is_policy_in_window(policy, ref_time)]
+    if not in_window:
+        return None
+
+    # Keep only the highest in-window version per (lab_id, policy_name) lineage
+    # so a disabled newer version suppresses fallback to an older enabled revision.
+    latest_by_family: dict[tuple[str | None, str], MonitoringPolicy] = {}
+    for policy in in_window:
+        key = (policy.lab_id, policy.policy_name)
+        current = latest_by_family.get(key)
+        if current is None or (
+            (policy.version, _normalize_utc(policy.effective_from) or ref_time, policy.policy_id)
+            > (current.version, _normalize_utc(current.effective_from) or ref_time, current.policy_id)
+        ):
+            latest_by_family[key] = policy
+
+    enabled_candidates = [policy for policy in latest_by_family.values() if policy.enabled]
+    if not enabled_candidates:
+        return None
+
+    enabled_candidates.sort(
+        key=lambda p: (
+            1 if p.lab_id is not None else 0,
+            p.version,
+            _normalize_utc(p.effective_from) or datetime.fromtimestamp(0, tz=timezone.utc),
+            p.policy_id,
+        ),
+        reverse=True,
+    )
+    return enabled_candidates[0]
 
 
 def is_activity_fresh(activity: Optional[WorkstationStateHistory], now_utc: Optional[datetime] = None) -> bool:
@@ -188,19 +264,38 @@ class WorkstationIntelligenceEngine:
         evidence: dict[str, Any] = {}
         missing_signals: list[str] = []
 
-        # Adopt policy thresholds if configured
+        # Adopt policy thresholds if configured and currently effective
+        eval_utc = _normalize_utc(eval_time) or datetime.now(timezone.utc)
         active_threshold = self.active_idle_seconds
         unused_threshold = self.unused_idle_seconds
         protected_set = self.protected_workloads
+        presence_required = True
+        allowed_shutdown_start: Optional[time] = None
+        allowed_shutdown_end: Optional[time] = None
+        minimum_confidence: Optional[float] = None
         policy_id = None
         policy_version = None
 
-        if policy and policy.enabled:
+        if policy and policy.enabled and is_policy_in_window(policy, eval_utc):
             policy_id = policy.policy_id
             policy_version = policy.version
+            presence_required = bool(policy.presence_required)
+            minimum_confidence = policy.minimum_confidence
+            evidence["policy_name"] = policy.policy_name
+            evidence["warning_duration_seconds"] = int(policy.warning_duration_seconds)
+            evidence["presence_required"] = presence_required
+            if minimum_confidence is not None:
+                evidence["minimum_confidence"] = minimum_confidence
             if policy.idle_threshold_seconds > 0:
                 unused_threshold = float(policy.idle_threshold_seconds)
                 active_threshold = min(active_threshold, unused_threshold / 2.0)
+                evidence["idle_threshold_seconds"] = int(unused_threshold)
+            if policy.allowed_shutdown_start is not None and policy.allowed_shutdown_end is not None:
+                allowed_shutdown_start = policy.allowed_shutdown_start
+                allowed_shutdown_end = policy.allowed_shutdown_end
+                evidence["allowed_shutdown_window"] = (
+                    f"{allowed_shutdown_start.strftime('%H:%M')}-{allowed_shutdown_end.strftime('%H:%M')}"
+                )
             if policy.protected_workloads:
                 # Comma or whitespace-separated list
                 procs = {p.strip().lower() for p in policy.protected_workloads.replace(",", " ").split() if p.strip()}
@@ -482,9 +577,25 @@ class WorkstationIntelligenceEngine:
         # A single low CPU reading, high idle duration, or missing presence reading
         # must NEVER be enough to classify a PC as unused.
         # ----------------------------------------------------------------------
-        # If hardware presence is UNKNOWN (sensor unintegrated or unread),
-        # or telemetry is stale/missing, we cannot conclusively declare LIKELY_UNUSED.
-        if presence_state == "UNKNOWN":
+        if presence_state == "PRESENT":
+            return WorkstationIntelligence(
+                state="IDLE",
+                decision="KEEP_ON",
+                reason="USER_PRESENT",
+                explanation=f"Workstation user input is idle ({int(idle_seconds)}s), but physical presence is confirmed.",
+                evidence=evidence,
+                missing_signals=missing_signals,
+                presence=presence_state,
+                workload_status="NO_SIGNIFICANT_WORKLOAD",
+                protected_workload=False,
+                last_evaluated_at=eval_time,
+                policy_id=policy_id,
+                policy_version=policy_version,
+            )
+
+        # If hardware presence is UNKNOWN (sensor unintegrated or unread) and the active policy
+        # requires presence verification, fail safe to UNKNOWN / KEEP_ON.
+        if presence_required and presence_state == "UNKNOWN":
             return WorkstationIntelligence(
                 state="UNKNOWN",
                 decision="KEEP_ON",
@@ -516,16 +627,47 @@ class WorkstationIntelligenceEngine:
                 policy_version=policy_version,
             )
 
-        # If presence is explicitly ABSENT and resources are verified low (< low_resource_percent)
+        # Enforce configured shutdown window before marking workstation as SHUTDOWN_CANDIDATE
+        if allowed_shutdown_start is not None and allowed_shutdown_end is not None:
+            within_window = _is_within_time_window(
+                eval_utc.timetz().replace(tzinfo=None),
+                allowed_shutdown_start,
+                allowed_shutdown_end,
+            )
+            evidence["within_allowed_shutdown_window"] = within_window
+            if not within_window:
+                return WorkstationIntelligence(
+                    state="IDLE",
+                    decision="KEEP_ON",
+                    reason="OUTSIDE_SHUTDOWN_WINDOW",
+                    explanation=(
+                        f"Workstation is idle ({int(idle_seconds)}s), but current UTC time is outside policy shutdown window "
+                        f"({allowed_shutdown_start.strftime('%H:%M')}–{allowed_shutdown_end.strftime('%H:%M')})."
+                    ),
+                    evidence=evidence,
+                    missing_signals=missing_signals,
+                    presence=presence_state,
+                    workload_status="NO_SIGNIFICANT_WORKLOAD",
+                    protected_workload=False,
+                    last_evaluated_at=eval_time,
+                    policy_id=policy_id,
+                    policy_version=policy_version,
+                )
+
+        # Multi-signal verification: extended idle + fresh low CPU & low disk + absence (when required)
         low_cpu = telemetry.cpu_percent < self.low_resource_percent
         low_disk = telemetry.disk_percent < self.low_resource_percent
+        presence_verified = presence_state == "ABSENT" or (not presence_required and presence_state != "PRESENT")
 
-        if presence_state == "ABSENT" and low_cpu and low_disk:
+        if presence_verified and low_cpu and low_disk:
             return WorkstationIntelligence(
                 state="LIKELY_UNUSED",
                 decision="SHUTDOWN_CANDIDATE",
                 reason="MULTIPLE_SIGNALS_UNUSED",
-                explanation=f"Verified unused: user absent, idle for {int(idle_seconds)}s, CPU {telemetry.cpu_percent}%, Disk {telemetry.disk_percent}%, no protected workload.",
+                explanation=(
+                    f"Verified unused: {'user absent' if presence_state == 'ABSENT' else 'presence check optional by policy'}, "
+                    f"idle for {int(idle_seconds)}s, CPU {telemetry.cpu_percent}%, Disk {telemetry.disk_percent}%, no protected workload."
+                ),
                 evidence=evidence,
                 missing_signals=missing_signals,
                 presence=presence_state,

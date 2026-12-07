@@ -49,7 +49,7 @@ def get_device_presence_diagnostics(
 ) -> PresenceDiagnosticsResponse:
     """Retrieves the latest presence diagnostics for a device with lab authorization check."""
     device = db.get(Device, device_id)
-    if device is None:
+    if device is None or device.decommissioned_at is not None:
         raise HTTPException(status_code=404, detail="Device not found")
 
     # Lab scoping enforcement

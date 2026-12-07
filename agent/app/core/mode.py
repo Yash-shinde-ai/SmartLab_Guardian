@@ -1,15 +1,14 @@
 """Mode state machine and thread-safe ModeManager for SmartLab Guardian.
 
-The Tkinter-based ModeSelectionUI has been removed from this module.
-Interactive UI now lives in ``agent/ui/app.py`` (Process B).
-The service (Process A) is always headless; it starts in USER mode and
-only transitions to ADMIN_ACTIVE after the backend validates credentials
-received via the IPC pipe.
+The Agent starts in Student mode. Administrator authentication takes place in
+the browser; IPC never accepts administrator credentials. Pending native access
+attempts remain unauthenticated and can only be cancelled or expire. The
+manager retains legacy active-session transitions so those sessions can be
+expired or logged out safely.
 
 State transitions:
   USER → ADMIN_PENDING    (REQUEST_ADMIN_MODE via IPC)
-  ADMIN_PENDING → ADMIN_ACTIVE   (backend auth success)
-  ADMIN_PENDING → USER           (CANCEL_ADMIN_MODE or timeout)
+  ADMIN_PENDING → USER    (CANCEL_ADMIN_MODE or timeout)
   ADMIN_ACTIVE → ADMIN_EXPIRED   (session expiration check)
   ADMIN_ACTIVE → ADMIN_LOGGED_OUT (LOGOUT_ADMIN via IPC)
   ADMIN_EXPIRED → USER
@@ -19,6 +18,7 @@ State transitions:
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -117,6 +117,7 @@ class ModeManager:
         self._machine = ModeStateMachine()
         self._admin_session: AdminSessionSnapshot | None = None
         self._current_event_id: str | None = None
+        self._pending_attempt_started_at: float | None = None
 
     # ------------------------------------------------------------------
     # Read
@@ -149,21 +150,58 @@ class ModeManager:
     # Transitions
     # ------------------------------------------------------------------
 
-    def begin_admin_attempt(self, event_id: str) -> ModeState:
+    def begin_admin_attempt(self, event_id: str, *, now_monotonic: float | None = None) -> ModeState:
         with self._lock:
             self._current_event_id = event_id
+            self._pending_attempt_started_at = time.monotonic() if now_monotonic is None else now_monotonic
             return self._machine.admin_attempt()
 
     def authorize_admin(self, session: AdminSessionSnapshot) -> ModeState:
         with self._lock:
             self._admin_session = session
             self._current_event_id = None
+            self._pending_attempt_started_at = None
             return self._machine.authorize()
 
     def cancel_admin_attempt(self) -> ModeState:
         with self._lock:
             self._current_event_id = None
+            self._pending_attempt_started_at = None
             return self._machine.reset_to_user()
+
+    def cancel_pending_admin_attempt(
+        self,
+        expected_event_id: str | None = None,
+    ) -> tuple[bool, str | None]:
+        with self._lock:
+            if self._machine.state is not ModeState.ADMIN_PENDING:
+                return False, None
+            event_id = self._current_event_id
+            if expected_event_id is not None and expected_event_id != event_id:
+                return False, None
+            self._current_event_id = None
+            self._pending_attempt_started_at = None
+            self._machine.reset_to_user()
+            return True, event_id
+
+    def expire_pending_admin_attempt(
+        self,
+        timeout_seconds: float,
+        *,
+        now_monotonic: float | None = None,
+    ) -> tuple[bool, str | None]:
+        with self._lock:
+            started_at = self._pending_attempt_started_at
+            if self._machine.state is not ModeState.ADMIN_PENDING or started_at is None:
+                return False, None
+            now = time.monotonic() if now_monotonic is None else now_monotonic
+            if now - started_at < timeout_seconds:
+                return False, None
+            event_id = self._current_event_id
+            self._current_event_id = None
+            self._pending_attempt_started_at = None
+            self._machine.reset_to_user()
+            return True, event_id
 
     def expire_admin(self) -> ModeState:
         with self._lock:
@@ -179,6 +217,7 @@ class ModeManager:
         with self._lock:
             self._admin_session = None
             self._current_event_id = None
+            self._pending_attempt_started_at = None
             return self._machine.reset_to_user()
 
 

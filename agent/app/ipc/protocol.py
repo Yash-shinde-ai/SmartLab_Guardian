@@ -27,7 +27,7 @@ class IPCCommand(StrEnum):
     REQUEST_USER_MODE   = "REQUEST_USER_MODE"
     REQUEST_ADMIN_MODE  = "REQUEST_ADMIN_MODE"
     CANCEL_ADMIN_MODE   = "CANCEL_ADMIN_MODE"
-    SUBMIT_ADMIN_LOGIN  = "SUBMIT_ADMIN_LOGIN"
+    SUBMIT_WORKSTATION_ENROLLMENT_CODE = "SUBMIT_WORKSTATION_ENROLLMENT_CODE"
     LOGOUT_ADMIN        = "LOGOUT_ADMIN"
     GET_ADMIN_SESSION   = "GET_ADMIN_SESSION"
 
@@ -35,10 +35,10 @@ class IPCCommand(StrEnum):
 # Commands that carry credentials or change privileged state.
 # The server applies extra validation for these.
 PRIVILEGED_COMMANDS: frozenset[IPCCommand] = frozenset({
-    IPCCommand.SUBMIT_ADMIN_LOGIN,
     IPCCommand.LOGOUT_ADMIN,
     IPCCommand.REQUEST_ADMIN_MODE,
     IPCCommand.CANCEL_ADMIN_MODE,
+    IPCCommand.SUBMIT_WORKSTATION_ENROLLMENT_CODE,
 })
 
 

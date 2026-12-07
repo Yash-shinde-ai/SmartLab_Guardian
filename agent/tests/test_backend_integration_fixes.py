@@ -18,7 +18,7 @@ def test_start_device_session_returns_none_on_backend_failure(tmp_path: Path):
     """BackendClient must never fabricate or assume a session ID exists when creation fails."""
     buffer = EventBuffer(tmp_path / "events.jsonl")
     transport = httpx.MockTransport(lambda req: httpx.Response(503))
-    client = BackendClient("http://backend.invalid", buffer, transport=transport)
+    client = BackendClient("https://backend.invalid", buffer, transport=transport)
 
     result = client.start_device_session({
         "session_id": "11111111-1111-1111-1111-111111111111",
@@ -46,7 +46,7 @@ def test_flush_drops_permanent_422_and_delivers_subsequent_telemetry(tmp_path: P
             return httpx.Response(422, json={"detail": "validation error"})
         return httpx.Response(202, json={"status": "accepted"})
 
-    client = BackendClient("http://backend", buffer, transport=httpx.MockTransport(handler))
+    client = BackendClient("https://backend", buffer, transport=httpx.MockTransport(handler))
     sent = client.flush(max_attempts=1, base_delay=0)
 
     assert sent == 1
@@ -98,13 +98,13 @@ def test_agent_core_omits_unconfirmed_session_and_keeps_heartbeat_running(tmp_pa
             return httpx.Response(202)
 
         buffer = EventBuffer(tmp_path / "events.jsonl")
-        client = BackendClient("http://backend", buffer, transport=httpx.MockTransport(handler))
+        client = BackendClient("https://backend", buffer, transport=httpx.MockTransport(handler))
         config = AgentConfig(
             device_id="PC-01",
             pc_number="PC-01",
             device_name="PC-01",
             lab_name="LAB-01",
-            backend_url="http://backend",
+            backend_url="https://backend",
             telemetry_interval=0.5,
             mode_selection_timeout=15,
             buffer_max_events=100,
@@ -170,7 +170,7 @@ def test_flush_drops_unrecoverable_404_and_completes_duplicate_telemetry_retry(t
             return httpx.Response(202, json={"status": "already_accepted", "event_id": "tel-retry-ok"})
         return httpx.Response(200)
 
-    client = BackendClient("http://backend", buffer, transport=httpx.MockTransport(handler))
+    client = BackendClient("https://backend", buffer, transport=httpx.MockTransport(handler))
     try:
         sent_first = client.flush(max_attempts=1, base_delay=0)
         assert sent_first == 0
@@ -202,7 +202,7 @@ def test_device_token_persisted_and_added_to_buffered_retries(tmp_path: Path):
 
     token_path = tmp_path / "device.token"
     client = BackendClient(
-        "http://backend",
+        "https://backend",
         buffer,
         transport=httpx.MockTransport(handler),
         device_token_path=token_path,
@@ -224,7 +224,7 @@ def test_device_token_persisted_and_added_to_buffered_retries(tmp_path: Path):
         assert seen_headers[-1] == "raw-test-device-token"
 
         reloaded = BackendClient(
-            "http://backend",
+            "https://backend",
             buffer,
             transport=httpx.MockTransport(handler),
             device_token_path=token_path,
@@ -261,7 +261,7 @@ def test_flush_preserves_404_when_device_session_start_is_also_pending(tmp_path:
     )
 
     client = BackendClient(
-        "http://backend",
+        "https://backend",
         buffer,
         transport=httpx.MockTransport(lambda req: httpx.Response(404, json={"detail": "not yet created"})),
     )
@@ -313,7 +313,7 @@ def test_agent_activity_buffers_and_flushes_with_recorded_at_preserving_existing
             return httpx.Response(503, json={"detail": "backend down"})
         return httpx.Response(202, json={"status": "accepted"})
 
-    client = BackendClient("http://backend", buffer, transport=httpx.MockTransport(handler))
+    client = BackendClient("https://backend", buffer, transport=httpx.MockTransport(handler))
     try:
         captured_ts = time.time()
         ok = client.send_activity({
@@ -349,5 +349,176 @@ def test_agent_activity_buffers_and_flushes_with_recorded_at_preserving_existing
         assert delivered_activity[0]["event_id"] == buffered_act["event_id"]
         assert delivered_activity[0]["recorded_at"] == captured_ts
         assert delivered_activity[0]["replayed"] is True
+    finally:
+        client.close()
+
+
+def test_http_500_delivery_diagnostics_are_sanitized_and_persistent(tmp_path: Path, caplog):
+    import logging
+
+    buffer = EventBuffer(tmp_path / "custom-data" / "custom-events.jsonl")
+    token_path = tmp_path / "device.token"
+    token = "123e4567-e89b-42d3-a456-426614174000"
+    token_path.write_text(token, encoding="utf-8")
+    private_response = "private backend response body"
+    private_payload = "private activity payload"
+    request_id = "123e4567-e89b-42d3-a456-426614174001"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("X-Device-Token") == token
+        return httpx.Response(
+            500,
+            headers={"X-Request-ID": request_id},
+            json={"detail": private_response},
+        )
+
+    client = BackendClient(
+        "https://backend",
+        buffer,
+        transport=httpx.MockTransport(handler),
+        device_token_path=token_path,
+    )
+    caplog.set_level(logging.WARNING, logger="agent.backend")
+    try:
+        assert client.send_telemetry({
+            "device_id": "PC-01",
+            "private_note": private_payload,
+        }) is False
+        assert len(buffer.pending()) == 1
+        client._log_delivery_failure("POST", f"/api/v1/custom/{token}", 500)
+    finally:
+        client.close()
+
+    log_path = tmp_path / "custom-data" / "delivery-diagnostics.jsonl"
+    log_lines = log_path.read_text(encoding="utf-8").splitlines()
+    diagnostic = json.loads(log_lines[0])
+    assert diagnostic["method"] == "POST"
+    assert diagnostic["endpoint"] == "/api/v1/telemetry"
+    assert diagnostic["status_code"] == 500
+    assert diagnostic["error_category"] == "server_error"
+    assert diagnostic["request_id"] == request_id
+    assert diagnostic["timestamp"].endswith("+00:00")
+    assert client._safe_request_id(
+        httpx.Response(500, headers={"X-Request-ID": token})
+    ) is None
+    assert json.loads(log_lines[1])["endpoint"] == "/api/v1/{unknown}"
+    output = "\n".join(log_lines) + caplog.text
+    assert token not in output
+    assert private_response not in output
+    assert private_payload not in output
+
+
+def test_enrollment_confirmation_500_writes_sanitized_diagnostic(tmp_path: Path):
+    buffer = EventBuffer(tmp_path / "custom-data" / "events.jsonl")
+    token_path = tmp_path / "device.token"
+    token = "test-only-confirmation-token"
+    token_path.write_text(token, encoding="utf-8")
+    request_id = "123e4567-e89b-42d3-a456-426614174001"
+    private_response = "private confirmation response"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/api/v1/workstation-enrollments/PC-01/confirm"
+        assert request.headers.get("X-Device-Token") == token
+        return httpx.Response(
+            500,
+            headers={"X-Request-ID": request_id},
+            json={"detail": private_response},
+        )
+
+    client = BackendClient(
+        "https://backend",
+        buffer,
+        transport=httpx.MockTransport(handler),
+        device_token_path=token_path,
+    )
+    try:
+        assert client._confirm_enrollment("PC-01") is False
+    finally:
+        client.close()
+
+    log_path = tmp_path / "custom-data" / "delivery-diagnostics.jsonl"
+    diagnostic = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+    assert diagnostic["method"] == "POST"
+    assert diagnostic["endpoint"] == "/api/v1/workstation-enrollments/{device_id}/confirm"
+    assert diagnostic["status_code"] == 500
+    assert diagnostic["error_category"] == "server_error"
+    assert diagnostic["request_id"] == request_id
+    assert token not in log_path.read_text(encoding="utf-8")
+    assert private_response not in log_path.read_text(encoding="utf-8")
+
+
+def test_delivery_diagnostic_write_errors_do_not_crash_agent(tmp_path: Path, monkeypatch):
+    class FailingHandler:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def setFormatter(self, formatter):
+            pass
+
+        def emit(self, record):
+            raise OSError("disk full")
+
+        def flush(self):
+            raise OSError("disk full")
+
+        def close(self):
+            raise OSError("disk full")
+
+    monkeypatch.setattr(
+        "agent.app.communication.client.RotatingFileHandler",
+        FailingHandler,
+    )
+    buffer = EventBuffer(tmp_path / "events.jsonl")
+    client = BackendClient(
+        "https://backend",
+        buffer,
+        transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+    )
+    assert client.send_telemetry({"device_id": "PC-01"}) is False
+    assert len(buffer.pending()) == 1
+    client.close()
+
+
+def test_telemetry_retry_after_ambiguous_500_uses_same_event_id(tmp_path: Path):
+    buffer = EventBuffer(tmp_path / "events.jsonl")
+    token_path = tmp_path / "device.token"
+    token_path.write_text("test-only-device-token", encoding="utf-8")
+    persisted_event_ids: set[str] = set()
+    request_event_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        event_id = body["event_id"]
+        request_event_ids.append(event_id)
+        if event_id in persisted_event_ids:
+            return httpx.Response(202, json={"status": "already_accepted"})
+        persisted_event_ids.add(event_id)
+        # Model a server that committed the event but failed before returning its acknowledgement.
+        return httpx.Response(500, json={"detail": "internal error"})
+
+    client = BackendClient(
+        "https://backend",
+        buffer,
+        transport=httpx.MockTransport(handler),
+        device_token_path=token_path,
+    )
+    try:
+        assert client.send_telemetry({
+            "device_id": "PC-01",
+            "cpu_percent": 20.0,
+            "memory_percent": 40.0,
+            "disk_percent": 50.0,
+            "bytes_sent": 100,
+            "bytes_received": 200,
+            "uptime_seconds": 300.0,
+        }) is False
+        assert len(buffer.pending()) == 1
+        buffered_event_id = buffer.pending()[0]["payload"]["event_id"]
+
+        assert client.flush(max_attempts=1, base_delay=0) == 1
+        assert request_event_ids == [buffered_event_id, buffered_event_id]
+        assert len(persisted_event_ids) == 1
+        assert buffer.pending() == []
     finally:
         client.close()

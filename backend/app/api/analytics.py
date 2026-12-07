@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from ..core.database import get_db
 from ..models.models import Device, PCTelemetry
 from ..schemas.analytics import EnergyAnalyticsResponse
+from ..schemas.reporting import ReportResponse
 from ..schemas.energy_estimation import (
     EnergyConsumptionEstimate,
     EnergyEstimationRequest,
@@ -13,14 +14,14 @@ from ..schemas.energy_estimation import (
     PotentialSavingsEstimate,
 )
 from ..services.energy_analytics import EnergyAnalyticsService
+from ..services.reporting import ReportingService
 from ..services.energy_estimation import (
     EnergyDataQualityError,
     EnergyEstimationService,
     MeasurementType,
     PowerMethod,
-    TariffConfig,
 )
-from .auth import require_lab_access, require_roles, require_session
+from .auth import require_lab_access, require_roles
 from ..services.device_auth import require_device, require_device_for_id
 
 router = APIRouter(prefix="/api/v1")
@@ -32,36 +33,41 @@ def get_energy_analytics(
     start_time: datetime | None = Query(None, description="Custom start timestamp (ISO 8601)"),
     end_time: datetime | None = Query(None, description="Custom end timestamp (ISO 8601)"),
     lab_id: str | None = Query(None, description="Filter to a specific laboratory ID"),
-    idle_wattage: float = Query(65.0, ge=0.0, description="Estimated workstation idle power in Watts"),
-    standby_wattage: float = Query(2.0, ge=0.0, description="Estimated workstation standby power in Watts"),
+    device_id: str | None = Query(None, description="Filter to a specific authorized workstation"),
+    granularity: str = Query("daily", description="Historical aggregation: daily, weekly, or monthly"),
+    idle_wattage: float | None = Query(None, ge=0.0, description="Estimated workstation idle power in Watts"),
+    standby_wattage: float | None = Query(None, ge=0.0, description="Estimated workstation standby power in Watts"),
     tariff_per_kwh: float | None = Query(None, ge=0.0, description="Cost per kWh (None if unconfigured)"),
-    currency: str = Query("INR", description="Currency code (e.g. INR, USD, EUR)"),
+    currency: str | None = Query(None, description="ISO currency code (e.g. INR, USD, EUR)"),
     co2_factor: float | None = Query(0.82, ge=0.0, description="CO2 emissions factor in kg/kWh (India CEA baseline 0.82)"),
     db: Session = Depends(get_db),
     session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
 ) -> EnergyAnalyticsResponse:
     """Returns defensible, explainable energy savings estimates across accessible laboratories and workstations."""
-    return EnergyAnalyticsService.calculate_energy_savings(
-        db=db,
-        session=session,
-        time_range=time_range,
-        start_time=start_time,
-        end_time=end_time,
-        lab_id=lab_id,
-        idle_wattage=idle_wattage,
-        standby_wattage=standby_wattage,
-        tariff_per_kwh=tariff_per_kwh,
-        currency=currency,
-        co2_factor=co2_factor,
-    )
+    try:
+        return EnergyAnalyticsService.calculate_energy_savings(
+            db=db,
+            session=session,
+            time_range=time_range,
+            start_time=start_time,
+            end_time=end_time,
+            lab_id=lab_id,
+            device_id=device_id,
+            granularity=granularity,
+            idle_wattage=idle_wattage,
+            standby_wattage=standby_wattage,
+            tariff_per_kwh=tariff_per_kwh,
+            currency=currency,
+            co2_factor=co2_factor,
+        )
+    except EnergyDataQualityError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.post("/analytics/energy/estimate", response_model=EnergyEstimationResponse)
-@router.post("/energy/estimate", response_model=EnergyEstimationResponse)
-def estimate_energy(
+def _estimate_energy(
     payload: EnergyEstimationRequest,
-    authenticated_device=Depends(require_device),
-    db: Session = Depends(get_db),
+    authenticated_device: Device | None,
+    db: Session,
 ) -> EnergyEstimationResponse:
     """Estimates workstation energy consumption and potential avoided savings over an observation interval.
 
@@ -69,10 +75,11 @@ def estimate_energy(
     Strictly read-only; never triggers shutdown, modifies state, or claims physical measurement without a meter.
     """
     try:
-        if payload.device_id is None:
-            payload.device_id = authenticated_device.device_id
-        else:
-            require_device_for_id(authenticated_device, payload.device_id)
+        if authenticated_device is not None:
+            if payload.device_id is None:
+                payload.device_id = authenticated_device.device_id
+            else:
+                require_device_for_id(authenticated_device, payload.device_id)
         # 1. Device Validation & Lab Authorization (if device_id supplied)
         device: Device | None = None
         if payload.device_id is not None:
@@ -90,30 +97,29 @@ def estimate_energy(
             )
 
         # 2. Tariff Resolution
-        tariff: TariffConfig | None = None
-        if payload.tariff_per_kwh is not None:
-            tariff = TariffConfig(
-                rate_per_kwh=payload.tariff_per_kwh,
-                currency=payload.currency or "INR",
-            )
-        else:
-            tariff = EnergyEstimationService.get_default_tariff()
+        tariff = EnergyEstimationService.resolve_tariff(
+            rate_override=payload.tariff_per_kwh,
+            currency_override=payload.currency,
+        )
 
         # 3. Determine Power Source and Calculate Consumption
         calc_result = None
         profile_note = ""
 
-        # Case A: Explicit Hardware-Measured Power
+        # Caller-supplied wattage is not proof of a physical meter reading.
         if payload.measured_power_watts is not None:
             calc_result = EnergyEstimationService.calculate_energy(
                 power_watts=payload.measured_power_watts,
                 duration_seconds=payload.duration_seconds,
                 tariff=tariff,
-                measurement_type=MeasurementType.MEASURED,
-                power_method=PowerMethod.HARDWARE_MEASURED,
-                is_calibrated=True,
+                measurement_type=MeasurementType.ESTIMATED,
+                power_method=PowerMethod.PROFILE_CUSTOM,
+                is_calibrated=False,
             )
-            profile_note = "Hardware-measured power input supplied. Calibrated physical measurement."
+            profile_note = (
+                "Caller-supplied wattage is an unverified estimate. "
+                "No trusted hardware-meter evidence is available."
+            )
 
         # Case B: Telemetry Load Modeling
         elif payload.use_telemetry or (
@@ -284,9 +290,141 @@ def estimate_energy(
             consumption=consumption,
             potential_savings=potential_savings,
             is_calibrated=calc_result.is_calibrated,
+            physically_verified_power_off=False,
+            verification_note=(
+                "This read-only estimate does not dispatch a shutdown or independently verify physical power-off."
+            ),
             profile_note=profile_note,
             read_only=True,
         )
 
     except EnergyDataQualityError as edqe:
-        raise HTTPException(status_code=400, detail=str(edqe))
+        raise HTTPException(status_code=422, detail=str(edqe)) from edqe
+
+
+@router.post("/analytics/energy/estimate", response_model=EnergyEstimationResponse)
+@router.post("/energy/estimate", response_model=EnergyEstimationResponse)
+def estimate_energy_for_device(
+    payload: EnergyEstimationRequest,
+    authenticated_device=Depends(require_device),
+    db: Session = Depends(get_db),
+) -> EnergyEstimationResponse:
+    """Keep both existing estimator routes strictly device-token authenticated."""
+    return _estimate_energy(payload, authenticated_device, db)
+
+
+@router.post("/analytics/energy/admin-estimate", response_model=EnergyEstimationResponse)
+def estimate_energy_for_admin(
+    payload: EnergyEstimationRequest,
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+    db: Session = Depends(get_db),
+) -> EnergyEstimationResponse:
+    """Admin-dashboard estimator with explicit role and device-lab authorization."""
+    if payload.device_id is not None:
+        device = db.get(Device, payload.device_id)
+        if device is None:
+            if session.role == "SUPER_ADMIN":
+                raise HTTPException(status_code=404, detail="Device not found")
+            raise HTTPException(status_code=403, detail="Laboratory access denied")
+        lab_ref = device.lab_id or device.lab_name
+        if not lab_ref:
+            raise HTTPException(status_code=403, detail="Laboratory access denied")
+        require_lab_access(
+            session,
+            lab_ref,
+            db,
+            resource_type="ENERGY_ESTIMATION",
+            resource_id=device.device_id,
+        )
+    return _estimate_energy(payload, None, db)
+
+
+@router.get("/analytics/reports", response_model=ReportResponse)
+def get_analytics_report(
+    category: str = Query("WORKSTATION_ACTIVITY", description="Report category"),
+    time_range: str = Query("today", description="Preset period: today, week, month, all, custom"),
+    start_time: datetime | None = Query(None, description="Custom start timestamp (ISO 8601)"),
+    end_time: datetime | None = Query(None, description="Custom end timestamp (ISO 8601)"),
+    lab_id: str | None = Query(None, description="Filter to authorized lab ID"),
+    device_id: str | None = Query(None, description="Filter to authorized workstation ID"),
+    granularity: str = Query("daily", description="Trend granularity: daily, weekly, monthly"),
+    status_filter: str | None = Query(None, description="Category status filter"),
+    severity_filter: str | None = Query(None, description="Alert severity filter"),
+    search: str | None = Query(None, description="Text search filter"),
+    db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+) -> ReportResponse:
+    """Returns authorized, date-scoped operational reports without fabricating missing metrics."""
+    try:
+        return ReportingService.build_report(
+            db=db,
+            session=session,
+            category=category,
+            time_range=time_range,
+            start_time=start_time,
+            end_time=end_time,
+            lab_id=lab_id,
+            device_id=device_id,
+            granularity=granularity,
+            status_filter=status_filter,
+            severity_filter=severity_filter,
+            search=search,
+        )
+    except EnergyDataQualityError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/analytics/reports/export")
+def export_analytics_report(
+    export_format: str = Query("csv", alias="format", description="Export format: csv or pdf"),
+    category: str = Query("WORKSTATION_ACTIVITY", description="Report category"),
+    time_range: str = Query("today", description="Preset period: today, week, month, all, custom"),
+    start_time: datetime | None = Query(None, description="Custom start timestamp (ISO 8601)"),
+    end_time: datetime | None = Query(None, description="Custom end timestamp (ISO 8601)"),
+    lab_id: str | None = Query(None, description="Filter to authorized lab ID"),
+    device_id: str | None = Query(None, description="Filter to authorized workstation ID"),
+    granularity: str = Query("daily", description="Trend granularity: daily, weekly, monthly"),
+    status_filter: str | None = Query(None, description="Category status filter"),
+    severity_filter: str | None = Query(None, description="Alert severity filter"),
+    search: str | None = Query(None, description="Text search filter"),
+    db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+) -> Response:
+    """Exports an authorized operational report directly as CSV or PDF matching displayed metrics."""
+    normalized_fmt = (export_format or "").strip().lower()
+    if normalized_fmt not in {"csv", "pdf"}:
+        raise HTTPException(status_code=400, detail="format must be csv or pdf")
+
+    try:
+        report = ReportingService.build_report(
+            db=db,
+            session=session,
+            category=category,
+            time_range=time_range,
+            start_time=start_time,
+            end_time=end_time,
+            lab_id=lab_id,
+            device_id=device_id,
+            granularity=granularity,
+            status_filter=status_filter,
+            severity_filter=severity_filter,
+            search=search,
+        )
+    except EnergyDataQualityError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    slug = f"smartlab-report-{report.category.lower()}-{report.reporting_period}"
+    if normalized_fmt == "csv":
+        payload = ReportingService.export_csv(report)
+        return Response(
+            content=payload,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{slug}.csv"'},
+        )
+
+    pdf_bytes = ReportingService.export_pdf(report)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{slug}.pdf"'},
+    )

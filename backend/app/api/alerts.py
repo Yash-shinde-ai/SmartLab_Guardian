@@ -4,9 +4,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from ..core.database import SessionLocal
-from ..models.models import AdminSession, Device, Lab
+from ..models.models import AdminSession
 from ..schemas.alerts import AlertCreate, AlertResponse, AlertsListResponse
-from ..services.alert_service import AlertService
+from ..services.alert_service import (
+    AlertDeviceNotFound,
+    AlertLabMismatch,
+    AlertLabNotFound,
+    AlertService,
+    AlertTransitionError,
+)
 from .auth import get_db, require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1/alerts", tags=["alerts"])
@@ -48,21 +54,18 @@ async def create_alert(
     db: Session = Depends(get_db),
     session: AdminSession = Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN")),
 ) -> AlertResponse:
-    device = None
-    if payload.device_id is not None:
-        device = db.get(Device, payload.device_id)
-        if device is None:
-            raise HTTPException(status_code=404, detail="Device not found")
+    try:
+        device, device_lab, requested_lab = AlertService.resolve_alert_creation_targets(db, payload)
+    except AlertDeviceNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except AlertLabNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
-    if payload.lab_id is not None and db.get(Lab, payload.lab_id) is None:
-        raise HTTPException(status_code=404, detail="Laboratory not found")
+    if device_lab is not None and requested_lab is not None and device_lab.lab_id != requested_lab.lab_id:
+        raise HTTPException(status_code=400, detail="Alert laboratory does not match device laboratory")
 
-    if device is not None and payload.lab_id is not None:
-        device_lab = device.lab_id or device.lab_name
-        if device_lab and payload.lab_id not in {device.lab_id, device.lab_name}:
-            raise HTTPException(status_code=400, detail="Alert laboratory does not match device laboratory")
-
-    effective_lab_id = payload.lab_id or (device.lab_id or device.lab_name if device is not None else None)
+    effective_lab = device_lab or requested_lab
+    effective_lab_id = effective_lab.lab_id if effective_lab is not None else None
     if session.role != "SUPER_ADMIN":
         if not effective_lab_id:
             raise HTTPException(status_code=403, detail="Laboratory scope is required")
@@ -74,7 +77,15 @@ async def create_alert(
             resource_id=payload.device_id or effective_lab_id,
         )
 
-    return await AlertService.create_alert(db, payload)
+    normalized_payload = payload.model_copy(update={"lab_id": effective_lab_id})
+    try:
+        return await AlertService.create_alert(db, normalized_payload)
+    except AlertDeviceNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except AlertLabNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except AlertLabMismatch as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/{alert_id}/acknowledge", response_model=AlertResponse)
@@ -89,6 +100,12 @@ async def acknowledge_alert(
         raise HTTPException(status_code=404, detail="Alert not found")
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
+    except AlertDeviceNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except AlertLabNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except AlertTransitionError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @router.post("/{alert_id}/resolve", response_model=AlertResponse)
@@ -103,3 +120,9 @@ async def resolve_alert(
         raise HTTPException(status_code=404, detail="Alert not found")
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
+    except AlertDeviceNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except AlertLabNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except AlertTransitionError as e:
+        raise HTTPException(status_code=409, detail=str(e))

@@ -12,9 +12,7 @@ its own thread so a slow UI does not block the monitoring loop.
 
 Security rules enforced here:
   • Only the 8 whitelisted IPCCommand values are accepted.
-  • SUBMIT_ADMIN_LOGIN requires a previously issued event_id from this server.
   • No client-supplied trust claims (is_admin, role, mode) are honoured.
-  • Rate-limit: max 5 SUBMIT_ADMIN_LOGIN per 60 s per connection.
 """
 
 from __future__ import annotations
@@ -25,14 +23,12 @@ import os
 import socket
 import tempfile
 import threading
-import time
 from collections.abc import Callable
 from typing import Any
 
 from .protocol import (
     IPCCommand,
     IPCError,
-    PRIVILEGED_COMMANDS,
     ServiceUnavailableError,
     error_response,
     ok_response,
@@ -43,10 +39,6 @@ logger = logging.getLogger("agent.ipc.server")
 # Pipe / socket name / path
 PIPE_NAME = r"\\.\pipe\SmartLabGuardian"
 SOCKET_PORT_FILE = os.path.join(tempfile.gettempdir(), "smartlab_guardian_ipc.port")
-
-# Rate limit for SUBMIT_ADMIN_LOGIN
-_LOGIN_RATE_WINDOW = 60.0
-_LOGIN_RATE_MAX = 5
 
 try:
     import win32pipe      # type: ignore[import]
@@ -86,9 +78,6 @@ class IPCServer:
         # Track pending admin event IDs issued by this service session
         self._pending_event_ids: set[str] = set()
         self._pending_lock = threading.Lock()
-        # Per-connection login attempt timestamps (keyed by connection id)
-        self._login_attempts: dict[int, list[float]] = {}
-        self._attempts_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -184,8 +173,6 @@ class IPCServer:
             except Exception:
                 pass
             logger.debug("IPC pipe connection closed (conn_id=%s)", conn_id)
-        self._cleanup_conn(conn_id)
-
     # ------------------------------------------------------------------
     # Socket transport (fallback / tests)
     # ------------------------------------------------------------------
@@ -229,8 +216,6 @@ class IPCServer:
                 conn.sendall((json.dumps(response) + "\n").encode())
         except Exception as exc:
             logger.debug("Socket connection error: %s", exc)
-        finally:
-            self._cleanup_conn(conn_id)
 
     # ------------------------------------------------------------------
     # Command dispatch
@@ -253,15 +238,6 @@ class IPCServer:
             logger.warning("IPC: unknown command %r", cmd_str)
             return error_response(IPCError.INVALID_COMMAND, f"unknown command: {cmd_str!r}")
 
-        # Extra validation for privileged operations
-        if cmd == IPCCommand.SUBMIT_ADMIN_LOGIN:
-            rate_err = self._check_login_rate(conn_id)
-            if rate_err:
-                return rate_err
-            event_id = request.get("event_id", "")
-            if not self.consume_pending_event(event_id):
-                return error_response(IPCError.NO_PENDING_ATTEMPT, "event_id not found or already used")
-
         handler = self._handlers.get(cmd)
         if handler is None:
             return error_response(IPCError.INVALID_COMMAND, f"no handler for {cmd}")
@@ -275,19 +251,6 @@ class IPCServer:
             logger.exception("IPC handler error for %s", cmd)
             return error_response(IPCError.INTERNAL_ERROR, str(exc))
 
-    def _check_login_rate(self, conn_id: int) -> dict[str, Any] | None:
-        now = time.monotonic()
-        with self._attempts_lock:
-            stamps = [t for t in self._login_attempts.get(conn_id, []) if t > now - _LOGIN_RATE_WINDOW]
-            self._login_attempts[conn_id] = stamps
-            if len(stamps) >= _LOGIN_RATE_MAX:
-                return error_response(IPCError.RATE_LIMITED, "Too many login attempts")
-            self._login_attempts[conn_id].append(now)
-        return None
-
-    def _cleanup_conn(self, conn_id: int) -> None:
-        with self._attempts_lock:
-            self._login_attempts.pop(conn_id, None)
 
 
 # ---------------------------------------------------------------------------

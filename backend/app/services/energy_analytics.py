@@ -1,25 +1,146 @@
 from datetime import datetime, timedelta, timezone
+import math
 from typing import Any
 
 from fastapi import HTTPException
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..api.auth import require_lab_access
 from ..models.models import (
     AdminLabAssignment,
     AdminSession,
+    ApplicationUsage,
     Device,
     DeviceSession,
     Lab,
     PCTelemetry,
     ShutdownEvent,
+    WorkstationStateHistory,
 )
 from ..schemas.analytics import (
     DeviceEnergyAnalytics,
+    DeviceEnergyDurationAnalytics,
     EnergyAnalyticsResponse,
     EnergyAssumptions,
+    EnergySeriesPoint,
     LabEnergyAnalytics,
 )
+from .energy_estimation import EnergyDataQualityError, EnergyEstimationService
+
+
+def _merge_intervals(intervals: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    """Merge overlapping intervals before duration calculations."""
+    merged: list[tuple[datetime, datetime]] = []
+    for start, end in sorted((start, end) for start, end in intervals if end > start):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _subtract_intervals(
+    base: list[tuple[datetime, datetime]],
+    exclusions: list[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    """Subtract exclusions from base intervals."""
+    result: list[tuple[datetime, datetime]] = []
+    exclusions = _merge_intervals(exclusions)
+    for base_start, base_end in _merge_intervals(base):
+        cursor = base_start
+        for excluded_start, excluded_end in exclusions:
+            if excluded_end <= cursor:
+                continue
+            if excluded_start >= base_end:
+                break
+            if excluded_start > cursor:
+                result.append((cursor, min(excluded_start, base_end)))
+            cursor = max(cursor, excluded_end)
+            if cursor >= base_end:
+                break
+        if cursor < base_end:
+            result.append((cursor, base_end))
+    return _merge_intervals(result)
+
+
+def _seconds(intervals: list[tuple[datetime, datetime]]) -> float:
+    return sum((end - start).total_seconds() for start, end in _merge_intervals(intervals))
+
+
+def _clip_intervals(
+    intervals: list[tuple[datetime, datetime]],
+    window_start: datetime,
+    window_end: datetime,
+) -> list[tuple[datetime, datetime]]:
+    clipped = [
+        (max(start, window_start), min(end, window_end))
+        for start, end in intervals
+        if min(end, window_end) > max(start, window_start)
+    ]
+    return _merge_intervals(clipped)
+
+
+def _duration_breakdown(
+    window_start: datetime,
+    window_end: datetime,
+    active_intervals: list[tuple[datetime, datetime]],
+    background_intervals: list[tuple[datetime, datetime]],
+    has_evidence: bool,
+) -> tuple[float, float, float]:
+    """Apply active > background > idle precedence without overlapping durations."""
+    active = _clip_intervals(active_intervals, window_start, window_end)
+    background = _subtract_intervals(background_intervals, active)
+    background = _clip_intervals(background, window_start, window_end)
+    occupied = _merge_intervals(active + background)
+    idle: list[tuple[datetime, datetime]] = []
+    if has_evidence:
+        idle = _subtract_intervals([(window_start, window_end)], occupied)
+    active_seconds = _seconds(active)
+    background_seconds = _seconds(background)
+    idle_seconds = _seconds(idle)
+    return active_seconds, idle_seconds, background_seconds
+
+
+def _has_evidence(
+    window_start: datetime,
+    window_end: datetime,
+    telemetry_times: list[datetime],
+    active_intervals: list[tuple[datetime, datetime]],
+    background_intervals: list[tuple[datetime, datetime]],
+) -> bool:
+    if window_end <= window_start:
+        return False
+    if any(window_start <= timestamp <= window_end for timestamp in telemetry_times):
+        return True
+    return any(
+        max(start, window_start) < min(end, window_end)
+        for start, end in active_intervals + background_intervals
+    )
+
+
+def _bucket_boundaries(
+    window_start: datetime,
+    window_end: datetime,
+    granularity: str,
+) -> list[tuple[datetime, datetime]]:
+    if window_end <= window_start:
+        return [(window_start, window_end)]
+    boundaries: list[tuple[datetime, datetime]] = []
+    cursor = window_start
+    while cursor < window_end:
+        if granularity == "monthly":
+            if cursor.month == 12:
+                next_cursor = cursor.replace(year=cursor.year + 1, month=1, day=1)
+            else:
+                next_cursor = cursor.replace(month=cursor.month + 1, day=1)
+        else:
+            days = 7 if granularity == "weekly" else 1
+            next_cursor = cursor + timedelta(days=days)
+        bucket_end = min(next_cursor, window_end)
+        boundaries.append((cursor, bucket_end))
+        cursor = bucket_end
+    return boundaries
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -74,23 +195,40 @@ class EnergyAnalyticsService:
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         lab_id: str | None = None,
-        idle_wattage: float = 65.0,
-        standby_wattage: float = 2.0,
+        device_id: str | None = None,
+        granularity: str = "daily",
+        idle_wattage: float | None = None,
+        standby_wattage: float | None = None,
         tariff_per_kwh: float | None = None,
-        currency: str = "INR",
+        currency: str | None = None,
         co2_factor: float | None = 0.82,
     ) -> EnergyAnalyticsResponse:
         # 1. Parameter Validation
-        if idle_wattage < 0.0:
-            raise HTTPException(status_code=400, detail="idle_wattage cannot be negative")
-        if standby_wattage < 0.0:
-            raise HTTPException(status_code=400, detail="standby_wattage cannot be negative")
+        normalized_granularity = (granularity or "daily").strip().lower()
+        if normalized_granularity not in {"daily", "weekly", "monthly"}:
+            raise HTTPException(status_code=400, detail="granularity must be daily, weekly, or monthly")
+        try:
+            profile = EnergyEstimationService.get_default_power_profile()
+            idle_wattage = profile.idle_watts if idle_wattage is None else idle_wattage
+            standby_wattage = profile.sleep_watts if standby_wattage is None else standby_wattage
+            for name, value in (
+                ("idle_wattage", idle_wattage),
+                ("standby_wattage", standby_wattage),
+                ("co2_factor", co2_factor),
+            ):
+                if value is not None and (not math.isfinite(value) or value < 0.0):
+                    raise HTTPException(status_code=400, detail=f"{name} must be finite and non-negative")
+            tariff = EnergyEstimationService.resolve_tariff(tariff_per_kwh, currency)
+        except EnergyDataQualityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if idle_wattage is None or standby_wattage is None:
+            raise HTTPException(status_code=500, detail="Power profile is unavailable")
+        active_wattage = profile.active_watts
+        tariff_per_kwh = tariff.rate_per_kwh if tariff is not None else None
+        currency = tariff.currency if tariff is not None else (currency or "INR").strip().upper()
         if standby_wattage > idle_wattage:
             raise HTTPException(status_code=400, detail="standby_wattage cannot exceed idle_wattage")
-        if tariff_per_kwh is not None and tariff_per_kwh < 0.0:
-            raise HTTPException(status_code=400, detail="tariff_per_kwh cannot be negative")
-        if co2_factor is not None and co2_factor < 0.0:
-            raise HTTPException(status_code=400, detail="co2_factor cannot be negative")
 
         delta_wattage = max(0.0, idle_wattage - standby_wattage)
 
@@ -115,11 +253,12 @@ class EnergyAnalyticsService:
             resolved_start = None
             reporting_period = "all_time"
         else:
-            resolved_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-            reporting_period = "today"
+            raise HTTPException(status_code=400, detail="time_range must be today, week, month, or all")
 
         if resolved_start and resolved_start > resolved_end:
             raise HTTPException(status_code=400, detail="start_time must be before end_time")
+        if resolved_end > now_utc:
+            raise HTTPException(status_code=400, detail="end_time cannot be in the future")
 
         # 3. Role-Based Lab Access Scoping
         if session.role == "SUPER_ADMIN":
@@ -161,6 +300,27 @@ class EnergyAnalyticsService:
             device_query = device_query.filter(False)
 
         all_devices = device_query.order_by(Device.lab_id, Device.pc_number).all()
+        if device_id:
+            target_device = db.get(Device, device_id)
+            if target_device is None:
+                if session.role == "SUPER_ADMIN":
+                    raise HTTPException(status_code=404, detail="Device not found")
+                raise HTTPException(status_code=403, detail="Laboratory access denied")
+            target_lab_id = target_device.lab_id
+            if target_lab_id is None:
+                resolved_lab = db.query(Lab).filter_by(name=target_device.lab_name).first()
+                target_lab_id = resolved_lab.lab_id if resolved_lab is not None else target_device.lab_name
+            if session.role != "SUPER_ADMIN":
+                require_lab_access(
+                    session,
+                    target_lab_id,
+                    db,
+                    resource_type="ENERGY_ANALYTICS",
+                    resource_id=target_device.device_id,
+                )
+            if lab_id is not None and target_lab_id not in accessible_lab_ids:
+                raise HTTPException(status_code=400, detail="device_id does not belong to the selected lab")
+            all_devices = [target_device]
         total_workstations_count = len(all_devices)
 
         # 5. Fetch Candidate Shutdown Events (include boundary crossing window)
@@ -190,25 +350,105 @@ class EnergyAnalyticsService:
             events_by_device.setdefault(ev.device_id, []).append(ev)
 
         # Pre-fetch telemetry and sessions to find the wake/activity time after each shutdown
-        telemetry_rows = (
+        telemetry_query = (
             db.query(PCTelemetry.device_id, PCTelemetry.collected_at)
-            .filter(PCTelemetry.device_id.in_(device_ids))
-            .order_by(PCTelemetry.collected_at)
-            .all()
-        ) if device_ids else []
+            .filter(
+                PCTelemetry.device_id.in_(device_ids),
+                PCTelemetry.collected_at <= resolved_end,
+            )
+        ) if device_ids else None
+        if telemetry_query is not None and query_start is not None:
+            telemetry_query = telemetry_query.filter(PCTelemetry.collected_at >= query_start)
+        telemetry_rows = (
+            telemetry_query.order_by(PCTelemetry.collected_at).all()
+            if telemetry_query is not None
+            else []
+        )
         telemetry_by_dev: dict[str, list[datetime]] = {}
         for dev_id, ts in telemetry_rows:
             telemetry_by_dev.setdefault(dev_id, []).append(_to_utc(ts))
 
-        session_rows = (
+        session_query = (
             db.query(DeviceSession.device_id, DeviceSession.started_at)
-            .filter(DeviceSession.device_id.in_(device_ids))
-            .order_by(DeviceSession.started_at)
-            .all()
-        ) if device_ids else []
+            .filter(
+                DeviceSession.device_id.in_(device_ids),
+                DeviceSession.started_at <= resolved_end,
+            )
+        ) if device_ids else None
+        if session_query is not None and query_start is not None:
+            session_query = session_query.filter(DeviceSession.started_at >= query_start)
+        session_rows = (
+            session_query.order_by(DeviceSession.started_at).all()
+            if session_query is not None
+            else []
+        )
         sessions_by_dev: dict[str, list[datetime]] = {}
         for dev_id, ts in session_rows:
             sessions_by_dev.setdefault(dev_id, []).append(_to_utc(ts))
+
+        application_query = (
+            db.query(
+                ApplicationUsage.device_id,
+                ApplicationUsage.started_at,
+                ApplicationUsage.ended_at,
+            )
+            .filter(
+                ApplicationUsage.device_id.in_(device_ids),
+                ApplicationUsage.started_at < resolved_end,
+            )
+        ) if device_ids else None
+        if application_query is not None and resolved_start is not None:
+            application_query = application_query.filter(
+                or_(
+                    ApplicationUsage.ended_at.is_(None),
+                    ApplicationUsage.ended_at > resolved_start,
+                )
+            )
+        application_rows = (
+            application_query.order_by(ApplicationUsage.started_at).all()
+            if application_query is not None
+            else []
+        )
+
+        application_by_dev: dict[str, list[tuple[datetime, datetime]]] = {}
+        for dev_id, started_at, ended_at in application_rows:
+            if started_at is None:
+                continue
+            start = _to_utc(started_at)
+            end = _to_utc(ended_at) if ended_at is not None else resolved_end
+            application_by_dev.setdefault(dev_id, []).append((start, end))
+
+        session_interval_query = (
+            db.query(
+                DeviceSession.device_id,
+                DeviceSession.started_at,
+                DeviceSession.ended_at,
+            )
+            .filter(
+                DeviceSession.device_id.in_(device_ids),
+                DeviceSession.started_at < resolved_end,
+            )
+        ) if device_ids else None
+        if session_interval_query is not None and resolved_start is not None:
+            session_interval_query = session_interval_query.filter(
+                or_(
+                    DeviceSession.ended_at.is_(None),
+                    DeviceSession.ended_at > resolved_start,
+                )
+            )
+        session_interval_rows = (
+            session_interval_query.order_by(DeviceSession.started_at).all()
+            if session_interval_query is not None
+            else []
+        )
+
+        active_by_dev: dict[str, list[tuple[datetime, datetime]]] = {}
+        for dev_id, started_at, ended_at in session_interval_rows:
+            if started_at is None:
+                continue
+            start = _to_utc(started_at)
+            end = _to_utc(ended_at) if ended_at is not None else resolved_end
+            active_by_dev.setdefault(dev_id, []).append((start, end))
 
         # 6. Calculate Saved Duration Per Device Using Interval Merging & Period Clipping
         device_analytics_list: list[DeviceEnergyAnalytics] = []
@@ -218,6 +458,12 @@ class EnergyAnalyticsService:
         total_confirmed_shutdowns_all = 0
         total_simulated_events_all = 0
         total_incomplete_events_all = 0
+        duration_device_list: list[DeviceEnergyDurationAnalytics] = []
+        duration_lab_totals: dict[str, dict[str, float]] = {}
+        total_consumed_kwh_all = 0.0
+        total_active_seconds_all = 0.0
+        total_idle_seconds_all = 0.0
+        total_background_seconds_all = 0.0
 
         for device in all_devices:
             dev_events = events_by_device.get(device.device_id, [])
@@ -255,8 +501,6 @@ class EnergyAnalyticsService:
                 if start_dt > now_utc:
                     continue
 
-                dev_confirmed_events.append(ev)
-
                 # Determine when the workstation was next observed active
                 next_active_candidates: list[datetime] = []
                 for t in dev_telemetry_times:
@@ -283,6 +527,7 @@ class EnergyAnalyticsService:
                 clipped_end = min(end_dt, resolved_end)
 
                 if clipped_end > clipped_start:
+                    dev_confirmed_events.append(ev)
                     raw_intervals.append((clipped_start, clipped_end))
 
             # Strictly merge intervals to prevent double-counting from overlapping events
@@ -290,8 +535,52 @@ class EnergyAnalyticsService:
             dev_saved_seconds = sum((end - start).total_seconds() for start, end in merged)
             dev_saved_hours = round(dev_saved_seconds / 3600.0, 3)
 
+            evidence_times = (
+                dev_telemetry_times
+                + dev_session_times
+                + [start for start, _ in application_by_dev.get(device.device_id, [])]
+                + [end for _, end in application_by_dev.get(device.device_id, [])]
+            )
+            window_start = resolved_start
+            if window_start is None:
+                window_start = min(evidence_times) if evidence_times else now_utc - timedelta(days=1)
+            window_start = max(window_start, now_utc - timedelta(days=3650))
+            window_end = resolved_end
+            if window_end < window_start:
+                window_end = window_start
+
+            active_intervals = active_by_dev.get(device.device_id, [])
+            background_intervals = application_by_dev.get(device.device_id, [])
+            active_seconds, idle_seconds, background_seconds = _duration_breakdown(
+                window_start,
+                window_end,
+                active_intervals,
+                background_intervals,
+                has_evidence=_has_evidence(
+                    window_start,
+                    window_end,
+                    dev_telemetry_times,
+                    active_intervals,
+                    background_intervals,
+                ),
+            )
+            active_kwh = (active_wattage * active_seconds) / 3_600_000.0
+            idle_kwh = (idle_wattage * idle_seconds) / 3_600_000.0
+            background_kwh = (active_wattage * background_seconds) / 3_600_000.0
+            dev_consumed_kwh = round(active_kwh + idle_kwh + background_kwh, 4)
+            dev_consumed_cost = (
+                round(dev_consumed_kwh * tariff_per_kwh, 2)
+                if tariff_per_kwh is not None
+                else None
+            )
+
+            total_active_seconds_all += active_seconds
+            total_idle_seconds_all += idle_seconds
+            total_background_seconds_all += background_seconds
+            total_consumed_kwh_all += dev_consumed_kwh
+
             # Energy in kWh: (delta_wattage * saved_hours) / 1000
-            dev_kwh = round((delta_wattage * dev_saved_hours) / 1000.0, 4)
+            dev_kwh = round((delta_wattage * dev_saved_seconds) / 3_600_000.0, 4)
             dev_cost = (
                 round(dev_kwh * tariff_per_kwh, 2)
                 if (tariff_per_kwh is not None and dev_kwh > 0.0)
@@ -331,8 +620,41 @@ class EnergyAnalyticsService:
                 energy_metric_type="ESTIMATED_POTENTIAL_AVOIDED",
                 physically_verified_power_off=False,
                 is_energy_measured=False,
+                energy_consumed_kwh=dev_consumed_kwh,
+                estimated_cost=dev_consumed_cost,
+                active_duration_seconds=round(active_seconds, 3),
+                idle_duration_seconds=round(idle_seconds, 3),
+                background_work_duration_seconds=round(background_seconds, 3),
             )
             device_analytics_list.append(dev_record)
+            duration_device_list.append(
+                DeviceEnergyDurationAnalytics(
+                    device_id=device.device_id,
+                    pc_number=device.pc_number,
+                    device_name=device.device_name,
+                    lab_id=device.lab_id,
+                    lab_name=dev_lab_name,
+                    start_time=window_start,
+                    end_time=window_end,
+                    energy_consumed_kwh=dev_consumed_kwh,
+                    estimated_cost=dev_consumed_cost,
+                    active_duration_seconds=round(active_seconds, 3),
+                    idle_duration_seconds=round(idle_seconds, 3),
+                    background_work_duration_seconds=round(background_seconds, 3),
+                    measurement_type="ESTIMATED",
+                )
+            )
+            duration_lab_totals.setdefault(dev_lab_id, {
+                "energy_consumed_kwh": 0.0,
+                "active_duration_seconds": 0.0,
+                "idle_duration_seconds": 0.0,
+                "background_work_duration_seconds": 0.0,
+            })
+            lab_duration = duration_lab_totals[dev_lab_id]
+            lab_duration["energy_consumed_kwh"] += dev_consumed_kwh
+            lab_duration["active_duration_seconds"] += active_seconds
+            lab_duration["idle_duration_seconds"] += idle_seconds
+            lab_duration["background_work_duration_seconds"] += background_seconds
 
             if dev_lab_id in lab_groups:
                 lab_groups[dev_lab_id].append(dev_record)
@@ -356,6 +678,13 @@ class EnergyAnalyticsService:
                 if co2_factor is not None
                 else None
             )
+            lab_duration = duration_lab_totals.get(lab_id_key, {})
+            lab_consumed_kwh = round(lab_duration.get("energy_consumed_kwh", 0.0), 4)
+            lab_consumed_cost = (
+                round(lab_consumed_kwh * tariff_per_kwh, 2)
+                if tariff_per_kwh is not None
+                else None
+            )
 
             labs_analytics_list.append(
                 LabEnergyAnalytics(
@@ -373,12 +702,20 @@ class EnergyAnalyticsService:
                     cost_saved=lab_cost,
                     co2_avoided_kg=lab_co2,
                     workstations=lab_workstations,
+                    energy_consumed_kwh=lab_consumed_kwh,
+                    estimated_cost=lab_consumed_cost,
+                    active_duration_seconds=round(lab_duration.get("active_duration_seconds", 0.0), 3),
+                    idle_duration_seconds=round(lab_duration.get("idle_duration_seconds", 0.0), 3),
+                    background_work_duration_seconds=round(
+                        lab_duration.get("background_work_duration_seconds", 0.0),
+                        3,
+                    ),
                 )
             )
 
         # 8. Overall Aggregates
         total_saved_hours_all = round(total_saved_seconds_all / 3600.0, 3)
-        total_kwh_all = round((delta_wattage * total_saved_hours_all) / 1000.0, 4)
+        total_kwh_all = round((delta_wattage * total_saved_seconds_all) / 3_600_000.0, 4)
         total_cost_all = (
             round(total_kwh_all * tariff_per_kwh, 2)
             if tariff_per_kwh is not None
@@ -436,6 +773,7 @@ class EnergyAnalyticsService:
             co2_url = "https://cea.nic.in/wp-content/uploads/baseline/2024/01/User_Guide__Version_19.0.pdf"
 
         assumptions = EnergyAssumptions(
+            active_wattage=active_wattage,
             idle_wattage=idle_wattage,
             standby_wattage=standby_wattage,
             delta_wattage=delta_wattage,
@@ -448,6 +786,106 @@ class EnergyAnalyticsService:
             co2_metric_type=co2_type,
             co2_includes_renewables=co2_res,
             co2_official_url=co2_url,
+        )
+
+        overall_start = resolved_start
+        if overall_start is None:
+            start_candidates = [
+                item.start_time
+                for item in duration_device_list
+                if item.start_time is not None
+            ]
+            overall_start = min(start_candidates) if start_candidates else now_utc - timedelta(days=1)
+        if overall_start > resolved_end:
+            overall_start = resolved_end
+
+        series_points: list[EnergySeriesPoint] = []
+        for bucket_start, bucket_end in _bucket_boundaries(
+            overall_start,
+            resolved_end,
+            normalized_granularity,
+        ):
+            bucket_active = 0.0
+            bucket_idle = 0.0
+            bucket_background = 0.0
+            for device in all_devices:
+                evidence_times = (
+                    telemetry_by_dev.get(device.device_id, [])
+                    + sessions_by_dev.get(device.device_id, [])
+                    + [
+                        start
+                        for start, _ in application_by_dev.get(device.device_id, [])
+                    ]
+                )
+                a, i, b = _duration_breakdown(
+                    bucket_start,
+                    bucket_end,
+                    active_by_dev.get(device.device_id, []),
+                    application_by_dev.get(device.device_id, []),
+                    has_evidence=_has_evidence(
+                        bucket_start,
+                        bucket_end,
+                        telemetry_by_dev.get(device.device_id, []),
+                        active_by_dev.get(device.device_id, []),
+                        application_by_dev.get(device.device_id, []),
+                    ),
+                )
+                bucket_active += a
+                bucket_idle += i
+                bucket_background += b
+
+            bucket_kwh = round(
+                (
+                    active_wattage * bucket_active
+                    + idle_wattage * bucket_idle
+                    + active_wattage * bucket_background
+                )
+                / 3_600_000.0,
+                4,
+            )
+            bucket_cost = (
+                round(bucket_kwh * tariff_per_kwh, 2)
+                if tariff_per_kwh is not None
+                else None
+            )
+            if normalized_granularity == "monthly":
+                label = bucket_start.strftime("%Y-%m")
+            elif normalized_granularity == "weekly":
+                label = bucket_start.strftime("%Y-%m-%d")
+            else:
+                label = bucket_start.strftime("%Y-%m-%d")
+            series_points.append(
+                EnergySeriesPoint(
+                    bucket_start=bucket_start,
+                    bucket_end=bucket_end,
+                    label=label,
+                    energy_consumed_kwh=bucket_kwh,
+                    estimated_cost=bucket_cost,
+                    active_duration_seconds=round(bucket_active, 3),
+                    idle_duration_seconds=round(bucket_idle, 3),
+                    background_work_duration_seconds=round(bucket_background, 3),
+                )
+            )
+
+        active_devices = sum(
+            1
+            for item in duration_device_list
+            if item.active_duration_seconds > 0.0
+            or (item.idle_duration_seconds + item.background_work_duration_seconds) > 0.0
+        )
+        idle_energy_kwh = round(
+            (idle_wattage * total_idle_seconds_all) / 3_600_000.0,
+            4,
+        )
+        average_consumption = (
+            round(total_consumed_kwh_all / len(duration_device_list), 4)
+            if duration_device_list
+            else 0.0
+        )
+        estimated_cost = (
+            round(total_consumed_kwh_all * tariff_per_kwh, 2)
+            if tariff_per_kwh is not None
+            else None
         )
 
         return EnergyAnalyticsResponse(
@@ -474,4 +912,15 @@ class EnergyAnalyticsService:
             total_cost_saved=total_cost_all,
             co2_avoided_kg=total_co2_all,
             labs=labs_analytics_list,
+            total_energy_consumed_kwh=round(total_consumed_kwh_all, 4),
+            estimated_cost=estimated_cost,
+            active_devices=active_devices,
+            average_consumption_kwh_per_device=average_consumption,
+            idle_energy_consumed_kwh=idle_energy_kwh,
+            active_duration_seconds=round(total_active_seconds_all, 3),
+            idle_duration_seconds=round(total_idle_seconds_all, 3),
+            background_work_duration_seconds=round(total_background_seconds_all, 3),
+            granularity=normalized_granularity,
+            series=series_points,
+            devices=duration_device_list,
         )

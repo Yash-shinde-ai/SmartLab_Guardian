@@ -9,12 +9,12 @@ Verifies:
 6. Missing telemetry handling (returns 400, never invents zero measurements).
 7. Stale telemetry handling (returns 400, never silently treats as zero).
 8. Fresh telemetry load-model interpolation.
-9. Estimated versus hardware-measured provenance (MEASURED, is_calibrated=True).
+9. Caller-supplied wattage is never treated as trusted measurement evidence.
 10. Unknown device identifiers return 404.
 11. Malformed requests return 422.
 12. Separation of actual consumption from hypothetical potential savings.
 13. Read-only safety invariant: endpoint cannot trigger or dispatch shutdowns.
-14. Route aliasing (/api/v1/analytics/energy/estimate and /api/v1/energy/estimate).
+14. Device-route aliasing and separate administrator authentication.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -40,15 +40,17 @@ def client():
 def admin_headers():
     with SessionLocal() as db:
         _, token = create_admin_session(db, f"energy-est-super-{uuid4().hex[:6]}", "SUPER_ADMIN", [])
+    device_id = f"PC-ENERGY-{uuid4().hex[:8]}"
     with TestClient(app) as registration_client:
         registration = registration_client.post(
             "/api/v1/devices/register",
             json={
-                "device_id": "PC-ENERGY-TEST",
-                "pc_number": "PC-ENERGY-TEST",
+                "device_id": device_id,
+                "pc_number": device_id,
                 "device_name": "Energy Test PC",
                 "lab_name": "TEST-LAB",
             },
+            headers={"Authorization": f"Bearer {token}"},
         )
     assert registration.status_code == 200
     return {
@@ -119,6 +121,49 @@ def test_cost_unavailable_when_no_tariff_configured(client, admin_headers):
         assert consumption["currency"] is None
 
 
+def test_tariff_environment_defaults_and_request_precedence(client, admin_headers):
+    with patch.dict(
+        os.environ,
+        {"SMARTLAB_TARIFF_PER_KWH": "12.5", "SMARTLAB_TARIFF_CURRENCY": "usd"},
+    ):
+        payload = {"duration_seconds": 3600.0, "power_watts": 100.0}
+        default_response = client.post(
+            "/api/v1/analytics/energy/admin-estimate",
+            json=payload,
+            headers={"Authorization": admin_headers["Authorization"]},
+        )
+        override_response = client.post(
+            "/api/v1/analytics/energy/admin-estimate",
+            json={**payload, "tariff_per_kwh": 8.0, "currency": "eur"},
+            headers={"Authorization": admin_headers["Authorization"]},
+        )
+
+    assert default_response.status_code == 200
+    assert default_response.json()["consumption"]["cost"] == pytest.approx(1.25)
+    assert default_response.json()["consumption"]["currency"] == "USD"
+    assert override_response.status_code == 200
+    assert override_response.json()["consumption"]["cost"] == pytest.approx(0.8)
+    assert override_response.json()["consumption"]["currency"] == "EUR"
+
+
+def test_tariff_configuration_rejects_unreasonable_and_invalid_values(client, admin_headers):
+    headers = {"Authorization": admin_headers["Authorization"]}
+    excessive = client.post(
+        "/api/v1/analytics/energy/admin-estimate",
+        json={"duration_seconds": 3600.0, "power_watts": 100.0, "tariff_per_kwh": 10001.0},
+        headers=headers,
+    )
+    assert excessive.status_code == 422
+
+    with patch.dict(os.environ, {"SMARTLAB_TARIFF_PER_KWH": "not-a-rate"}):
+        invalid_environment = client.post(
+            "/api/v1/analytics/energy/admin-estimate",
+            json={"duration_seconds": 3600.0, "power_watts": 100.0},
+            headers=headers,
+        )
+    assert invalid_environment.status_code == 422
+
+
 def test_negative_values_rejected(client, admin_headers):
     """Test that negative durations, powers, or tariffs are rejected with 422."""
     # Negative duration
@@ -184,6 +229,7 @@ def test_missing_telemetry_for_registered_device(client, admin_headers):
                 "device_name": "No-Telemetry PC",
                 "lab_name": "Lab 1",
             },
+            headers={"Authorization": admin_headers["Authorization"]},
         )
     assert registration.status_code == 200
     device_headers = {"X-Device-Token": registration.json()["device_token"]}
@@ -233,6 +279,7 @@ def test_stale_telemetry_rejected(client, admin_headers):
                 "device_name": "Stale PC",
                 "lab_name": "Lab 1",
             },
+            headers={"Authorization": admin_headers["Authorization"]},
         )
     assert registration.status_code == 200
     headers = {**admin_headers, "X-Device-Token": registration.json()["device_token"]}
@@ -281,6 +328,7 @@ def test_fresh_telemetry_load_model_estimation(client, admin_headers):
                 "device_name": "Fresh PC",
                 "lab_name": "Lab 1",
             },
+            headers={"Authorization": admin_headers["Authorization"]},
         )
     assert registration.status_code == 200
     headers = {**admin_headers, "X-Device-Token": registration.json()["device_token"]}
@@ -307,8 +355,8 @@ def test_fresh_telemetry_load_model_estimation(client, admin_headers):
     assert consumption["is_energy_measured"] is False
 
 
-def test_hardware_measured_provenance(client, admin_headers):
-    """Test that providing measured_power_watts labels the result as MEASURED and calibrated."""
+def test_caller_supplied_measured_watts_remain_an_unverified_estimate(client, admin_headers):
+    """A request field alone cannot establish that its wattage came from a physical meter."""
     payload = {
         "duration_seconds": 3600.0,
         "measured_power_watts": 85.0,
@@ -319,16 +367,90 @@ def test_hardware_measured_provenance(client, admin_headers):
     assert response.status_code == 200
     data = response.json()
 
-    assert data["is_calibrated"] is True
-    assert "Calibrated physical measurement" in data["profile_note"]
+    assert data["is_calibrated"] is False
+    assert "unverified estimate" in data["profile_note"]
 
     consumption = data["consumption"]
-    assert consumption["measurement_type"] == "MEASURED"
-    assert consumption["power_method"] == "HARDWARE_MEASURED"
-    assert consumption["is_calibrated"] is True
-    assert consumption["is_energy_measured"] is True
+    assert consumption["measurement_type"] == "ESTIMATED"
+    assert consumption["power_method"] == "PROFILE_CUSTOM"
+    assert consumption["is_calibrated"] is False
+    assert consumption["is_energy_measured"] is False
     assert consumption["energy_kwh"] == pytest.approx(0.085, abs=1e-6)
     assert consumption["cost"] == pytest.approx(0.68, abs=1e-6)
+    assert data["physically_verified_power_off"] is False
+
+
+def test_admin_estimator_requires_admin_and_enforces_device_lab_scope(client):
+    allowed_lab_id = f"ENERGY-ADMIN-A-{uuid4().hex[:6]}"
+    denied_lab_id = f"ENERGY-ADMIN-B-{uuid4().hex[:6]}"
+    allowed_device_id = f"PC-ENERGY-ADMIN-A-{uuid4().hex[:6]}"
+    denied_device_id = f"PC-ENERGY-ADMIN-B-{uuid4().hex[:6]}"
+
+    with SessionLocal() as db:
+        db.add_all([
+            Lab(lab_id=allowed_lab_id, name=allowed_lab_id, active=True),
+            Lab(lab_id=denied_lab_id, name=denied_lab_id, active=True),
+        ])
+        db.commit()
+        db.add_all([
+            Device(
+                device_id=allowed_device_id,
+                pc_number=allowed_device_id,
+                device_name=allowed_device_id,
+                lab_name=allowed_lab_id,
+                lab_id=allowed_lab_id,
+            ),
+            Device(
+                device_id=denied_device_id,
+                pc_number=denied_device_id,
+                device_name=denied_device_id,
+                lab_name=denied_lab_id,
+                lab_id=denied_lab_id,
+            ),
+        ])
+        db.commit()
+        _, token = create_admin_session(
+            db,
+            f"energy-admin-{uuid4().hex[:6]}",
+            "LAB_ADMIN",
+            [allowed_lab_id],
+        )
+
+    url = "/api/v1/analytics/energy/admin-estimate"
+    payload = {
+        "device_id": allowed_device_id,
+        "duration_seconds": 3600.0,
+        "power_watts": 100.0,
+    }
+    assert client.post(url, json=payload).status_code == 401
+    assert client.post(
+        url,
+        json=payload,
+        headers={"X-Device-Token": "not-an-admin-session"},
+    ).status_code == 401
+    assert client.post(
+        url,
+        json=payload,
+        headers={"Authorization": f"Bearer {token}"},
+    ).status_code == 200
+    assert client.post(
+        url,
+        json={**payload, "device_id": denied_device_id},
+        headers={"Authorization": f"Bearer {token}"},
+    ).status_code == 403
+
+
+@pytest.mark.parametrize("path", ["/api/v1/analytics/energy/estimate", "/api/v1/energy/estimate"])
+def test_device_estimator_routes_require_a_valid_device_token(client, admin_headers, path):
+    payload = {"duration_seconds": 3600.0, "power_watts": 100.0}
+    assert client.post(path, json=payload).status_code == 401
+    assert client.post(path, json=payload, headers={"X-Device-Token": "invalid"}).status_code == 401
+    response = client.post(
+        path,
+        json=payload,
+        headers={"X-Device-Token": admin_headers["X-Device-Token"]},
+    )
+    assert response.status_code == 200
 
 
 def test_unknown_device_identifier_returns_403_for_token_mismatch(client, admin_headers):

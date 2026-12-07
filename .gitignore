@@ -65,3 +65,13 @@ quarantine/
 .env
 .env.*
 !.env.example
+
+
+# Backups and database dumps
+backups/
+*.dump
+
+# Audit and temporary appdata directories
+.audit-localappdata
+.audit-localappdata-dashboard
+

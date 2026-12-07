@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Bell,
   Calendar,
@@ -21,7 +21,7 @@ import {
   User,
   Zap,
 } from 'lucide-react';
-import { ApiClient } from '../services/api';
+import { ADMIN_SESSION_EXPIRED_EVENT, ApiClient } from '../services/api';
 
 const navItems = [
   { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} /> },
@@ -45,19 +45,61 @@ export default function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [clock, setClock] = useState(new Date());
   const [signingOut, setSigningOut] = useState(false);
+  const [logoutError, setLogoutError] = useState('');
+  const logoutInFlight = useRef(false);
   const location = useLocation();
+  const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
   const currentNav = navItems.find((item) => location.pathname.startsWith(item.path))?.name || 'Dashboard';
   const storedRole = typeof localStorage !== 'undefined' ? (localStorage.getItem('role') || 'Administrator') : 'Administrator';
 
   const handleLogout = async () => {
-    if (signingOut) return;
+    if (logoutInFlight.current) return;
+    logoutInFlight.current = true;
     setSigningOut(true);
-    await ApiClient.logout();
+    setLogoutError('');
+
+    try {
+      const result = await ApiClient.logout();
+      window.alert(
+        result === 'logged-out'
+          ? 'Signed out successfully.'
+          : 'Your session had already expired.',
+      );
+      navigate('/login', { replace: true });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Unexpected logout failure.';
+      setLogoutError(
+        `${detail} Your browser session remains active. Retry, or clear this browser session anyway. ` +
+          'The server session may remain valid until it expires.',
+      );
+      setSigningOut(false);
+      logoutInFlight.current = false;
+    }
+  };
+
+  const handleClearBrowserSession = () => {
+    ApiClient.clearSession();
+    window.alert('This browser session was cleared. The server session may remain valid until it expires.');
+    navigate('/login', { replace: true });
   };
 
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000);
     return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    navigateRef.current = navigate;
+  }, [navigate]);
+
+  useEffect(() => {
+    const handleSessionExpired = () => navigateRef.current('/login', { replace: true });
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, handleSessionExpired);
+    if (!ApiClient.hasValidSession()) {
+      navigateRef.current('/login', { replace: true });
+    }
+    return () => window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, handleSessionExpired);
   }, []);
 
   const timeString = clock.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -145,6 +187,31 @@ export default function DashboardLayout() {
             </button>
           </div>
         </header>
+
+        {logoutError && (
+          <div
+            className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-100"
+            role="alert"
+          >
+            <span>{logoutError}</span>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="rounded-lg border border-rose-300/30 px-3 py-1.5 font-medium hover:bg-rose-500/15"
+                onClick={() => void handleLogout()}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                className="rounded-lg border border-amber-300/30 px-3 py-1.5 font-medium text-amber-100 hover:bg-amber-500/15"
+                onClick={handleClearBrowserSession}
+              >
+                Clear this browser session anyway
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="content-shell">
           <div className="content-inner">

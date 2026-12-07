@@ -1,4 +1,4 @@
-import type { DeviceTelemetry, DeviceActivity } from './models';
+import type { Alert, DeviceTelemetry, DeviceActivity, WorkstationEnrollment } from './models';
 
 export type ConnectionState = 'LIVE' | 'CONNECTING' | 'RECONNECTING' | 'OFFLINE';
 
@@ -30,8 +30,24 @@ export interface DeviceOnlineData {
   last_seen_at?: string | null;
 }
 
+export interface WorkstationEnrollmentUpdatedData extends WorkstationEnrollment {
+  enrolled?: boolean;
+}
+
+export type AlertEventData = Alert;
+
 export interface WSEvent<T = any> {
-  type: 'telemetry.updated' | 'activity.updated' | 'state.changed' | 'device.online' | 'device.offline' | 'status.snapshot' | string;
+  type:
+  | 'telemetry.updated'
+  | 'activity.updated'
+  | 'state.changed'
+  | 'device.online'
+  | 'device.offline'
+  | 'status.snapshot'
+  | 'workstation.enrollment_updated'
+  | 'alert.created'
+  | 'alert.updated'
+  | string;
   timestamp: string;
   device_id?: string;
   lab_id?: string;

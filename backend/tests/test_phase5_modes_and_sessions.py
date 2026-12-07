@@ -173,6 +173,55 @@ def test_pending_access_attempt_does_not_grant_privileges():
         assert evt.admin_id is None
 
 
+def test_expired_pending_access_attempt_cannot_complete_admin_login(monkeypatch):
+    monkeypatch.setenv("SMARTLAB_ACCESS_ATTEMPT_TTL_SECONDS", "300")
+    event_id = str(uuid.uuid4())
+    created = send_request("POST", "/api/v1/admin/access-attempt", json={
+        "event_id": event_id, "device_id": "PC-X-01",
+    })
+    assert created.status_code == 200
+
+    with SessionLocal() as db:
+        event = db.get(AdminAccessEvent, event_id)
+        event.attempted_at = datetime.now(timezone.utc) - timedelta(seconds=301)
+        db.commit()
+
+    response = send_request("POST", "/api/v1/auth/admin/login", json={
+        "event_id": event_id,
+        "device_id": "PC-X-01",
+        "username": "p5-super",
+        "password": "SuperSecretPass123!",
+    })
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Access event has expired"
+    with SessionLocal() as db:
+        event = db.get(AdminAccessEvent, event_id)
+        assert event.status == "EXPIRED"
+
+
+def test_expired_pending_access_attempt_cancel_transitions_to_expired(monkeypatch):
+    monkeypatch.setenv("SMARTLAB_ACCESS_ATTEMPT_TTL_SECONDS", "300")
+    event_id = str(uuid.uuid4())
+    created = send_request("POST", "/api/v1/admin/access-attempt", json={
+        "event_id": event_id, "device_id": "PC-X-01",
+    })
+    assert created.status_code == 200
+
+    with SessionLocal() as db:
+        event = db.get(AdminAccessEvent, event_id)
+        event.attempted_at = datetime.now(timezone.utc) - timedelta(seconds=301)
+        db.commit()
+
+    response = send_request("POST", f"/api/v1/admin/access-attempt/{event_id}/cancel")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Access event has expired"
+    with SessionLocal() as db:
+        event = db.get(AdminAccessEvent, event_id)
+        assert event.status == "EXPIRED"
+
+
 # ---------------------------------------------------------------------------
 # Task 4: Session Expiry, Brute Force & Failure Handling
 # ---------------------------------------------------------------------------
@@ -255,6 +304,159 @@ def test_expired_session_token_is_rejected():
     with SessionLocal() as db:
         sess = db.get(AdminSession, session_id)
         assert sess.status == "EXPIRED"
+
+
+def test_role_downgrade_revokes_existing_rest_and_device_auth_sessions():
+    """Downgrading an account revokes existing sessions so stale elevated privileges fail on all REST/WS endpoints."""
+    from starlette.testclient import TestClient
+
+    username = f"p5-downgrade-{uuid.uuid4().hex[:8]}"
+    password = "DowngradeTestPass123!"
+    with SessionLocal() as db:
+        AuthService().create_account(db, username, password, "SUPER_ADMIN")
+        db.commit()
+
+    def _login_session() -> tuple[str, str]:
+        event_id = str(uuid.uuid4())
+        assert send_request("POST", "/api/v1/admin/access-attempt", json={
+            "event_id": event_id, "device_id": "WEB_DASHBOARD",
+        }).status_code == 200
+        res = send_request("POST", "/api/v1/auth/admin/login", json={
+            "event_id": event_id,
+            "device_id": "WEB_DASHBOARD",
+            "username": username,
+            "password": password,
+        })
+        assert res.status_code == 200
+        body = res.json()
+        return body["admin_session_id"], body["access_token"]
+
+    old_session_id, old_token = _login_session()
+    old_headers = {"Authorization": f"Bearer {old_token}"}
+    assert send_request("GET", "/api/v1/admin/super-admin-check", headers=old_headers).status_code == 200
+
+    # Downgrade SUPER_ADMIN -> FACULTY while session is still active and unexpired
+    with SessionLocal() as db:
+        account = db.query(AdminAccount).filter_by(username=username).one()
+        account.role = "FACULTY"
+        db.commit()
+
+    # Old SUPER_ADMIN session must be rejected across require_super_admin, require_roles, require_session,
+    # and resolve_optional_admin_session (/devices/register), and marked REVOKED in DB.
+    assert send_request("GET", "/api/v1/admin/super-admin-check", headers=old_headers).status_code == 401
+    with SessionLocal() as db:
+        old_sess = db.get(AdminSession, old_session_id)
+        assert old_sess.status == "REVOKED"
+        assert old_sess.ended_at is not None
+
+    assert send_request("GET", "/api/v1/dashboard/stats", headers=old_headers).status_code == 401
+    assert send_request("GET", "/api/v1/devices/PC-X-01", headers=old_headers).status_code == 401
+    assert send_request("POST", "/api/v1/policies", headers=old_headers, json={
+        "lab_id": "LAB-X",
+        "policy_name": "Stale Role Policy",
+        "effective_from": datetime.now(timezone.utc).isoformat(),
+        "idle_threshold_seconds": 1800,
+    }).status_code == 401
+    assert send_request("POST", "/api/v1/devices/register", headers=old_headers, json={
+        "device_id": f"PC-DOWNGRADE-{uuid.uuid4().hex[:6]}",
+        "pc_number": "PC-DG",
+        "device_name": "PC DG",
+        "lab_name": "LAB-X",
+    }).status_code == 401
+
+    # Consistency: WebSocket also rejects the stale-role session
+    ws_client = TestClient(app)
+    with pytest.raises(Exception):
+        with ws_client.websocket_connect("/api/v1/ws", subprotocols=[f"bearer.{old_token}"]) as ws:
+            ws.receive_text()
+
+    # Re-authenticating yields a FACULTY-scoped session: admin/super routes return 403, unassigned lab returns 403
+    new_session_id, new_token = _login_session()
+    new_headers = {"Authorization": f"Bearer {new_token}"}
+    assert send_request("GET", "/api/v1/admin/super-admin-check", headers=new_headers).status_code == 403
+    assert send_request("POST", "/api/v1/policies", headers=new_headers, json={
+        "lab_id": "LAB-X",
+        "policy_name": "Faculty Forbidden Policy",
+        "effective_from": datetime.now(timezone.utc).isoformat(),
+        "idle_threshold_seconds": 1800,
+    }).status_code == 403
+    assert send_request("GET", "/api/v1/devices/PC-Y-01", headers=new_headers).status_code == 403
+    assert send_request("GET", "/api/v1/dashboard/stats", headers=new_headers).status_code == 200
+
+    # Downgrading an existing session inside resolve_optional_admin_session directly also revokes it
+    with SessionLocal() as db:
+        account = db.query(AdminAccount).filter_by(username=username).one()
+        account.role = "STUDENT"
+        db.commit()
+
+    assert send_request("POST", "/api/v1/devices/register", headers=new_headers, json={
+        "device_id": f"PC-DOWNGRADE2-{uuid.uuid4().hex[:6]}",
+        "pc_number": "PC-DG2",
+        "device_name": "PC DG2",
+        "lab_name": "LAB-X",
+    }).status_code == 401
+    with SessionLocal() as db:
+        sess2 = db.get(AdminSession, new_session_id)
+        assert sess2.status == "REVOKED"
+
+
+def test_disabled_or_deleted_account_revokes_existing_session():
+    """Disabling or deleting an account revokes active sessions and blocks subsequent REST access."""
+    from backend.app.api.auth import require_lab_access
+    from fastapi import HTTPException
+
+    username = f"p5-disable-{uuid.uuid4().hex[:8]}"
+    password = "DisableTestPass123!"
+    with SessionLocal() as db:
+        account = AuthService().create_account(db, username, password, "LAB_ADMIN")
+        account_id = account.admin_id
+        db.commit()
+
+    event_id = str(uuid.uuid4())
+    assert send_request("POST", "/api/v1/admin/access-attempt", json={
+        "event_id": event_id, "device_id": "WEB_DASHBOARD",
+    }).status_code == 200
+    login_res = send_request("POST", "/api/v1/auth/admin/login", json={
+        "event_id": event_id, "device_id": "WEB_DASHBOARD",
+        "username": username, "password": password,
+    })
+    assert login_res.status_code == 200
+    sess_id = login_res.json()["admin_session_id"]
+    token = login_res.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Disable account -> session revoked with 401
+    with SessionLocal() as db:
+        acc = db.get(AdminAccount, account_id)
+        acc.enabled = False
+        db.commit()
+
+    assert send_request("GET", "/api/v1/dashboard/stats", headers=headers).status_code == 401
+    with SessionLocal() as db:
+        sess = db.get(AdminSession, sess_id)
+        assert sess.status == "REVOKED"
+        # Direct require_lab_access call with revoked session must also fail closed with 401
+        with pytest.raises(HTTPException) as exc_info:
+            require_lab_access(sess, "LAB-X", db)
+        assert exc_info.value.status_code == 401
+
+    # Deleted account scenario on a fresh session -> also revokes with 401
+    del_user = f"p5-del-{uuid.uuid4().hex[:8]}"
+    with SessionLocal() as db:
+        acc2 = AuthService().create_account(db, del_user, password, "SUPER_ADMIN")
+        sess2, tok2 = AuthService().create_session(db, acc2, "WEB_DASHBOARD")
+        sess2_id = sess2.admin_session_id
+        acc2_id = acc2.admin_id
+        db.commit()
+    with SessionLocal() as db:
+        from sqlalchemy import text
+
+        db.execute(text("PRAGMA foreign_keys=OFF"))
+        db.execute(text("DELETE FROM admin_accounts WHERE admin_id = :aid"), {"aid": acc2_id})
+        db.commit()
+    assert send_request("GET", "/api/v1/admin/super-admin-check", headers={"Authorization": f"Bearer {tok2}"}).status_code == 401
+    with SessionLocal() as db:
+        assert db.get(AdminSession, sess2_id).status == "REVOKED"
 
 
 # ---------------------------------------------------------------------------

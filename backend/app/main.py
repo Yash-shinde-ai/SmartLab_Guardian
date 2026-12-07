@@ -1,7 +1,5 @@
 from datetime import datetime, timezone
 import math
-import hashlib
-import secrets
 from threading import Lock
 from time import monotonic
 
@@ -27,6 +25,7 @@ from .models.models import (
     MonitoringPolicy,
     PCTelemetry,
     WorkstationOverride,
+    WorkstationEnrollment,
     WorkstationStateHistory,
 )
 import os
@@ -35,6 +34,7 @@ from .services.intelligence import (
     get_latest_activity,
     is_activity_fresh,
     persist_evaluation,
+    select_active_monitoring_policy,
     select_latest_fresh_activity,
 )
 from .schemas.device_sessions import DeviceSessionCreate, DeviceSessionEnd
@@ -54,13 +54,17 @@ from .schemas.schemas import (
     TelemetryCreate,
 )
 from .services.device_auth import (
-    authenticate_device_token,
+    device_auth_logger,
+    issue_token_for_device,
+    record_device_auth_audit,
     require_device,
     require_device_for_id,
+    validate_device_identity_allowed,
 )
 from .api.monitoring import router as monitoring_router
 from .api.maintenance import router as maintenance_router
 from .api.auth import require_lab_access, require_roles, require_session, router as auth_router
+from .api.device_tokens import authorize_device_registration, router as device_tokens_router
 from .api.decision import router as decision_router
 from .api.shutdown import router as shutdown_router
 from .api.ws import router as ws_router
@@ -68,6 +72,7 @@ from .api.assistant import router as assistant_router
 from .api.analytics import router as analytics_router
 from .api.presence_diagnostics import router as presence_diagnostics_router
 from .api.alerts import router as alerts_router
+from .api.workstation_enrollment import router as workstation_enrollment_router
 from .services.energy_analytics import EnergyAnalyticsService
 from .services.connection_manager import manager
 import logging
@@ -85,7 +90,7 @@ app.add_middleware(
     allow_origins=list(ALLOWED_ORIGINS),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Device-Token"],
+    allow_headers=["Authorization", "Content-Type", "X-Device-Token", "X-Enrollment-Key"],
 )
 
 
@@ -109,6 +114,8 @@ app.include_router(assistant_router)
 app.include_router(analytics_router)
 app.include_router(presence_diagnostics_router)
 app.include_router(alerts_router)
+app.include_router(device_tokens_router)
+app.include_router(workstation_enrollment_router)
 
 
 def get_db():
@@ -138,7 +145,10 @@ def list_labs(
     now_utc = datetime.now(timezone.utc)
     labs: list[dict[str, object]] = []
     for lab in query.order_by(Lab.name).offset(offset).limit(limit).all():
-        devices = db.query(Device).filter(Device.lab_id == lab.lab_id).all()
+        devices = db.query(Device).filter(
+            Device.lab_id == lab.lab_id,
+            Device.decommissioned_at.is_(None),
+        ).all()
         labs.append({
             "lab_id": lab.lab_id,
             "name": lab.name,
@@ -153,27 +163,81 @@ def list_labs(
 async def register_device(
     payload: DeviceRegister,
     x_device_token: str | None = Header(default=None, alias="X-Device-Token"),
-    db: Session = Depends(get_db),
+    x_enrollment_key: str | None = Header(default=None, alias="X-Enrollment-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(_core_get_db),
 ) -> dict[str, object]:
-    lab = db.get(Lab, payload.lab_name) or db.query(Lab).filter_by(name=payload.lab_name).first()
-    if lab is None:
-        lab = Lab(lab_id=payload.lab_name, name=payload.lab_name)
-        db.add(lab)
-        db.flush()
+    validate_device_identity_allowed(payload.device_id)
     device = db.get(Device, payload.device_id)
+    if device is not None and device.decommissioned_at is not None:
+        raise HTTPException(status_code=410, detail="Workstation has been decommissioned")
+    existing_lab = db.get(Lab, payload.lab_name) or db.query(Lab).filter_by(name=payload.lab_name).first()
+    admin_session = authorize_device_registration(
+        db,
+        device,
+        payload.device_id,
+        existing_lab,
+        x_device_token=x_device_token,
+        x_enrollment_key=x_enrollment_key,
+        authorization=authorization,
+    )
+
+    enrollment = db.get(WorkstationEnrollment, payload.device_id)
+    if enrollment is not None and device is not None and device.device_token_hash is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Use the administrator-issued workstation enrollment code",
+        )
+
+    raw_device_token: str | None = None
+    token_issued = False
+
+    lab = existing_lab
+    if lab is None:
+        if device is not None and enrollment is not None and x_device_token is not None:
+            lab = db.get(Lab, device.lab_id) if device.lab_id is not None else None
+            if lab is None:
+                raise HTTPException(status_code=409, detail="Workstation laboratory is unavailable")
+        else:
+            lab = Lab(lab_id=payload.lab_name, name=payload.lab_name)
+            db.add(lab)
+            db.flush()
+
     if device is None:
-        device = Device(**payload.model_dump(), lab_id=lab.lab_id)
+        device = Device(**payload.model_dump(), hostname=payload.device_name, lab_id=lab.lab_id)
         db.add(device)
-    else:
-        if device.device_token_hash is not None:
-            authenticate_device_token(x_device_token, db, payload.device_id)
+    elif enrollment is None or x_device_token is None:
         for key, value in payload.model_dump().items():
             setattr(device, key, value)
+        device.hostname = payload.device_name
         device.lab_id = lab.lab_id
+    elif device.hostname is None:
+        device.hostname = payload.device_name
+    # Prevent an authenticated Agent from overwriting dashboard-managed workstation metadata.
 
-    raw_device_token = secrets.token_urlsafe(32)
-    device.device_token_hash = hashlib.sha256(raw_device_token.encode("utf-8")).hexdigest()
-    device.device_token_created_at = datetime.now(timezone.utc)
+    if device.device_token_hash is None:
+        raw_device_token, _ = issue_token_for_device(device)
+        token_issued = True
+        if admin_session is not None:
+            record_device_auth_audit(
+                db,
+                admin_session.admin_id,
+                "DEVICE_ENROLLMENT",
+                device.device_id,
+                lab.lab_id,
+                "ALLOWED",
+            )
+        device_auth_logger.info(
+            "Device enrolled with token hash prefix %s",
+            (device.device_token_hash or "")[:8],
+            extra={
+                "device_id": device.device_id,
+                "lab_id": lab.lab_id,
+                "auth_method": "admin_session" if admin_session is not None else "enrollment_key",
+                "token_hash_prefix": (device.device_token_hash or "")[:8],
+            },
+        )
+
     device.last_seen_at = datetime.now(timezone.utc)
     commit_with_rollback(db)
     db.refresh(device)
@@ -189,6 +253,8 @@ async def register_device(
             "device_id": device.device_id,
             "pc_number": device.pc_number,
             "device_name": device.device_name,
+            "hostname": device.hostname,
+            "details": device.details,
             "lab_name": device.lab_name,
             "lab_id": device.lab_id,
             "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
@@ -201,10 +267,13 @@ async def register_device(
         "device_id": device.device_id,
         "pc_number": device.pc_number,
         "device_name": device.device_name,
+        "hostname": device.hostname,
+        "details": device.details,
         "lab_name": device.lab_name,
         "lab_id": device.lab_id,
         "last_seen_at": device.last_seen_at,
         "device_token": raw_device_token,
+        "token_issued": token_issued,
     }
 
 
@@ -481,10 +550,7 @@ def evaluate_device_intelligence(db: Session, device: Device, telemetry=None, ac
         activity = select_latest_fresh_activity(db, device.device_id, now_utc) or get_latest_activity(db, device.device_id)
     application = db.query(ApplicationUsage).filter_by(device_id=device.device_id).order_by(ApplicationUsage.started_at.desc()).first()
     override = db.query(WorkstationOverride).filter_by(device_id=device.device_id, status="ACTIVE").first()
-    policy = db.query(MonitoringPolicy).filter(
-        (MonitoringPolicy.lab_id == device.lab_id) | (MonitoringPolicy.lab_id.is_(None)),
-        MonitoringPolicy.enabled.is_(True)
-    ).order_by(MonitoringPolicy.version.desc()).first()
+    policy = select_active_monitoring_policy(db, device, now_utc)
     schedule = db.query(LabSchedule).filter_by(lab_id=device.lab_id, enabled=True).first() if device.lab_id else None
 
     return intelligence_engine.evaluate(
@@ -507,10 +573,17 @@ def list_devices(
     session=Depends(require_session),
 ) -> list[dict[str, object]]:
     if session.role == "SUPER_ADMIN":
-        devices = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD").order_by(Device.pc_number).offset(offset).limit(limit).all()
+        devices = db.query(Device).filter(
+            Device.device_id != "WEB_DASHBOARD",
+            Device.decommissioned_at.is_(None),
+        ).order_by(Device.pc_number).offset(offset).limit(limit).all()
     elif session.role in {"LAB_ADMIN", "FACULTY"}:
         lab_ids = select(AdminLabAssignment.lab_id).where(AdminLabAssignment.admin_id == session.admin_id, AdminLabAssignment.active.is_(True))
-        devices = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD", Device.lab_id.in_(lab_ids)).order_by(Device.pc_number).offset(offset).limit(limit).all()
+        devices = db.query(Device).filter(
+            Device.device_id != "WEB_DASHBOARD",
+            Device.decommissioned_at.is_(None),
+            Device.lab_id.in_(lab_ids),
+        ).order_by(Device.pc_number).offset(offset).limit(limit).all()
     else:
         raise HTTPException(status_code=403, detail="Insufficient role")
 
@@ -731,7 +804,7 @@ def receive_application_session(
 @app.get("/api/v1/devices/{device_id}", response_model=DeviceResponse)
 def get_device(device_id: str, db: Session = Depends(get_db), session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))) -> Device:
     device = db.get(Device, device_id)
-    if device is None:
+    if device is None or device.decommissioned_at is not None:
         raise HTTPException(status_code=404, detail="Device not found")
     require_lab_access(session, device.lab_id or device.lab_name, db, "DEVICE", device_id)
     return device
@@ -748,7 +821,10 @@ def get_dashboard_stats(
         accessible_labs = lab_query.all()
         accessible_lab_ids = [l.lab_id for l in accessible_labs]
         total_labs = len(accessible_lab_ids)
-        device_query = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD")
+        device_query = db.query(Device).filter(
+            Device.device_id != "WEB_DASHBOARD",
+            Device.decommissioned_at.is_(None),
+        )
     elif session.role in {"LAB_ADMIN", "FACULTY"}:
         assigned_lab_ids_select = select(AdminLabAssignment.lab_id).where(
             AdminLabAssignment.admin_id == session.admin_id,
@@ -764,6 +840,7 @@ def get_dashboard_stats(
         accessible_lab_names = [l.name for l in accessible_labs]
         device_query = db.query(Device).filter(
             Device.device_id != "WEB_DASHBOARD",
+            Device.decommissioned_at.is_(None),
             (Device.lab_id.in_(accessible_lab_ids)) | (Device.lab_name.in_(accessible_lab_names)),
         )
     else:

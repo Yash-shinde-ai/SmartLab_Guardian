@@ -27,6 +27,7 @@ from backend.app.models.models import (
     DecisionEvent,
     Device,
     DeviceSession,
+    Lab,
     PCTelemetry,
     WorkstationStateHistory,
 )
@@ -1030,7 +1031,15 @@ def test_offline_device_consistent_across_rest_and_websocket_despite_recent_hist
     from starlette.testclient import TestClient
 
     device_id = "PC-01"
-    lab_id = "LAB-CONSISTENCY"
+    with SessionLocal() as db:
+        existing_device = db.get(Device, device_id)
+        if existing_device is not None:
+            lab_id = existing_device.lab_id
+            if lab_id is None:
+                existing_lab = db.query(Lab).filter_by(name=existing_device.lab_name).first()
+                lab_id = existing_lab.lab_id if existing_lab is not None else existing_device.lab_name
+        else:
+            lab_id = "LAB-CONSISTENCY"
     _register_device(device_id, lab_name=lab_id)
     headers = _super_headers(device_id)
     token = headers["Authorization"].split(" ", 1)[1]
@@ -1208,7 +1217,7 @@ def test_workstation_state_history_is_fresh_false_protected_across_reload_and_re
 
 
 def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
-    """Verify full Alembic upgrade (7a4f3b2c1d90 -> c8f1a4d9e2b3), idempotency, >2GB BIGINT inserts,
+    """Verify full Alembic upgrade (7a4f3b2c1d90 -> head b7e34a9c1d20), idempotency, >2GB BIGINT inserts,
     durable is_fresh=False persistence, historical row preservation, and downgrade on a disposable PostgreSQL DB.
     Never modifies the production database.
     """
@@ -1398,6 +1407,14 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
             assert "device_token_hash" in device_cols
             assert "device_token_created_at" in device_cols
 
+        command.upgrade(alembic_cfg, "head")
+        with disp_engine.begin() as conn:
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "b7e34a9c1d20"
+            insp_head = inspect(conn)
+            assert "workstation_enrollments" in insp_head.get_table_names()
+            head_device_cols = {col["name"] for col in insp_head.get_columns("devices")}
+            assert {"hostname", "details", "decommissioned_at"}.issubset(head_device_cols)
+
         # 3. Verify idempotency ONLY on c8f1a4d9e2b3 (which explicitly supports it)
         import importlib
         mig_mod = importlib.import_module("backend.alembic.versions.c8f1a4d9e2b3_add_workstation_state_history_is_fresh")
@@ -1539,7 +1556,8 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
         finally:
             s2.close()
 
-        # 5. Verify BIGINT downgrade rejects >2GB values cleanly, then succeeds back to 7a4f3b2c1d90 once >2GB row removed
+        # 5. Verify full downgrade from head -> b4e2c8a1f3d7, verify BIGINT downgrade rejects >2GB values cleanly,
+        #    then succeed back to 7a4f3b2c1d90 once >2GB row removed
         command.downgrade(alembic_cfg, "b4e2c8a1f3d7")
         with pytest.raises(Exception):
             command.downgrade(alembic_cfg, "9c2d1e4f5a6b")
@@ -1695,6 +1713,7 @@ def test_process_restart_persists_is_fresh_false_and_excludes_from_live_queries(
             os.environ["SMARTLAB_DATABASE_URL"] = prev_url
 
     proc1_script = """
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from fastapi.testclient import TestClient
@@ -1708,6 +1727,7 @@ with TestClient(app) as client:
     restart_registration = client.post(
         "/api/v1/devices/register",
         json={"device_id": "PC-RESTART", "pc_number": "PC-RESTART", "device_name": "PC-RESTART", "lab_name": "RESTART-LAB"},
+        headers={"X-Enrollment-Key": os.environ["SMARTLAB_DEVICE_ENROLLMENT_KEY"]},
     )
     assert restart_registration.status_code == 200
     restart_token = restart_registration.json()["device_token"]
@@ -1715,6 +1735,7 @@ with TestClient(app) as client:
     offline_registration = client.post(
         "/api/v1/devices/register",
         json={"device_id": "PC-OFFLINE-APP", "pc_number": "PC-OFFLINE-APP", "device_name": "PC-OFFLINE-APP", "lab_name": "RESTART-LAB"},
+        headers={"X-Enrollment-Key": os.environ["SMARTLAB_DEVICE_ENROLLMENT_KEY"]},
     )
     assert offline_registration.status_code == 200
     offline_token = offline_registration.json()["device_token"]

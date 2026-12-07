@@ -10,7 +10,7 @@ Tests:
 - Web activity adapter captures only browser process, not full URL or page content.
 - File monitor captures only metadata, not file contents.
 - AgentConfig strictly rejects typed_content_enabled=True.
-- IPC server enforces rate limiting and strips injected trust claims.
+- IPC server rejects native administrator credentials and strips injected trust claims.
 """
 
 from __future__ import annotations
@@ -219,35 +219,9 @@ def test_ipc_server_strips_injected_admin_claims():
     assert resp["data"]["mode_state"] == "USER"
 
 
-def test_ipc_login_requires_preregistered_event_id():
-    """SUBMIT_ADMIN_LOGIN fails if the event_id was not explicitly registered."""
-    server = IPCServer({
-        IPCCommand.SUBMIT_ADMIN_LOGIN: lambda _r: {"mode_state": "ADMIN_ACTIVE"},
-    })
-    req = '{"cmd": "SUBMIT_ADMIN_LOGIN", "event_id": "fake-evt-999", "username": "admin", "password": "pw"}'
-    resp = server._process(req, conn_id=102)
+def test_ipc_native_admin_login_command_is_disabled():
+    """Native credentials must use the browser flow, never the IPC boundary."""
+    server = IPCServer({})
+    resp = server._process('{"cmd": "SUBMIT_ADMIN_LOGIN"}', conn_id=102)
     assert resp["ok"] is False
-    assert resp["error"] == str(IPCError.NO_PENDING_ATTEMPT)
-
-
-def test_ipc_login_rate_limiting():
-    """More than 5 login attempts per connection in 60s triggers RATE_LIMITED."""
-    server = IPCServer({
-        IPCCommand.SUBMIT_ADMIN_LOGIN: lambda _r: {"mode_state": "ADMIN_ACTIVE"},
-    })
-    conn_id = 999
-    # Register 6 valid event IDs
-    for i in range(6):
-        server.register_pending_event(f"evt-{i}")
-
-    responses = []
-    for i in range(6):
-        raw = f'{{"cmd": "SUBMIT_ADMIN_LOGIN", "event_id": "evt-{i}", "username": "admin", "password": "pw"}}'
-        responses.append(server._process(raw, conn_id=conn_id))
-
-    # First 5 succeed (or reach handler)
-    for resp in responses[:5]:
-        assert resp["ok"] is True
-    # 6th attempt is rate-limited
-    assert responses[5]["ok"] is False
-    assert responses[5]["error"] == str(IPCError.RATE_LIMITED)
+    assert resp["error"] == str(IPCError.INVALID_COMMAND)

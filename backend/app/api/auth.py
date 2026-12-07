@@ -56,15 +56,11 @@ def get_db():
 def require_session(authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> AdminSession:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Authentication required")
-    session = auth_service.get_session(db, authorization[7:])
-    if session is None:
+    token = authorization[7:].strip()
+    if not token:
         raise HTTPException(status_code=401, detail="Authentication required")
-    account = db.get(AdminAccount, session.admin_id)
-    if account is None or not account.enabled:
-        if session.status == "ACTIVE":
-            session.status = "REVOKED"
-            session.ended_at = datetime.now(timezone.utc)
-            db.commit()
+    session = auth_service.get_session(db, token)
+    if session is None or auth_service.validate_session_account(db, session) is None:
         raise HTTPException(status_code=401, detail="Authentication required")
     return session
 
@@ -84,12 +80,12 @@ def require_super_admin(session: AdminSession = Depends(require_session)) -> Adm
 
 
 def require_lab_access(session: AdminSession, lab_id: str, db: Session, resource_type: str = "LAB", resource_id: str | None = None) -> AdminSession:
-    account = db.get(AdminAccount, session.admin_id)
-    if account is None or not account.enabled:
+    account = auth_service.validate_session_account(db, session)
+    if account is None:
         raise HTTPException(status_code=401, detail="Authentication required")
-    if session.role == "SUPER_ADMIN":
+    if account.role == "SUPER_ADMIN":
         return session
-    if session.role not in {"LAB_ADMIN", "FACULTY"}:
+    if account.role not in {"LAB_ADMIN", "FACULTY"}:
         raise HTTPException(status_code=403, detail="Insufficient role")
     resolved_lab = db.get(Lab, lab_id) or db.query(Lab).filter_by(name=lab_id).first()
     resolved_lab_id = resolved_lab.lab_id if resolved_lab is not None else lab_id
@@ -108,7 +104,7 @@ def require_lab_access(session: AdminSession, lab_id: str, db: Session, resource
 
 def device_or_404(db: Session, device_id: str) -> Device:
     device = db.get(Device, device_id)
-    if device is None:
+    if device is None or device.decommissioned_at is not None:
         raise HTTPException(status_code=404, detail="Device not found")
     return device
 
@@ -269,10 +265,17 @@ async def admin_login(
             from ..schemas.alerts import AlertResponse
 
             device = db.get(Device, event.device_id) if event.device_id else None
+            resolved_lab_id = device.lab_id if device else None
+            resolved_lab_name = device.lab_name if device else event.lab_name
+            if device is not None and resolved_lab_id is None and device.lab_name:
+                resolved_lab = db.get(Lab, device.lab_name) or db.query(Lab).filter_by(name=device.lab_name).first()
+                if resolved_lab is not None:
+                    resolved_lab_id = resolved_lab.lab_id
+                    resolved_lab_name = resolved_lab.name
             sec_alert = Alert(
                 alert_id=str(uuid.uuid4()),
                 device_id=event.device_id,
-                lab_id=device.lab_id if device else None,
+                lab_id=resolved_lab_id,
                 title="Unauthorized Access Attempt",
                 description=f"Unauthorized administrator login attempt with username '{payload.username}' on workstation {event.pc_number or requested_identity}.",
                 severity="CRITICAL",
@@ -291,7 +294,7 @@ async def admin_login(
                 device_id=sec_alert.device_id,
                 pc_number=device.pc_number if device else event.pc_number,
                 lab_id=sec_alert.lab_id,
-                lab_name=device.lab_name if device else event.lab_name,
+                lab_name=resolved_lab_name,
                 title=sec_alert.title,
                 description=sec_alert.description,
                 severity=sec_alert.severity,

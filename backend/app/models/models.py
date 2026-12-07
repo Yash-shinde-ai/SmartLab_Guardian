@@ -1,7 +1,7 @@
 from datetime import date, datetime, time
 
 from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Time, UniqueConstraint, func, true
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..core.database import Base
 
@@ -14,6 +14,7 @@ class Lab(Base):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    workstation_enrollments: Mapped[list["WorkstationEnrollment"]] = relationship(back_populates="lab")
 
 
 class Device(Base):
@@ -21,11 +22,18 @@ class Device(Base):
     device_id: Mapped[str] = mapped_column(String(100), primary_key=True)
     pc_number: Mapped[str] = mapped_column(String(100), nullable=False)
     device_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    hostname: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    details: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     lab_name: Mapped[str] = mapped_column(String(255), nullable=False)
     lab_id: Mapped[str | None] = mapped_column(ForeignKey("labs.lab_id"), index=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    device_token_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
-    device_token_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    device_token_hash: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, nullable=True)
+    device_token_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decommissioned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    workstation_enrollment: Mapped["WorkstationEnrollment | None"] = relationship(
+        back_populates="device",
+        uselist=False,
+    )
 
 
 class DeviceSession(Base):
@@ -115,6 +123,28 @@ class AdminAccount(Base):
     password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
     role: Mapped[str] = mapped_column(String(30), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_workstation_enrollments: Mapped[list["WorkstationEnrollment"]] = relationship(back_populates="creator")
+
+
+class WorkstationEnrollment(Base):
+    __tablename__ = "workstation_enrollments"
+    device_id: Mapped[str] = mapped_column(String(100), ForeignKey("devices.device_id"), primary_key=True)
+    lab_id: Mapped[str] = mapped_column(String(100), ForeignKey("labs.lab_id"), nullable=False, index=True)
+    enrollment_code_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        unique=True,
+        index=True,
+        nullable=True,
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(36), ForeignKey("admin_accounts.admin_id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    device: Mapped["Device"] = relationship(back_populates="workstation_enrollment")
+    lab: Mapped["Lab"] = relationship(back_populates="workstation_enrollments")
+    creator: Mapped["AdminAccount"] = relationship(back_populates="created_workstation_enrollments")
 
 
 class AdminSession(Base):
@@ -122,7 +152,7 @@ class AdminSession(Base):
     admin_session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     admin_id: Mapped[str] = mapped_column(ForeignKey("admin_accounts.admin_id"), index=True)
     device_id: Mapped[str | None] = mapped_column(String(100), ForeignKey("devices.device_id"), index=True, nullable=True)
-    client_identity: Mapped[str] = mapped_column(String(100), nullable=False, default="WORKSTATION", server_default="WORKSTATION")
+    client_identity: Mapped[str] = mapped_column(String(100), nullable=False, default="WORKSTATION")
     role: Mapped[str] = mapped_column(String(30), nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -135,7 +165,7 @@ class AdminAccessEvent(Base):
     __tablename__ = "admin_access_events"
     event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     device_id: Mapped[str | None] = mapped_column(String(100), ForeignKey("devices.device_id"), index=True, nullable=True)
-    client_identity: Mapped[str] = mapped_column(String(100), nullable=False, default="WORKSTATION", server_default="WORKSTATION")
+    client_identity: Mapped[str] = mapped_column(String(100), nullable=False, default="WORKSTATION")
     pc_number: Mapped[str] = mapped_column(String(100), nullable=False)
     lab_name: Mapped[str] = mapped_column(String(255), nullable=False)
     attempted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

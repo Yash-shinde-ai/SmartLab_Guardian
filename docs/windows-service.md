@@ -98,6 +98,7 @@ Place a `.env` file (or set system environment variables) before installing:
 |-----------------------------------|-----------------------------------|------------------|
 | `SMARTLAB_DEVICE_ID`              | Unique device identifier          | `PC-01`          |
 | `SMARTLAB_BACKEND_URL`            | Backend API root URL              | `http://localhost:8000` |
+| `SMARTLAB_DASHBOARD_LOGIN_URL`    | Administrator dashboard login URL  | `http://localhost:5173/login` |
 | `SMARTLAB_MODE_SELECTION_TIMEOUT` | UI auto-selection timeout (s)     | `15`             |
 | `SMARTLAB_TELEMETRY_INTERVAL`     | Monitoring loop interval (s)      | `5`              |
 | `SMARTLAB_LOG_LEVEL`              | Logging verbosity                 | `INFO`           |
@@ -108,6 +109,10 @@ The backend's shared freshness window is 120 seconds, or 24 times the default
 skew. Buffered activity is sent with `replayed: true` and remains historical,
 not live state. The API remains compatible with older Agents that omit this
 optional field.
+
+Set `SMARTLAB_DASHBOARD_LOGIN_URL` to the deployment's HTTPS dashboard `/login`
+page. The default is for local development only; user information, query strings,
+and fragments are not accepted in this URL.
 
 ## Limitations
 

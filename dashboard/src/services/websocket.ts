@@ -1,34 +1,8 @@
 import type { ConnectionState, WSEvent } from '../types/events';
+import { ApiClient } from './api';
 
 export type EventCallback = (event: WSEvent) => void;
 export type StatusCallback = (status: ConnectionState) => void;
-
-function clearStoredSession(): void {
-  if (typeof localStorage === 'undefined') return;
-  localStorage.removeItem('access_token');
-  localStorage.removeItem('role');
-  localStorage.removeItem('admin_id');
-  localStorage.removeItem('expires_at');
-}
-
-function readStoredToken(): { token: string | null; expired: boolean } {
-  if (typeof localStorage === 'undefined') {
-    return { token: null, expired: false };
-  }
-  const token = localStorage.getItem('access_token');
-  if (!token) {
-    return { token: null, expired: false };
-  }
-  const expiresAt = localStorage.getItem('expires_at');
-  if (expiresAt) {
-    const expiresMs = Date.parse(expiresAt);
-    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
-      clearStoredSession();
-      return { token: null, expired: true };
-    }
-  }
-  return { token, expired: false };
-}
 
 export interface WebSocketServiceOptions {
   url?: string;
@@ -74,6 +48,17 @@ export class WebSocketService {
     }
   }
 
+  private handleAuthFailure(): void {
+    this.isExplicitlyClosed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.setStatus('OFFLINE');
+    ApiClient.expireSession();
+    this.onAuthError?.();
+  }
+
   private getUrl(): string {
     if (this.customUrl) {
       return this.customUrl;
@@ -97,22 +82,16 @@ export class WebSocketService {
       this.reconnectTimer = null;
     }
 
-    let token: string | null;
-    let expired = false;
-    if (this.token !== undefined) {
-      token = this.token;
-    } else {
-      const stored = readStoredToken();
-      token = stored.token;
-      expired = stored.expired;
-    }
-
+    // Capture raw token presence before ApiClient.getToken(), which clears expired storage.
+    const hadStoredToken =
+      this.token === undefined &&
+      typeof localStorage !== 'undefined' &&
+      Boolean(localStorage.getItem('access_token'));
+    const token = this.token !== undefined ? this.token : ApiClient.getToken();
     if (!token && !this.customUrl) {
-      if (expired) {
-        this.onAuthError?.();
-        if (typeof window !== 'undefined' && window.location && window.location.pathname !== '/login') {
-          window.location.href = '/login';
-        }
+      if (hadStoredToken) {
+        this.handleAuthFailure();
+        return;
       }
       this.setStatus('OFFLINE');
       return;
@@ -150,13 +129,7 @@ export class WebSocketService {
       this.ws.onclose = (event?: { code?: number }) => {
         this.ws = null;
         if (event?.code === 1008) {
-          this.isExplicitlyClosed = true;
-          this.setStatus('OFFLINE');
-          clearStoredSession();
-          this.onAuthError?.();
-          if (typeof window !== 'undefined' && window.location && window.location.pathname !== '/login') {
-            window.location.href = '/login';
-          }
+          this.handleAuthFailure();
           return;
         }
         if (!this.isExplicitlyClosed) {

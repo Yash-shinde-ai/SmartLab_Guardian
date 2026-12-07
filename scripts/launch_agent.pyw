@@ -5,6 +5,7 @@ Sets working directory and sys.path to repository root before invoking agent.app
 """
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,6 +22,25 @@ except Exception:
     pass
 
 from agent.app.main import main
+from agent.ui.startup_logging import log_startup_failure
 
 if __name__ == "__main__":
+    ui_launcher = REPO_ROOT / "scripts" / "launch_agent_ui.pyw"
+    if ui_launcher.is_file():
+        try:
+            subprocess.Popen(
+                [sys.executable, str(ui_launcher)],
+                cwd=str(REPO_ROOT),
+                close_fds=True,
+            )
+        except OSError as exc:
+            log_startup_failure(
+                "Could not start the interactive SmartLab Guardian UI",
+                exc,
+            )
+    else:
+        log_startup_failure(
+            "Interactive SmartLab Guardian UI launcher is missing",
+            FileNotFoundError(str(ui_launcher)),
+        )
     main()

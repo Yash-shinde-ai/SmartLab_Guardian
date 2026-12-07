@@ -2,44 +2,58 @@
  * SchedulesPage tests
  *
  * Verifies:
- * - Page loads schedules from the backend API on mount.
- * - Persisted schedule ID (from the server response) is shown, not a fake local one.
- * - Create calls the API and uses the server-returned schedule.
- * - Edit calls the API update endpoint.
- * - Delete calls the API delete endpoint.
- * - API error on load displays an error message.
- * - No hardcoded/mock fallback schedule data is ever used.
+ * - Page loads schedules, monitoring policies, lab coverage, and schedule audit events from API.
+ * - Persisted schedule IDs and zero demo fallbacks are used.
+ * - Daily, Weekly, and Specific Date schedules work with strict client-side validation.
+ * - Edit, enable/disable toggle, and delete call backend APIs and propagate errors clearly.
+ * - Partial per-lab failures and page load failures support visible alerts and Retry.
+ * - FACULTY sees a read-only view with write actions hidden; LAB_ADMIN / SUPER_ADMIN can manage.
+ * - Monitoring policies can be configured and revised per laboratory.
  */
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import SchedulesPage from './SchedulesPage';
 
-// ---------------------------------------------------------------------------
-// Mock ApiClient
-// ---------------------------------------------------------------------------
-
 const {
+  getCurrentRole,
   getLabs,
   getSchedules,
   createSchedule,
   updateSchedule,
   deleteSchedule,
+  getPolicies,
+  createPolicy,
+  updatePolicy,
+  getAuditLogs,
 } = vi.hoisted(() => ({
+  getCurrentRole: vi.fn(),
   getLabs: vi.fn(),
   getSchedules: vi.fn(),
   createSchedule: vi.fn(),
   updateSchedule: vi.fn(),
   deleteSchedule: vi.fn(),
+  getPolicies: vi.fn(),
+  createPolicy: vi.fn(),
+  updatePolicy: vi.fn(),
+  getAuditLogs: vi.fn(),
 }));
 
 vi.mock('../services/api', () => ({
-  ApiClient: { getLabs, getSchedules, createSchedule, updateSchedule, deleteSchedule },
+  ApiClient: {
+    getCurrentRole,
+    getLabs,
+    getSchedules,
+    createSchedule,
+    updateSchedule,
+    deleteSchedule,
+    getPolicies,
+    createPolicy,
+    updatePolicy,
+    getAuditLogs,
+  },
 }));
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
-
 const LAB_A = { lab_id: 'LAB-A', name: 'Alpha Lab', description: null, total_devices: 3, online_devices: 2 };
+const LAB_B = { lab_id: 'LAB-B', name: 'Beta Lab', description: null, total_devices: 5, online_devices: 1 };
 
 const SCHEDULE_1 = {
   schedule_id: 'real-uuid-aaaa-bbbb-cccc-ddddeeeeeeee',
@@ -65,35 +79,72 @@ const SCHEDULE_CREATED = {
   enabled: true,
 };
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+const POLICY_A = {
+  policy_id: 'pol-aaa-111',
+  lab_id: 'LAB-A',
+  policy_name: 'Alpha Default Policy',
+  version: 1,
+  effective_from: '2026-10-01T00:00:00Z',
+  effective_until: null,
+  idle_threshold_seconds: 1800,
+  minimum_confidence: 0.75,
+  warning_duration_seconds: 120,
+  allowed_shutdown_start: '20:00:00',
+  allowed_shutdown_end: '06:00:00',
+  protected_workloads: 'python.exe',
+  presence_required: true,
+  enabled: true,
+  created_by: 'admin-1',
+};
+
+const AUDIT_EVENT_1 = {
+  event_id: 'aud-1',
+  admin_id: 'admin-1',
+  admin_username: 'superadmin',
+  resource_type: 'SCHEDULE',
+  resource_id: SCHEDULE_1.schedule_id,
+  resource_lab_id: 'LAB-A',
+  result: 'ALLOWED',
+  recorded_at: '2026-10-05T10:15:00Z',
+};
 
 describe('SchedulesPage', () => {
   beforeEach(() => {
+    getCurrentRole.mockReset().mockReturnValue('SUPER_ADMIN');
     getLabs.mockReset();
     getSchedules.mockReset();
     createSchedule.mockReset();
     updateSchedule.mockReset();
     deleteSchedule.mockReset();
+    getPolicies.mockReset().mockResolvedValue([]);
+    createPolicy.mockReset();
+    updatePolicy.mockReset();
+    getAuditLogs.mockReset().mockResolvedValue([]);
   });
 
-  it('loads and displays schedules from the backend API', async () => {
+  it('loads and displays schedules, lab coverage, policy info, and real audit logs', async () => {
     getLabs.mockResolvedValue([LAB_A]);
     getSchedules.mockResolvedValue([SCHEDULE_1]);
+    getPolicies.mockResolvedValue([POLICY_A]);
+    getAuditLogs.mockResolvedValue([AUDIT_EVENT_1]);
 
     render(<SchedulesPage />);
 
-    // Loading state first
     expect(screen.getByText(/loading schedules from database/i)).toBeInTheDocument();
 
-    // Then the schedule name appears
     await waitFor(() => {
       expect(screen.getByText('Morning Session')).toBeInTheDocument();
     });
 
     expect(getLabs).toHaveBeenCalledTimes(1);
     expect(getSchedules).toHaveBeenCalledWith('LAB-A');
+    expect(getPolicies).toHaveBeenCalledTimes(1);
+    expect(getAuditLogs).toHaveBeenCalledWith({ limit: 8, resource_type: 'SCHEDULE' });
+
+    expect(screen.getByText(/lab-wide \(3 workstations\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Alpha Default Policy \(v1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/actor: superadmin/i)).toBeInTheDocument();
+    expect(screen.getByText(/ALLOWED/)).toBeInTheDocument();
   });
 
   it('shows the server-persisted schedule ID, not a fake local ID', async () => {
@@ -104,11 +155,8 @@ describe('SchedulesPage', () => {
 
     await waitFor(() => screen.getByText('Morning Session'));
 
-    // The truncated UUID should appear in the DOM (first 8 chars)
     const truncated = SCHEDULE_1.schedule_id.slice(0, 8);
-    expect(screen.getByText(new RegExp(truncated))).toBeInTheDocument();
-
-    // There must be NO fake SCH- prefix ids
+    expect(screen.getAllByText(new RegExp(truncated)).length).toBeGreaterThan(0);
     expect(screen.queryByText(/SCH-\d+/)).toBeNull();
   });
 
@@ -120,154 +168,261 @@ describe('SchedulesPage', () => {
 
     await waitFor(() => screen.getByText(/no schedules yet/i));
 
-    // None of the old demo schedule names should appear
     expect(screen.queryByText('Morning Practical')).toBeNull();
     expect(screen.queryByText('End of Day Shutdown')).toBeNull();
     expect(screen.queryByText('Energy Saving Warning')).toBeNull();
+    expect(screen.getByText(/no recent schedule audit events recorded yet/i)).toBeInTheDocument();
   });
 
-  it('shows an error message when the API fails to load', async () => {
-    getLabs.mockRejectedValue(new Error('Unable to load schedules'));
+  it('shows an error message on load failure and retries in place', async () => {
+    getLabs.mockRejectedValueOnce(new Error('Unable to load schedules'));
+    getLabs.mockResolvedValueOnce([LAB_A]);
+    getSchedules.mockResolvedValueOnce([SCHEDULE_1]);
 
     render(<SchedulesPage />);
 
     await waitFor(() => {
-      const errorEls = screen.getAllByText(/unable to load schedules/i);
-      expect(errorEls.length).toBeGreaterThan(0);
+      expect(screen.getByRole('alert')).toHaveTextContent(/unable to load schedules/i);
     });
 
-    // No schedules should be rendered
-    expect(screen.queryByText('Morning Session')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Morning Session')).toBeInTheDocument();
+    });
+    expect(getLabs).toHaveBeenCalledTimes(2);
   });
 
-  it('calls createSchedule API and uses the server-returned persisted object', async () => {
+  it('surfaces partial per-lab schedule loading errors without dropping loaded labs', async () => {
+    getLabs.mockResolvedValue([LAB_A, LAB_B]);
+    getSchedules.mockImplementation(async (labId: string) => {
+      if (labId === 'LAB-B') throw new Error('Forbidden');
+      return [SCHEDULE_1];
+    });
+
+    render(<SchedulesPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Morning Session')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/failed to load schedules for beta lab/i);
+  });
+
+  it('validates schedule form inputs and supports Specific Date schedule creation', async () => {
     getLabs.mockResolvedValue([LAB_A]);
     getSchedules.mockResolvedValue([]);
-    createSchedule.mockResolvedValue(SCHEDULE_CREATED);
+    createSchedule.mockResolvedValue({
+      ...SCHEDULE_CREATED,
+      schedule_name: 'Exam Window',
+      schedule_date: '2026-09-15',
+      weekday: null,
+      start_time: '10:00:00',
+      end_time: '12:00:00',
+    });
 
     render(<SchedulesPage />);
-
     await waitFor(() => screen.getByText(/no schedules yet/i));
 
-    // Open the form
-    fireEvent.click(screen.getByText(/create schedule/i));
+    fireEvent.click(screen.getByRole('button', { name: /create schedule/i }));
+    const dialog = screen.getByRole('dialog');
 
-    // Fill in the name
-    const nameInput = screen.getByPlaceholderText(/e.g. Morning Practical/i);
-    fireEvent.change(nameInput, { target: { value: 'New API Schedule' } });
+    // Empty name validation
+    fireEvent.click(within(dialog).getByRole('button', { name: /create schedule/i }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/schedule name is required/i);
+    expect(createSchedule).not.toHaveBeenCalled();
 
-    // Submit
-    const createBtns = screen.getAllByRole('button', { name: /create schedule/i });
-    const submitBtn = createBtns[createBtns.length - 1]; // The one in the modal
-    fireEvent.click(submitBtn);
+    // Select Specific Date without date
+    fireEvent.change(within(dialog).getByPlaceholderText(/e.g. Morning Practical/i), {
+      target: { value: 'Exam Window' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/schedule cadence/i), {
+      target: { value: 'date' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: /create schedule/i }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/select a specific schedule date/i);
+
+    // Invalid time window
+    fireEvent.change(within(dialog).getByLabelText(/specific date/i), {
+      target: { value: '2026-09-15' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/start time/i), { target: { value: '14:00' } });
+    fireEvent.change(within(dialog).getByLabelText(/end time/i), { target: { value: '12:00' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /create schedule/i }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/end time must be strictly after start time/i);
+    expect(createSchedule).not.toHaveBeenCalled();
+
+    // Valid times
+    fireEvent.change(within(dialog).getByLabelText(/start time/i), { target: { value: '10:00' } });
+    fireEvent.change(within(dialog).getByLabelText(/end time/i), { target: { value: '12:00' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /create schedule/i }));
 
     await waitFor(() => {
-      expect(createSchedule).toHaveBeenCalledTimes(1);
+      expect(createSchedule).toHaveBeenCalledWith('LAB-A', {
+        lab_id: 'LAB-A',
+        schedule_name: 'Exam Window',
+        description: null,
+        weekday: null,
+        schedule_date: '2026-09-15',
+        start_time: '10:00:00',
+        end_time: '12:00:00',
+        enabled: true,
+      });
     });
 
-    // The server-returned schedule name must appear
     await waitFor(() => {
-      expect(screen.getByText('New API Schedule')).toBeInTheDocument();
+      expect(screen.getByText('Exam Window')).toBeInTheDocument();
+      expect(screen.getByText('On 2026-09-15')).toBeInTheDocument();
     });
-
-    // The server-returned ID's prefix must be shown, not a fake SCH-
-    const truncated = SCHEDULE_CREATED.schedule_id.slice(0, 8);
-    expect(screen.getByText(new RegExp(truncated))).toBeInTheDocument();
-    expect(screen.queryByText(/SCH-\d+/)).toBeNull();
   });
 
-  it('calls updateSchedule API when saving an edited schedule', async () => {
-    const updatedSchedule = { ...SCHEDULE_1, schedule_name: 'Updated Morning Session' };
+  it('calls updateSchedule API on edit and on enable/disable toggle', async () => {
+    const edited = { ...SCHEDULE_1, schedule_name: 'Updated Morning Session' };
+    const toggled = { ...edited, enabled: false };
     getLabs.mockResolvedValue([LAB_A]);
     getSchedules.mockResolvedValue([SCHEDULE_1]);
-    updateSchedule.mockResolvedValue(updatedSchedule);
+    updateSchedule.mockResolvedValueOnce(edited).mockResolvedValueOnce(toggled);
 
     render(<SchedulesPage />);
-
     await waitFor(() => screen.getByText('Morning Session'));
 
-    // Open action menu for the schedule
-    const moreBtn = screen.getByRole('button', { name: '' }); // MoreHorizontal icon button
-    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByRole('button', { name: /actions for morning session/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /edit/i }));
 
-    const editBtn = screen.getByRole('button', { name: /edit/i });
-    fireEvent.click(editBtn);
-
-    // Update the name
-    const nameInput = screen.getByPlaceholderText(/e.g. Morning Practical/i);
-    fireEvent.change(nameInput, { target: { value: 'Updated Morning Session' } });
-
-    const saveBtn = screen.getByRole('button', { name: /save changes/i });
-    fireEvent.click(saveBtn);
-
-    await waitFor(() => {
-      expect(updateSchedule).toHaveBeenCalledWith(SCHEDULE_1.schedule_id, expect.objectContaining({
-        schedule_name: 'Updated Morning Session',
-      }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByPlaceholderText(/e.g. Morning Practical/i), {
+      target: { value: 'Updated Morning Session' },
     });
+    fireEvent.click(within(dialog).getByRole('button', { name: /save changes/i }));
 
     await waitFor(() => {
       expect(screen.getByText('Updated Morning Session')).toBeInTheDocument();
     });
-  });
 
-  it('calls deleteSchedule API and removes the schedule from the list', async () => {
-    getLabs.mockResolvedValue([LAB_A]);
-    getSchedules.mockResolvedValue([SCHEDULE_1]);
-    deleteSchedule.mockResolvedValue(undefined);
-
-    render(<SchedulesPage />);
-
-    await waitFor(() => screen.getByText('Morning Session'));
-
-    // Open action menu
-    const moreBtn = screen.getAllByRole('button').find((b) => b.className.includes('schedule-more'));
-    if (!moreBtn) throw new Error('Could not find more button');
-    fireEvent.click(moreBtn);
-
-    const deleteBtn = screen.getByRole('button', { name: /delete/i });
-    fireEvent.click(deleteBtn);
-
-    // Confirm dialog appears
-    await waitFor(() => screen.getByText(/delete schedule\?/i));
-
-    const confirmBtn = screen.getByRole('button', { name: /delete schedule/i });
-    fireEvent.click(confirmBtn);
+    fireEvent.click(screen.getByRole('button', { name: /actions for updated morning session/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /disable/i }));
 
     await waitFor(() => {
-      expect(deleteSchedule).toHaveBeenCalledWith(SCHEDULE_1.schedule_id);
+      expect(updateSchedule).toHaveBeenLastCalledWith(
+        SCHEDULE_1.schedule_id,
+        expect.objectContaining({ enabled: false }),
+      );
     });
+    await waitFor(() => {
+      expect(within(screen.getByRole('table')).getByText('INACTIVE')).toBeInTheDocument();
+    });
+  });
 
-    // Schedule should be gone from the list
+  it('calls deleteSchedule API and preserves row if deletion fails', async () => {
+    getLabs.mockResolvedValue([LAB_A]);
+    getSchedules.mockResolvedValue([SCHEDULE_1]);
+    deleteSchedule
+      .mockRejectedValueOnce(new Error('Unable to delete schedule'))
+      .mockResolvedValueOnce(undefined);
+
+    render(<SchedulesPage />);
+    await waitFor(() => screen.getByText('Morning Session'));
+
+    // Failure case
+    fireEvent.click(screen.getByRole('button', { name: /actions for morning session/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /delete/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /delete schedule/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/unable to delete schedule/i);
+    });
+    expect(screen.getByText('Morning Session')).toBeInTheDocument();
+
+    // Success case
+    fireEvent.click(screen.getByRole('button', { name: /actions for morning session/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /delete/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /delete schedule/i }));
+
     await waitFor(() => {
       expect(screen.queryByText('Morning Session')).toBeNull();
     });
   });
 
-  it('shows an operation error when deleteSchedule API fails', async () => {
+  it('enforces FACULTY read-only mode by hiding create, row actions, and policy write buttons', async () => {
+    getCurrentRole.mockReturnValue('FACULTY');
     getLabs.mockResolvedValue([LAB_A]);
     getSchedules.mockResolvedValue([SCHEDULE_1]);
-    deleteSchedule.mockRejectedValue(new Error('Unable to delete schedule'));
+    getPolicies.mockResolvedValue([POLICY_A]);
 
     render(<SchedulesPage />);
 
-    await waitFor(() => screen.getByText('Morning Session'));
-
-    const moreBtn = screen.getAllByRole('button').find((b) => b.className.includes('schedule-more'));
-    if (!moreBtn) throw new Error('Could not find more button');
-    fireEvent.click(moreBtn);
-
-    const deleteBtn = screen.getByRole('button', { name: /delete/i });
-    fireEvent.click(deleteBtn);
-
-    await waitFor(() => screen.getByText(/delete schedule\?/i));
-    fireEvent.click(screen.getByRole('button', { name: /delete schedule/i }));
-
     await waitFor(() => {
-      expect(screen.getByText(/unable to delete schedule/i)).toBeInTheDocument();
+      expect(screen.getByText('Morning Session')).toBeInTheDocument();
     });
 
-    // Schedule must still be shown (was not removed on error)
-    expect(screen.getByText('Morning Session')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/read-only view \(FACULTY\)/i);
+    expect(screen.queryByRole('button', { name: /create schedule/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /actions for/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /revise policy/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /configure policy/i })).toBeNull();
+  });
+
+  it('configures and revises laboratory monitoring policies via backend API', async () => {
+    const revisedPolicy = { ...POLICY_A, policy_id: 'pol-aaa-222', version: 2, idle_threshold_seconds: 2400 };
+    getLabs.mockResolvedValue([LAB_A]);
+    getSchedules.mockResolvedValue([SCHEDULE_1]);
+    getPolicies
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([POLICY_A])
+      .mockResolvedValueOnce([POLICY_A, revisedPolicy]);
+    createPolicy.mockResolvedValue({ policy_id: 'pol-aaa-111', version: 1 });
+    updatePolicy.mockResolvedValue({ policy_id: 'pol-aaa-222', version: 2 });
+
+    render(<SchedulesPage />);
+    await waitFor(() => screen.getByText('Morning Session'));
+
+    // Configure initial policy
+    fireEvent.click(screen.getByRole('button', { name: /configure policy \(alpha lab\)/i }));
+    const createDialog = screen.getByRole('dialog');
+    fireEvent.change(within(createDialog).getByLabelText(/protected workloads/i), {
+      target: { value: 'python.exe, matlab.exe' },
+    });
+    fireEvent.click(within(createDialog).getByLabelText(/configure allowed shutdown window/i));
+    fireEvent.click(within(createDialog).getByRole('button', { name: /save policy/i }));
+
+    await waitFor(() => {
+      expect(createPolicy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lab_id: 'LAB-A',
+          policy_name: 'Alpha Lab Policy',
+          idle_threshold_seconds: 1800,
+          warning_duration_seconds: 120,
+          allowed_shutdown_start: '20:00:00',
+          allowed_shutdown_end: '06:00:00',
+          protected_workloads: ['python.exe', 'matlab.exe'],
+          presence_required: true,
+          enabled: true,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /revise policy \(alpha lab\)/i })).toBeInTheDocument();
+    });
+
+    // Revise existing policy
+    fireEvent.click(screen.getByRole('button', { name: /revise policy \(alpha lab\)/i }));
+    const reviseDialog = screen.getByRole('dialog');
+    fireEvent.change(within(reviseDialog).getByLabelText(/idle threshold \(seconds\)/i), {
+      target: { value: '2400' },
+    });
+    fireEvent.click(within(reviseDialog).getByRole('button', { name: /save revision/i }));
+
+    await waitFor(() => {
+      expect(updatePolicy).toHaveBeenCalledWith(
+        'pol-aaa-111',
+        expect.objectContaining({
+          lab_id: 'LAB-A',
+          idle_threshold_seconds: 2400,
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByText('v2 active')).toBeInTheDocument();
+    });
   });
 });

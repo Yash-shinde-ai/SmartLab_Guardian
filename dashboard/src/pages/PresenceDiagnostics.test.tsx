@@ -4,11 +4,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import PresenceDiagnostics from './PresenceDiagnostics';
 import { ApiClient } from '../services/api';
 
-vi.mock('../services/api', () => ({
-  ApiClient: {
-    getPresenceDiagnostics: vi.fn(),
-  },
-}));
+vi.mock('../services/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/api')>();
+  class MockApiClient extends actual.ApiClient {
+    static getPresenceDiagnostics = vi.fn();
+  }
+  return {
+    ...actual,
+    ApiClient: MockApiClient,
+  };
+});
 
 const getPresenceDiagnostics = vi.mocked(ApiClient.getPresenceDiagnostics);
 

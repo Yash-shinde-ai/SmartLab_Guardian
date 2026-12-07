@@ -944,7 +944,7 @@ def test_27_diagnostics_client_payload_schema_compliance(tmp_path):
 
     transport = httpx.MockTransport(mock_transport_handler)
     buffer = EventBuffer(tmp_path / "events.jsonl")
-    client = BackendClient("http://backend.test", buffer, transport=transport)
+    client = BackendClient("https://backend.test", buffer, transport=transport)
 
     provider = MediaPipePresenceDiagnosticsProvider(enabled=False)
     diag_result = provider.evaluate_diagnostics()
@@ -983,7 +983,7 @@ def test_28_diagnostics_failures_never_buffer_to_disk(tmp_path):
     # Simulate backend returning 422 or 503
     transport = httpx.MockTransport(lambda request: httpx.Response(422, json={"detail": "Validation error"}))
     buffer = EventBuffer(tmp_path / "events.jsonl")
-    client = BackendClient("http://backend.test", buffer, transport=transport)
+    client = BackendClient("https://backend.test", buffer, transport=transport)
 
     provider = MediaPipePresenceDiagnosticsProvider(enabled=False)
     diag_result = provider.evaluate_diagnostics()

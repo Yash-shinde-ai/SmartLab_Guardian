@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { ADMIN_SESSION_EXPIRED_EVENT } from './api';
 import { WebSocketService } from './websocket';
 import type { WSEvent } from '../types/events';
 
@@ -80,37 +81,77 @@ describe('WebSocketService', () => {
   });
 
   it('never places authentication tokens in query parameters and handles policy close 1008', () => {
+    localStorage.setItem('role', 'SUPER_ADMIN');
+    localStorage.setItem('admin_id', 'admin-1');
+    localStorage.setItem('expires_at', new Date(Date.now() + 60_000).toISOString());
     const onAuthError = vi.fn();
+    const expiredListener = vi.fn();
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
     const service = new WebSocketService({
       onAuthError,
     });
 
-    service.connect();
-    const mockWs = MockWebSocket.instances[0];
-    expect(mockWs).toBeDefined();
-    expect(mockWs.url).not.toContain('token=');
-    mockWs.simulateOpen();
+    try {
+      service.connect();
+      const mockWs = MockWebSocket.instances[0];
+      expect(mockWs).toBeDefined();
+      expect(mockWs.url).not.toContain('token=');
+      mockWs.simulateOpen();
 
-    // Server terminates socket for expired/revoked session (code 1008)
-    mockWs.readyState = WebSocket.CLOSED;
-    (mockWs.onclose as any)?.({ code: 1008 });
+      // Server terminates socket for expired/revoked session (code 1008)
+      mockWs.readyState = WebSocket.CLOSED;
+      (mockWs.onclose as any)?.({ code: 1008 });
 
-    expect(service.getStatus()).toBe('OFFLINE');
-    expect(localStorage.getItem('access_token')).toBeNull();
-    expect(onAuthError).toHaveBeenCalledTimes(1);
+      expect(service.getStatus()).toBe('OFFLINE');
+      expect(localStorage.getItem('access_token')).toBeNull();
+      expect(localStorage.getItem('role')).toBeNull();
+      expect(localStorage.getItem('admin_id')).toBeNull();
+      expect(localStorage.getItem('expires_at')).toBeNull();
+      expect(onAuthError).toHaveBeenCalledTimes(1);
+      expect(expiredListener).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
+    }
   });
 
   it('refuses to connect and clears storage when local session expires_at has elapsed', () => {
+    localStorage.setItem('role', 'LAB_ADMIN');
     localStorage.setItem('expires_at', new Date(Date.now() - 60_000).toISOString());
     const onAuthError = vi.fn();
+    const expiredListener = vi.fn();
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
     const service = new WebSocketService({ onAuthError });
 
-    service.connect();
+    try {
+      service.connect();
 
-    expect(MockWebSocket.instances.length).toBe(0);
-    expect(service.getStatus()).toBe('OFFLINE');
-    expect(localStorage.getItem('access_token')).toBeNull();
-    expect(onAuthError).toHaveBeenCalledTimes(1);
+      expect(MockWebSocket.instances.length).toBe(0);
+      expect(service.getStatus()).toBe('OFFLINE');
+      expect(localStorage.getItem('access_token')).toBeNull();
+      expect(localStorage.getItem('role')).toBeNull();
+      expect(onAuthError).toHaveBeenCalledTimes(1);
+      expect(expiredListener).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
+    }
+  });
+
+  it('stays OFFLINE without triggering auth expiry callbacks when no token is stored', () => {
+    localStorage.clear();
+    const onAuthError = vi.fn();
+    const expiredListener = vi.fn();
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
+    const service = new WebSocketService({ onAuthError });
+
+    try {
+      service.connect();
+      expect(MockWebSocket.instances.length).toBe(0);
+      expect(service.getStatus()).toBe('OFFLINE');
+      expect(onAuthError).not.toHaveBeenCalled();
+      expect(expiredListener).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
+    }
   });
 
   it('dispatches parsed JSON events to onEvent callback', () => {

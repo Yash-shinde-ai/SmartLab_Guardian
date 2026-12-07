@@ -25,35 +25,52 @@ ORPHAN_DEVICE_ID = "E2E-PC-01-54893ad7"
 
 
 def _seed_source(engine, *, include_orphans: bool = True):
+    insp = inspect(engine)
+    event_cols = {col["name"] for col in insp.get_columns("admin_access_events")}
+    session_cols = {col["name"] for col in insp.get_columns("admin_sessions")}
     with engine.begin() as connection:
         connection.execute(insert(Lab), {"lab_id": "lab-1", "name": "Lab 1", "active": True})
         connection.execute(insert(AdminAccount), {"admin_id": "admin-1", "username": "admin-one", "password_hash": "not-a-real-secret", "role": "SUPER_ADMIN", "enabled": True})
         connection.execute(insert(Device), {"device_id": "device-1", "pc_number": "PC-1", "device_name": "PC-1", "lab_name": "Lab 1", "lab_id": "lab-1"})
         if include_orphans:
             connection.execute(text("PRAGMA foreign_keys=OFF"))
-            connection.execute(text("""
-                INSERT INTO admin_access_events
-                (event_id, device_id, pc_number, lab_name, attempted_at, status, authorization_completed_at, admin_id, role)
-                VALUES (:event_id, :device_id, 'PC-01', 'E2E-LAB-54893ad7', '2026-09-14 18:02:32.359503', 'AUTHORIZED', '2026-09-14 18:02:32.976999', :admin_id, 'SUPER_ADMIN')
-            """), {"event_id": ORPHAN_EVENT_ID, "device_id": ORPHAN_DEVICE_ID, "admin_id": ORPHAN_ADMIN_ID})
-            connection.execute(text("""
-                INSERT INTO admin_sessions
-                (admin_session_id, admin_id, device_id, role, token_hash, started_at, expires_at, status)
-                VALUES (:session_id, :admin_id, :device_id, 'SUPER_ADMIN', 'excluded-token-hash', '2026-09-14 18:02:32.976053', '2026-09-14 18:32:32.976053', 'ACTIVE')
-            """), {"session_id": ORPHAN_SESSION_ID, "admin_id": ORPHAN_ADMIN_ID, "device_id": ORPHAN_DEVICE_ID})
+            if "client_identity" in event_cols:
+                connection.execute(text("""
+                    INSERT INTO admin_access_events
+                    (event_id, device_id, client_identity, pc_number, lab_name, attempted_at, status, authorization_completed_at, admin_id, role)
+                    VALUES (:event_id, :device_id, :device_id, 'PC-01', 'E2E-LAB-54893ad7', '2026-09-14 18:02:32.359503', 'AUTHORIZED', '2026-09-14 18:02:32.976999', :admin_id, 'SUPER_ADMIN')
+                """), {"event_id": ORPHAN_EVENT_ID, "device_id": ORPHAN_DEVICE_ID, "admin_id": ORPHAN_ADMIN_ID})
+            else:
+                connection.execute(text("""
+                    INSERT INTO admin_access_events
+                    (event_id, device_id, pc_number, lab_name, attempted_at, status, authorization_completed_at, admin_id, role)
+                    VALUES (:event_id, :device_id, 'PC-01', 'E2E-LAB-54893ad7', '2026-09-14 18:02:32.359503', 'AUTHORIZED', '2026-09-14 18:02:32.976999', :admin_id, 'SUPER_ADMIN')
+                """), {"event_id": ORPHAN_EVENT_ID, "device_id": ORPHAN_DEVICE_ID, "admin_id": ORPHAN_ADMIN_ID})
+            if "client_identity" in session_cols:
+                connection.execute(text("""
+                    INSERT INTO admin_sessions
+                    (admin_session_id, admin_id, device_id, client_identity, role, token_hash, started_at, expires_at, status)
+                    VALUES (:session_id, :admin_id, :device_id, :device_id, 'SUPER_ADMIN', 'excluded-token-hash', '2026-09-14 18:02:32.976053', '2026-09-14 18:32:32.976053', 'ACTIVE')
+                """), {"session_id": ORPHAN_SESSION_ID, "admin_id": ORPHAN_ADMIN_ID, "device_id": ORPHAN_DEVICE_ID})
+            else:
+                connection.execute(text("""
+                    INSERT INTO admin_sessions
+                    (admin_session_id, admin_id, device_id, role, token_hash, started_at, expires_at, status)
+                    VALUES (:session_id, :admin_id, :device_id, 'SUPER_ADMIN', 'excluded-token-hash', '2026-09-14 18:02:32.976053', '2026-09-14 18:32:32.976053', 'ACTIVE')
+                """), {"session_id": ORPHAN_SESSION_ID, "admin_id": ORPHAN_ADMIN_ID, "device_id": ORPHAN_DEVICE_ID})
     return engine
 
 
-def _make_source(path: Path, *, include_orphans: bool = True):
+def _make_source(path: Path, *, include_orphans: bool = True, revision: str = migration.TARGET_REVISION):
     engine = create_engine(f"sqlite:///{path}")
     Base.metadata.create_all(engine)
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
-        connection.execute(text("INSERT INTO alembic_version (version_num) VALUES (:revision)"), {"revision": migration.SOURCE_REVISION})
+        connection.execute(text("INSERT INTO alembic_version (version_num) VALUES (:revision)"), {"revision": revision})
     return _seed_source(engine, include_orphans=include_orphans)
 
 
-def _make_alembic_source(path: Path, *, include_orphans: bool = True):
+def _make_alembic_source(path: Path, *, include_orphans: bool = True, revision: str = migration.SOURCE_REVISION):
     source_url = f"sqlite:///{path.resolve().as_posix()}"
     previous_url = os.environ.get("SMARTLAB_DATABASE_URL")
     os.environ["SMARTLAB_DATABASE_URL"] = source_url
@@ -61,13 +78,34 @@ def _make_alembic_source(path: Path, *, include_orphans: bool = True):
         project_root = Path(__file__).resolve().parents[2]
         config = Config(str(project_root / "alembic.ini"))
         config.set_main_option("sqlalchemy.url", source_url.replace("%", "%%"))
-        command.upgrade(config, migration.SOURCE_REVISION)
+        command.upgrade(config, revision)
     finally:
         if previous_url is None:
             os.environ.pop("SMARTLAB_DATABASE_URL", None)
         else:
             os.environ["SMARTLAB_DATABASE_URL"] = previous_url
     return _seed_source(create_engine(source_url), include_orphans=include_orphans)
+
+
+def _make_alembic_target(path: Path):
+    target_url = f"sqlite:///{path.resolve().as_posix()}"
+    previous_url = os.environ.get("SMARTLAB_DATABASE_URL")
+    os.environ["SMARTLAB_DATABASE_URL"] = target_url
+    try:
+        project_root = Path(__file__).resolve().parents[2]
+        config = Config(str(project_root / "alembic.ini"))
+        config.set_main_option("sqlalchemy.url", target_url.replace("%", "%%"))
+        command.upgrade(config, "head")
+    finally:
+        if previous_url is None:
+            os.environ.pop("SMARTLAB_DATABASE_URL", None)
+        else:
+            os.environ["SMARTLAB_DATABASE_URL"] = previous_url
+    engine = create_engine(target_url, connect_args={"check_same_thread": False})
+    @__import__("sqlalchemy").event.listens_for(engine, "connect")
+    def _enable_foreign_keys(dbapi_connection, _connection_record):
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
+    return engine
 
 
 def _make_target(path: Path):
@@ -103,6 +141,59 @@ def test_expected_orphans_are_excluded_and_preflight_is_read_only(migration_data
     }
     with target.connect() as connection:
         assert connection.execute(text("SELECT COUNT(*) FROM labs")).scalar_one() == 0
+
+
+def test_legacy_source_without_workstation_enrollments_is_supported(tmp_path, monkeypatch):
+    source_path = tmp_path / "legacy-alembic-source.sqlite"
+    source = _make_alembic_source(source_path, revision=migration.SOURCE_REVISION)
+    target = _make_alembic_target(tmp_path / "head-target.sqlite")
+    monkeypatch.setattr(migration, "_check_target_identity", lambda _connection: ("isolated-test-database", migration.TARGET_REVISION))
+    try:
+        with source.begin() as connection:
+            connection.execute(text(
+                "INSERT INTO workstation_state_history "
+                "(event_id, device_id, recorded_at, idle_seconds) "
+                "VALUES ('legacy-wsh-1', 'device-1', '2026-09-25 12:00:00', 300.0)"
+            ))
+
+        report = migration.migrate(source_path, target, execute=True)
+
+        assert report["status"] == "completed"
+        assert report["source_revision"] == migration.SOURCE_REVISION
+        assert report["target_revision"] == migration.TARGET_REVISION
+        assert "workstation_enrollments" not in report["source_counts"]
+        with target.connect() as connection:
+            is_fresh_val = connection.execute(
+                text("SELECT is_fresh FROM workstation_state_history WHERE event_id = 'legacy-wsh-1'")
+            ).scalar_one()
+            assert bool(is_fresh_val) is False
+    finally:
+        source.dispose()
+        target.dispose()
+
+
+def test_head_source_missing_table_is_rejected_as_schema_drift(migration_databases):
+    source_path, source, target = migration_databases
+    with source.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE workstation_enrollments")
+
+    with pytest.raises(migration.MigrationPreflightError, match="missing expected tables"):
+        migration.migrate(source_path, target)
+
+
+def test_unsupported_revision_and_target_table_drift_are_rejected(migration_databases):
+    source_path, source, target = migration_databases
+    with source.begin() as connection:
+        connection.execute(text("UPDATE alembic_version SET version_num = '7a4f3b2c1d90'"))
+    with pytest.raises(migration.MigrationPreflightError, match="Unexpected SQLite Alembic revision"):
+        migration.migrate(source_path, target)
+
+    with source.begin() as connection:
+        connection.execute(text("UPDATE alembic_version SET version_num = :rev"), {"rev": migration.TARGET_REVISION})
+    with target.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE alerts")
+    with pytest.raises(migration.MigrationPreflightError, match="missing expected tables"):
+        migration.migrate(source_path, target)
 
 
 def test_unexpected_foreign_key_violation_is_rejected(migration_databases):
@@ -379,6 +470,7 @@ def postgresql_target(postgresql_test_database, monkeypatch):
     with engine.begin() as connection:
         connection.execute(text(
             "TRUNCATE TABLE "
+            "workstation_enrollments, auth_failure_records, alerts, "
             "maintenance_audit_events, maintenance_records, shutdown_events, workstation_overrides, "
             "decision_events, file_activity, web_activity, workstation_state_history, pc_telemetry, "
             "application_usage, authorization_audit_events, admin_lab_assignments, lab_schedules, "

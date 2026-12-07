@@ -21,16 +21,17 @@ Default: 15 seconds.
 from __future__ import annotations
 
 import os
-import threading
 import tkinter as tk
+import webbrowser
 from tkinter import font as tkfont
 from typing import Any
 
+from ..app.core.config import AgentConfig, validate_dashboard_login_url
 from ..app.ipc.client import IPCClient
 from ..app.ipc.protocol import ServiceUnavailableError
+from .startup_logging import log_startup_event, log_startup_failure
 
 _TIMEOUT = max(1.0, float(os.getenv("SMARTLAB_MODE_SELECTION_TIMEOUT", "15")))
-_POLL_INTERVAL_MS = 5000  # 5 s admin session poll
 
 
 # ---------------------------------------------------------------------------
@@ -58,14 +59,29 @@ class SmartLabGuardianUI:
     """Single-window Tkinter UI for SmartLab Guardian mode selection."""
 
     def __init__(self) -> None:
+        self.config = AgentConfig.from_environment()
         self.client = IPCClient()
         self._admin_event_id: str | None = None
         self._poll_job: str | None = None
+        self._auth_poll_job: str | None = None
+        self._service_retry_job: str | None = None
+        self._service_status: dict[str, Any] = {}
+        self._auth_status_label: tk.Label | None = None
+        self._enrollment_code_entry: tk.Entry | None = None
+        self._enrollment_status_label: tk.Label | None = None
+        self._enrollment_frame: tk.Frame | None = None
+        self._admin_button: tk.Button | None = None
+        self._handoff_status_label: tk.Label | None = None
+        self._handoff_in_progress = False
+        self._legacy_logout_pending = False
+        self._legacy_logout_retryable = False
+        self._exit_logged = False
 
         self.root = tk.Tk()
         self.root.title("SmartLab Guardian")
         self.root.configure(bg=DARK_BG)
         self.root.resizable(False, False)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self._centre(480, 360)
 
         self._setup_styles()
@@ -114,6 +130,24 @@ class SmartLabGuardianUI:
             except Exception:
                 pass
             self._poll_job = None
+        if self._auth_poll_job:
+            try:
+                self.root.after_cancel(self._auth_poll_job)
+            except Exception:
+                pass
+            self._auth_poll_job = None
+        if self._service_retry_job:
+            try:
+                self.root.after_cancel(self._service_retry_job)
+            except Exception:
+                pass
+            self._service_retry_job = None
+        self._auth_status_label = None
+        self._enrollment_code_entry = None
+        self._enrollment_status_label = None
+        self._enrollment_frame = None
+        self._admin_button = None
+        self._handoff_status_label = None
 
     def _header(self, parent: tk.Widget) -> None:
         tk.Label(
@@ -145,14 +179,17 @@ class SmartLabGuardianUI:
     def _connect_to_service(self) -> None:
         try:
             status = self.client.get_status()
-            mode_state = status.get("data", {}).get("mode_state", "USER")
+            data = status.get("data", {})
+            self._service_status = data if isinstance(data, dict) else {}
+            mode_state = self._service_status.get("mode_state", "USER")
         except ServiceUnavailableError:
             self._show_service_unavailable()
             return
 
         if mode_state == "ADMIN_ACTIVE":
-            snap = status.get("data", {}).get("admin_session")
-            self._show_admin_active(snap)
+            self._logout_admin()
+        elif mode_state == "ADMIN_PENDING":
+            self._show_admin_pending()
         else:
             self._show_mode_selection()
 
@@ -175,15 +212,195 @@ class SmartLabGuardianUI:
             font=self._font_small, bg=DARK_BG, fg=TEXT_DIM,
         ).pack(pady=4)
         self._btn(self.root, "Retry", self._connect_to_service, ACCENT_BLUE, BTN_HOVER_U)
-        self._btn(self.root, "Close", self.root.destroy, "#444", "#333")
+        self._btn(self.root, "Close", lambda: self._close_ui("service_unavailable_close"), "#444", "#333")
+        self._service_retry_job = self.root.after(2000, self._retry_service_connection)
+
+    def _retry_service_connection(self) -> None:
+        self._service_retry_job = None
+        self._connect_to_service()
+
+    def _show_admin_pending(self) -> None:
+        self._clear()
+        self._centre(500, 340)
+        self._header(self.root)
+        tk.Label(
+            self.root,
+            text="Administrator authorization pending, Student privileges remain.",
+            font=self._font_title,
+            bg=DARK_BG,
+            fg=ACCENT_WARN,
+            wraplength=440,
+        ).pack(pady=(18, 8))
+        tk.Label(
+            self.root,
+            text="Administrator mode becomes active only after successful authorization.",
+            font=self._font_body,
+            bg=DARK_BG,
+            fg=TEXT_LIGHT,
+            wraplength=420,
+            justify="center",
+        ).pack(pady=8)
+        self._btn(
+            self.root,
+            "Cancel and return to Student Mode",
+            self._select_user,
+            BTN_USER,
+            BTN_HOVER_U,
+        )
 
     # ------------------------------------------------------------------
     # Screen: Mode selection (with countdown)
     # ------------------------------------------------------------------
 
-    def _show_mode_selection(self) -> None:
+    def _render_backend_auth_banner(self) -> None:
+        auth_state = self._service_status.get("auth_state")
+        if not auth_state:
+            return
+        diagnostic = self._service_status.get("auth_diagnostic") or auth_state
+        authenticated = self._is_backend_authenticated()
+        displayed_state = auth_state
+        if auth_state == "AUTHENTICATED" and not authenticated:
+            displayed_state = "UNVERIFIED"
+            diagnostic = "Backend authentication has not been confirmed."
+        self._auth_status_label = self._status_label(
+            self.root,
+            f"Agent connection: {displayed_state} — {diagnostic}",
+            colour=ACCENT_GREEN if authenticated else ACCENT_WARN,
+        )
+
+    def _is_backend_authenticated(self) -> bool:
+        return (
+            self._service_status.get("enrolled") is True
+            and self._service_status.get("auth_state") == "AUTHENTICATED"
+        )
+
+    def _render_enrollment_pairing(self) -> None:
+        if self._is_backend_authenticated() or self._service_status.get("enrolled") is True:
+            return
+
+        frame = tk.Frame(self.root, bg=PANEL_BG, padx=12, pady=10)
+        frame.pack(fill="x", padx=28, pady=(8, 2))
+        self._enrollment_frame = frame
+        tk.Label(
+            frame,
+            text="CONNECT WORKSTATION",
+            font=self._font_btn,
+            bg=PANEL_BG,
+            fg=ACCENT_GREEN,
+        ).pack(anchor="w")
+        tk.Label(
+            frame,
+            text="Enrollment required. Enter the one-time code issued by an authorized "
+                 "Workstations admin. The Agent stores its device credential locally; "
+                 "it is never shown here.",
+            font=self._font_small,
+            bg=PANEL_BG,
+            fg=TEXT_DIM,
+            wraplength=390,
+            justify="left",
+        ).pack(anchor="w", pady=(3, 7))
+        self._enrollment_code_entry = tk.Entry(
+            frame,
+            font=self._font_body,
+            width=34,
+            show="•",
+            bg=DARK_BG,
+            fg=TEXT_LIGHT,
+            insertbackground=TEXT_LIGHT,
+        )
+        self._enrollment_code_entry.pack(fill="x", pady=(0, 6))
+        self._enrollment_status_label = tk.Label(
+            frame,
+            text="",
+            font=self._font_small,
+            bg=PANEL_BG,
+            fg=TEXT_DIM,
+            wraplength=390,
+            justify="left",
+        )
+        self._enrollment_status_label.pack(anchor="w")
+        self._btn(frame, "Connect Workstation", self._submit_workstation_enrollment_code, ACCENT_BLUE, BTN_HOVER_U)
+
+    def _submit_workstation_enrollment_code(self) -> None:
+        if self._enrollment_code_entry is None or self._enrollment_status_label is None:
+            return
+        code = self._enrollment_code_entry.get().strip()
+        self._enrollment_code_entry.delete(0, tk.END)
+        if not 32 <= len(code) <= 128:
+            self._enrollment_status_label.config(text="Enter the valid one-time code from Workstations.")
+            code = ""
+            return
+
+        try:
+            result = self.client.submit_workstation_enrollment_code(code)
+        except ServiceUnavailableError:
+            self._enrollment_status_label.config(text="Agent service is unavailable. Try again when it is running.")
+            code = ""
+            return
+        finally:
+            code = ""
+
+        data = result.get("data", result)
+        if not result.get("ok", True) or result.get("error") or data.get("error"):
+            self._enrollment_status_label.config(
+                text="Enrollment code was not accepted. Check that it is current and belongs to this workstation.",
+            )
+            return
+
+        self._enrollment_status_label.config(
+            text="Code handed securely to the Agent. Backend authentication is pending.",
+            fg=ACCENT_WARN,
+        )
+        if self._auth_status_label is not None:
+            self._auth_status_label.config(
+                text="Agent connection: ENROLLING — waiting for authenticated Agent connection.",
+                fg=ACCENT_WARN,
+            )
+        self._schedule_auth_refresh()
+
+    def _schedule_auth_refresh(self) -> None:
+        if self._auth_poll_job is not None:
+            return
+        if self._is_backend_authenticated():
+            return
+        self._auth_poll_job = self.root.after(3000, self._refresh_auth_status)
+
+    def _refresh_auth_status(self) -> None:
+        self._auth_poll_job = None
+        try:
+            response = self.client.get_status()
+            data = response.get("data", {})
+            if isinstance(data, dict):
+                self._service_status = data
+        except ServiceUnavailableError:
+            self._show_service_unavailable()
+            return
+
+        auth_state = self._service_status.get("auth_state", "UNKNOWN")
+        diagnostic = self._service_status.get("auth_diagnostic") or auth_state
+        authenticated = self._is_backend_authenticated()
+        displayed_state = auth_state
+        if auth_state == "AUTHENTICATED" and not authenticated:
+            displayed_state = "UNVERIFIED"
+            diagnostic = "Backend authentication has not been confirmed."
+        if self._auth_status_label is not None:
+            self._auth_status_label.config(
+                text=f"Agent connection: {displayed_state} — {diagnostic}",
+                fg=ACCENT_GREEN if authenticated else ACCENT_WARN,
+            )
+        if authenticated and self._enrollment_frame is not None:
+            self._enrollment_frame.pack_forget()
+            self._enrollment_frame = None
+        elif not authenticated:
+            self._schedule_auth_refresh()
+
+    def _show_mode_selection(self, notice: str | None = None) -> None:
         self._clear()
+        needs_enrollment = not self._is_backend_authenticated()
+        self._centre(520, 600 if needs_enrollment else 360)
         self._header(self.root)
+        self._render_backend_auth_banner()
+        self._render_enrollment_pairing()
         tk.Label(
             self.root, text="Select operating mode for this session:",
             font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT,
@@ -197,10 +414,34 @@ class SmartLabGuardianUI:
         )
         countdown_lbl.pack()
 
-        self._btn(self.root, "🎓  User / Student Mode",  self._select_user,  BTN_USER,  BTN_HOVER_U)
-        self._btn(self.root, "🔑  Administrator Mode",   self._select_admin, BTN_ADMIN, BTN_HOVER_A)
+        self._btn(self.root, "🎓  User / Student Mode", self._select_user, BTN_USER, BTN_HOVER_U)
+        self._admin_button = self._btn(
+            self.root,
+            "🔑  Administrator Mode",
+            self._select_admin,
+            BTN_ADMIN,
+            BTN_HOVER_A,
+        )
+        self._handoff_status_label = tk.Label(
+            self.root,
+            text=notice or "",
+            font=self._font_small,
+            bg=DARK_BG,
+            fg=ACCENT_WARN,
+            wraplength=440,
+        )
+        self._handoff_status_label.pack(pady=(2, 0))
+        if self._legacy_logout_retryable:
+            self._btn(
+                self.root,
+                "Retry native session logout",
+                self._logout_admin,
+                ACCENT_BLUE,
+                BTN_HOVER_U,
+            )
 
         self._tick_countdown()
+        self._schedule_auth_refresh()
 
     def _tick_countdown(self) -> None:
         if self._countdown_remaining <= 0:
@@ -216,15 +457,27 @@ class SmartLabGuardianUI:
 
     def _select_user(self) -> None:
         try:
-            self.client.request_user_mode()
+            result = self.client.request_user_mode()
         except ServiceUnavailableError:
-            pass
+            self._show_service_unavailable()
+            return
+        data = result.get("data", result)
+        if result.get("error") or data.get("error"):
+            self._connect_to_service()
+            return
+        self._service_status.update(data)
+        if data.get("mode_state") == "ADMIN_ACTIVE":
+            self._logout_admin()
+            return
         self._show_user_active()
 
     def _show_user_active(self) -> None:
         self._clear()
-        self._centre(500, 380)
+        needs_enrollment = not self._is_backend_authenticated()
+        self._centre(520, 640 if needs_enrollment else 380)
         self._header(self.root)
+        self._render_backend_auth_banner()
+        self._render_enrollment_pairing()
         tk.Label(
             self.root, text="🎓 USER / STUDENT MODE ACTIVE",
             font=self._font_title, bg=DARK_BG, fg=ACCENT_GREEN,
@@ -240,154 +493,53 @@ class SmartLabGuardianUI:
                  "Note: Passwords and sensitive personal data are NOT recorded.",
             font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT, justify="center", wraplength=440,
         ).pack(pady=(4, 10))
-        self._btn(self.root, "I UNDERSTAND", self.root.destroy, BTN_USER, BTN_HOVER_U)
-
-    # ------------------------------------------------------------------
-    # Admin mode — step 1: warning
-    # ------------------------------------------------------------------
+        self._btn(
+            self.root,
+            "I UNDERSTAND",
+            lambda: self._close_ui("student_acknowledged"),
+            BTN_USER,
+            BTN_HOVER_U,
+        )
+        self._schedule_auth_refresh()
 
     def _select_admin(self) -> None:
+        if self._handoff_in_progress:
+            return
+        self._handoff_in_progress = True
         if self._poll_job:
-            self.root.after_cancel(self._poll_job)
+            try:
+                self.root.after_cancel(self._poll_job)
+            except tk.TclError:
+                pass
             self._poll_job = None
+        if self._admin_button is not None:
+            self._admin_button.configure(state=tk.DISABLED)
+        if self._handoff_status_label is not None:
+            self._handoff_status_label.configure(text="Opening administrator sign-in…")
+
         try:
-            result = self.client.request_admin_mode()
-        except ServiceUnavailableError:
-            self._show_service_unavailable()
+            login_url = validate_dashboard_login_url(self.config.dashboard_login_url)
+            opened = webbrowser.open(login_url, new=2)
+        except (ValueError, webbrowser.Error, OSError) as exc:
+            self._handoff_failed(f"Could not open administrator sign-in: {exc}")
             return
 
-        data = result.get("data", result)
-        self._admin_event_id = data.get("event_id")
-        self._show_admin_warning()
-
-    def _show_admin_warning(self) -> None:
-        self._clear()
-        self._header(self.root)
-        tk.Label(
-            self.root, text="⚠️  RESTRICTED ACCESS",
-            font=self._font_title, bg=DARK_BG, fg=ACCENT_WARN,
-        ).pack(pady=(8, 2))
-        tk.Label(
-            self.root,
-            text="Administrator access is logged and monitored.\n"
-                 "Unauthorised access attempts are recorded.",
-            font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT, justify="center", wraplength=400,
-        ).pack(pady=8)
-        self._btn(self.root, "Continue to Authorization", self._show_login_form, BTN_ADMIN, BTN_HOVER_A)
-        self._btn(self.root, "Go Back",                   self._go_back,         ACCENT_BLUE, BTN_HOVER_U)
-
-    # ------------------------------------------------------------------
-    # Admin mode — step 2: login form
-    # ------------------------------------------------------------------
-
-    def _show_login_form(self) -> None:
-        self._clear()
-        self._header(self.root)
-        tk.Label(
-            self.root, text="Administrator Login",
-            font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT,
-        ).pack(pady=(8, 4))
-
-        form = tk.Frame(self.root, bg=DARK_BG)
-        form.pack()
-
-        tk.Label(form, text="Username:", font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT).grid(row=0, column=0, sticky="e", padx=6, pady=4)
-        self._username_entry = tk.Entry(form, font=self._font_body, width=22, bg=PANEL_BG, fg=TEXT_LIGHT, insertbackground=TEXT_LIGHT)
-        self._username_entry.grid(row=0, column=1, padx=6, pady=4)
-
-        tk.Label(form, text="Password:", font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT).grid(row=1, column=0, sticky="e", padx=6, pady=4)
-        self._password_entry = tk.Entry(form, font=self._font_body, width=22, show="●", bg=PANEL_BG, fg=TEXT_LIGHT, insertbackground=TEXT_LIGHT)
-        self._password_entry.grid(row=1, column=1, padx=6, pady=4)
-
-        self._login_status = tk.Label(self.root, text="", font=self._font_small, bg=DARK_BG, fg=ACCENT_WARN)
-        self._login_status.pack(pady=2)
-
-        self._btn(self.root, "Login", self._submit_login, BTN_ADMIN, BTN_HOVER_A)
-        self._btn(self.root, "Go Back", self._go_back,   ACCENT_BLUE, BTN_HOVER_U)
-
-        self._username_entry.focus_set()
-        self.root.bind("<Return>", lambda _: self._submit_login())
-
-    def _submit_login(self) -> None:
-        username = self._username_entry.get()
-        password = self._password_entry.get()
-        # Clear password widget immediately — before the IPC call returns
-        self._password_entry.delete(0, tk.END)
-
-        if not username or not password:
-            self._login_status.config(text="Username and password are required.")
-            return
-
-        self._login_status.config(text="Authenticating…", fg=ACCENT_GREEN)
-        self.root.update_idletasks()
-
-        # Send credentials to service via IPC (not to any other destination)
-        try:
-            result = self.client.submit_admin_login(
-                event_id=self._admin_event_id or "",
-                username=username,
-                password=password,
+        if not opened:
+            self._handoff_failed(
+                "Could not open the configured sign-in page. Check the default browser, "
+                "then retry or choose Student Mode."
             )
-        except ServiceUnavailableError:
-            self._login_status.config(text="Service unavailable during login.", fg=ACCENT_WARN)
-            return
-        finally:
-            # Ensure password local variable is cleared even on exception
-            password = ""  # noqa: F841
-
-        data = result.get("data", result)
-        if not result.get("ok", True) or result.get("error"):
-            self._login_status.config(text="Authentication failed. Check credentials.", fg=ACCENT_WARN)
             return
 
-        self._show_admin_active(data)
+        log_startup_event("administrator_browser_handoff")
+        self._close_ui("administrator_browser_handoff", request_student_mode=False)
 
-    # ------------------------------------------------------------------
-    # Admin active screen
-    # ------------------------------------------------------------------
-
-    def _show_admin_active(self, session_data: dict | None) -> None:
-        self._clear()
-        self._header(self.root)
-        tk.Label(
-            self.root, text="🔑 ADMINISTRATOR MODE ACTIVE",
-            font=self._font_title, bg=DARK_BG, fg=ACCENT_WARN,
-        ).pack(pady=(8, 4))
-
-        if session_data:
-            role     = session_data.get("role", "")
-            exp      = session_data.get("expires_at", "")[:19].replace("T", " ")
-            info_txt = f"Role: {role}\nSession expires: {exp} UTC"
-        else:
-            info_txt = "Session active"
-
-        tk.Label(
-            self.root, text=info_txt,
-            font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT, justify="center",
-        ).pack(pady=6)
-
-        self._session_status_lbl = tk.Label(self.root, text="", font=self._font_small, bg=DARK_BG, fg=TEXT_DIM)
-        self._session_status_lbl.pack()
-
-        self._btn(self.root, "Logout", self._logout_admin, ACCENT_BLUE, BTN_HOVER_U)
-        self._btn(self.root, "Close",  self.root.destroy,   "#444",    "#333")
-
-        # Begin polling session validity
-        self._poll_admin_session()
-
-    def _poll_admin_session(self) -> None:
-        try:
-            result = self.client.get_admin_session()
-            data = result.get("data", {})
-            mode_state = data.get("mode_state", "")
-            if mode_state in ("ADMIN_EXPIRED", "ADMIN_LOGGED_OUT", "USER"):
-                self._session_status_lbl.config(text="Session expired — returning to User Mode.", fg=ACCENT_WARN)
-                self.root.after(2000, self._show_mode_selection)
-                return
-        except ServiceUnavailableError:
-            self._session_status_lbl.config(text="Service unavailable.", fg=ACCENT_WARN)
-
-        self._poll_job = self.root.after(_POLL_INTERVAL_MS, self._poll_admin_session)
+    def _handoff_failed(self, message: str) -> None:
+        self._handoff_in_progress = False
+        if self._admin_button is not None:
+            self._admin_button.configure(state=tk.NORMAL)
+        if self._handoff_status_label is not None:
+            self._handoff_status_label.configure(text=message, fg=ACCENT_WARN)
 
     # ------------------------------------------------------------------
     # Go back / logout
@@ -396,19 +548,58 @@ class SmartLabGuardianUI:
     def _go_back(self) -> None:
         event_id = self._admin_event_id or ""
         try:
-            self.client.cancel_admin_mode(event_id)
+            result = self.client.cancel_admin_mode(event_id)
         except ServiceUnavailableError:
-            pass
+            self._show_service_unavailable()
+            return
+        if result.get("error"):
+            self._connect_to_service()
+            return
         self._admin_event_id = None
+        self._service_status["mode_state"] = "USER"
         self._show_mode_selection()
 
     def _logout_admin(self) -> None:
         try:
-            self.client.logout_admin()
+            result = self.client.logout_admin()
         except ServiceUnavailableError:
-            pass
-        self._admin_event_id = None
-        self._show_mode_selection()
+            self._show_service_unavailable()
+            return
+        data = result.get("data", result)
+        self._legacy_logout_pending = data.get("server_revoked") is False
+        self._legacy_logout_retryable = bool(data.get("retryable", False))
+        self._service_status["mode_state"] = data.get("mode_state", "USER")
+        notice = None
+        if self._legacy_logout_pending:
+            if self._legacy_logout_retryable:
+                notice = (
+                    "The native session is inactive on this workstation, but server logout "
+                    "could not be confirmed. Retry logout; server-side expiry remains authoritative."
+                )
+            else:
+                notice = (
+                    "The native session is inactive on this workstation, but server logout "
+                    "could not be attempted. Server-side expiry remains authoritative."
+                )
+        self._show_mode_selection(notice=notice)
+
+    def _on_window_close(self) -> None:
+        self._close_ui("window_close")
+
+    def _close_ui(self, reason: str, *, request_student_mode: bool = True) -> None:
+        if self._exit_logged:
+            return
+        if request_student_mode and self._service_status.get("mode_state") != "ADMIN_ACTIVE":
+            try:
+                result = self.client.request_user_mode()
+                data = result.get("data", result)
+                if result.get("error") or data.get("error"):
+                    reason = "cancellation_rejected_on_close"
+            except ServiceUnavailableError:
+                reason = "service_unavailable_on_close"
+        self._exit_logged = True
+        log_startup_event("ui_exit", reason=reason)
+        self.root.destroy()
 
     # ------------------------------------------------------------------
     # Run
@@ -416,13 +607,17 @@ class SmartLabGuardianUI:
 
     def run(self) -> None:
         self.root.mainloop()
+        if not self._exit_logged:
+            self._exit_logged = True
+            log_startup_event("ui_exit", reason="mainloop_returned")
 
 
 def launch() -> None:
     """Start the interactive UI.  Call from agent/ui/__main__.py."""
     try:
         app = SmartLabGuardianUI()
+        log_startup_event("ui_started")
         app.run()
     except tk.TclError as exc:
-        # Running headless (no display) — not an error for the service.
+        log_startup_failure("Cannot initialize the interactive UI", exc)
         raise SystemExit(f"Cannot start UI (no display?): {exc}") from exc

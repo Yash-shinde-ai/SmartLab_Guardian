@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import AppRouter from './router';
+import { ApiClient } from './services/api';
 
 describe('SmartLab Guardian dashboard', () => {
     let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>;
@@ -44,10 +45,30 @@ describe('SmartLab Guardian dashboard', () => {
         expect(window.localStorage.getItem('access_token')).toBeNull();
     });
 
+    it('clears the session and redirects when a protected API request returns 401', async () => {
+        window.localStorage.setItem('access_token', 'revoked-token');
+
+        render(<AppRouter />);
+        await screen.findByRole('button', { name: 'Sign out' });
+        fetchMock.mockResolvedValue(new Response(
+            JSON.stringify({ detail: 'Authentication required' }),
+            { status: 401 },
+        ));
+
+        await act(async () => {
+            await expect(ApiClient.getDevices()).rejects.toThrow('Authentication required');
+        });
+
+        await waitFor(() => expect(window.location.pathname).toBe('/login'));
+        await screen.findByText('Welcome Back!', {}, { timeout: 5000 });
+        expect(window.localStorage.getItem('access_token')).toBeNull();
+    });
+
     it('invokes server-side logout when clicking Sign Out in DashboardLayout', async () => {
         window.localStorage.setItem('access_token', 'active-token');
         window.localStorage.setItem('role', 'SUPER_ADMIN');
         window.localStorage.setItem('expires_at', new Date(Date.now() + 600_000).toISOString());
+        const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
 
         render(<AppRouter />);
 
@@ -65,6 +86,277 @@ describe('SmartLab Guardian dashboard', () => {
                 }),
             ),
         );
-        await waitFor(() => expect(window.localStorage.getItem('access_token')).toBeNull());
+        const logoutCall = fetchMock.mock.calls.find(
+            ([input]) => String(input) === '/api/v1/auth/admin/logout',
+        );
+        expect(logoutCall?.[1]?.body).toBeUndefined();
+        await waitFor(() => expect(alert).toHaveBeenCalledWith('Signed out successfully.'));
+        await waitFor(() => expect(window.location.pathname).toBe('/login'));
+        await screen.findByText('Welcome Back!', {}, { timeout: 5000 });
+        expect(window.localStorage.getItem('access_token')).toBeNull();
+        expect(window.location.pathname).toBe('/login');
+    });
+
+    it.each([401, 403])('shows an already-expired notice after logout returns %s', async (status) => {
+        window.localStorage.setItem('access_token', 'expired-server-token');
+        const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+        fetchMock.mockImplementation((input) => {
+            if (String(input).endsWith('/auth/admin/logout')) {
+                return Promise.resolve(new Response(null, { status }));
+            }
+            return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        });
+
+        render(<AppRouter />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Sign out' }));
+
+        await waitFor(() => expect(alert).toHaveBeenCalledWith('Your session had already expired.'));
+        await waitFor(() => expect(window.location.pathname).toBe('/login'));
+        await screen.findByText('Welcome Back!', {}, { timeout: 5000 });
+        expect(window.localStorage.getItem('access_token')).toBeNull();
+    });
+
+    it('keeps the session and offers retry or local clearing after a network failure', async () => {
+        window.localStorage.setItem('access_token', 'active-token');
+        const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+        let logoutAttempts = 0;
+        fetchMock.mockImplementation((input) => {
+            if (String(input).endsWith('/auth/admin/logout')) {
+                logoutAttempts += 1;
+                if (logoutAttempts === 1) return Promise.reject(new TypeError('network detail'));
+                return Promise.resolve(new Response(null, { status: 200 }));
+            }
+            return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        });
+
+        render(<AppRouter />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Sign out' }));
+
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+            'The server session may remain valid until it expires.',
+        );
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Clear this browser session anyway' })).toBeInTheDocument();
+        expect(window.localStorage.getItem('access_token')).toBe('active-token');
+
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        await waitFor(() => expect(alert).toHaveBeenCalledWith('Signed out successfully.'));
+        await waitFor(() => expect(window.location.pathname).toBe('/login'));
+        await screen.findByText('Welcome Back!', {}, { timeout: 5000 });
+        expect(window.localStorage.getItem('access_token')).toBeNull();
+        expect(logoutAttempts).toBe(2);
+    });
+
+    it('can clear only the browser session after logout cannot be confirmed', async () => {
+        window.localStorage.setItem('access_token', 'active-token');
+        const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+        fetchMock.mockImplementation((input) => {
+            if (String(input).endsWith('/auth/admin/logout')) {
+                return Promise.reject(new TypeError('network detail'));
+            }
+            return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        });
+
+        render(<AppRouter />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Sign out' }));
+        await screen.findByRole('alert');
+        fireEvent.click(screen.getByRole('button', { name: 'Clear this browser session anyway' }));
+
+        expect(alert).toHaveBeenCalledWith(
+            'This browser session was cleared. The server session may remain valid until it expires.',
+        );
+        await waitFor(() => expect(window.location.pathname).toBe('/login'));
+        await screen.findByText('Welcome Back!', {}, { timeout: 5000 });
+        expect(window.localStorage.getItem('access_token')).toBeNull();
+        expect(alert).not.toHaveBeenCalledWith('Signed out successfully.');
+    });
+
+    it('does not send concurrent logout requests after repeated clicks', async () => {
+        window.localStorage.setItem('access_token', 'active-token');
+        const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+        let resolveLogout: (response: Response) => void = () => {
+            throw new Error('Logout response was not initialized.');
+        };
+        fetchMock.mockImplementation((input) => {
+            if (String(input).endsWith('/auth/admin/logout')) {
+                return new Promise<Response>((resolve) => {
+                    resolveLogout = resolve;
+                });
+            }
+            return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        });
+
+        render(<AppRouter />);
+        const signOutButton = await screen.findByRole('button', { name: 'Sign out' });
+        fireEvent.click(signOutButton);
+        fireEvent.click(signOutButton);
+
+        await waitFor(() => expect(
+            fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/auth/admin/logout')),
+        ).toHaveLength(1));
+        resolveLogout(new Response(null, { status: 204 }));
+        await waitFor(() => expect(alert).toHaveBeenCalledWith('Signed out successfully.'));
+    });
+
+    it('retains session and offers retry or local clear after a 5xx logout failure', async () => {
+        window.localStorage.setItem('access_token', 'active-token');
+        window.localStorage.setItem('role', 'SUPER_ADMIN');
+        window.localStorage.setItem('admin_id', 'admin-1');
+        fetchMock.mockImplementation((input) => {
+            if (String(input).endsWith('/auth/admin/logout')) {
+                return Promise.resolve(new Response(null, { status: 503 }));
+            }
+            return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        });
+
+        render(<AppRouter />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Sign out' }));
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 503');
+        expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Clear this browser session anyway' })).toBeInTheDocument();
+        expect(window.localStorage.getItem('access_token')).toBe('active-token');
+        expect(window.localStorage.getItem('role')).toBe('SUPER_ADMIN');
+        expect(window.localStorage.getItem('admin_id')).toBe('admin-1');
+        expect(window.location.pathname).toBe('/dashboard');
+    });
+
+    it('redirects unauthenticated dashboard access to /login and allows login to access protected dashboard', async () => {
+        fetchMock.mockImplementation((input) => {
+            const url = String(input);
+            if (url === '/api/v1/admin/access-attempt') {
+                return Promise.resolve(new Response(JSON.stringify({ status: 'PENDING' }), { status: 200 }));
+            }
+            if (url === '/api/v1/auth/admin/login') {
+                return Promise.resolve(new Response(JSON.stringify({
+                    access_token: 'fresh-login-token',
+                    role: 'SUPER_ADMIN',
+                    admin_id: 'admin-1',
+                    expires_at: new Date(Date.now() + 600_000).toISOString(),
+                }), { status: 200 }));
+            }
+            return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        });
+
+        render(<AppRouter />);
+        await screen.findByText('Welcome Back!', {}, { timeout: 5000 });
+        expect(window.location.pathname).toBe('/login');
+
+        fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'superadmin' } });
+        fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'AdminPass123!' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+
+        await waitFor(() => expect(window.location.pathname).toBe('/dashboard'), { timeout: 5000 });
+        await screen.findByRole('button', { name: 'Sign out' }, { timeout: 5000 });
+        expect(window.localStorage.getItem('access_token')).toBe('fresh-login-token');
+        expect(window.localStorage.getItem('role')).toBe('SUPER_ADMIN');
+        expect(fetchMock).toHaveBeenCalledWith('/api/v1/devices', expect.anything());
+    });
+
+    it('clears the session and redirects via React Router when WebSocket closes with policy code 1008', async () => {
+        class TrackingWebSocket {
+            static instances: TrackingWebSocket[] = [];
+            static readonly CONNECTING = 0;
+            static readonly OPEN = 1;
+            static readonly CLOSING = 2;
+            static readonly CLOSED = 3;
+            readonly CONNECTING = 0;
+            readonly OPEN = 1;
+            readonly CLOSING = 2;
+            readonly CLOSED = 3;
+            readyState = 1;
+            onopen: (() => void) | null = null;
+            onclose: ((event?: { code?: number }) => void) | null = null;
+            onmessage: ((event: any) => void) | null = null;
+            onerror: (() => void) | null = null;
+            constructor(_url: string, _protocols?: string | string[]) {
+                TrackingWebSocket.instances.push(this);
+            }
+            send(_data: string) {}
+            close() {
+                this.readyState = 3;
+                this.onclose?.();
+            }
+        }
+        const originalWebSocket = globalThis.WebSocket;
+        globalThis.WebSocket = TrackingWebSocket as any;
+        window.localStorage.setItem('access_token', 'active-ws-token');
+        window.localStorage.setItem('role', 'SUPER_ADMIN');
+        window.localStorage.setItem('expires_at', new Date(Date.now() + 600_000).toISOString());
+
+        try {
+            render(<AppRouter />);
+            await screen.findByRole('button', { name: 'Sign out' });
+            await waitFor(() => expect(TrackingWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+
+            const ws = TrackingWebSocket.instances[0];
+            await act(async () => {
+                ws.onopen?.();
+                ws.readyState = 3;
+                ws.onclose?.({ code: 1008 });
+            });
+
+            await waitFor(() => expect(window.location.pathname).toBe('/login'));
+            await screen.findByText('Welcome Back!', {}, { timeout: 5000 });
+            expect(window.localStorage.getItem('access_token')).toBeNull();
+            expect(window.localStorage.getItem('role')).toBeNull();
+        } finally {
+            globalThis.WebSocket = originalWebSocket;
+        }
+    });
+
+    it('clears session and redirects via React Router when local session expires before WebSocket reconnect', async () => {
+        class TrackingWebSocket {
+            static instances: TrackingWebSocket[] = [];
+            static readonly CONNECTING = 0;
+            static readonly OPEN = 1;
+            static readonly CLOSING = 2;
+            static readonly CLOSED = 3;
+            readonly CONNECTING = 0;
+            readonly OPEN = 1;
+            readonly CLOSING = 2;
+            readonly CLOSED = 3;
+            readyState = 1;
+            onopen: (() => void) | null = null;
+            onclose: ((event?: { code?: number }) => void) | null = null;
+            onmessage: ((event: any) => void) | null = null;
+            onerror: (() => void) | null = null;
+            constructor(_url: string, _protocols?: string | string[]) {
+                TrackingWebSocket.instances.push(this);
+            }
+            send(_data: string) {}
+            close() {
+                this.readyState = 3;
+                this.onclose?.();
+            }
+        }
+        const originalWebSocket = globalThis.WebSocket;
+        globalThis.WebSocket = TrackingWebSocket as any;
+        window.localStorage.setItem('access_token', 'expiring-ws-token');
+        window.localStorage.setItem('role', 'SUPER_ADMIN');
+        window.localStorage.setItem('expires_at', new Date(Date.now() + 600_000).toISOString());
+
+        try {
+            render(<AppRouter />);
+            await screen.findByRole('button', { name: 'Sign out' });
+            await waitFor(() => expect(TrackingWebSocket.instances.length).toBeGreaterThanOrEqual(1));
+
+            const ws = TrackingWebSocket.instances[0];
+            await act(async () => {
+                ws.onopen?.();
+                // Simulate local token expiry before transient disconnect reconnect fires
+                window.localStorage.setItem('expires_at', new Date(Date.now() - 1000).toISOString());
+                ws.readyState = 3;
+                ws.onclose?.({ code: 1006 });
+            });
+
+            await waitFor(() => expect(window.location.pathname).toBe('/login'), { timeout: 5000 });
+            await screen.findByText('Welcome Back!', {}, { timeout: 5000 });
+            expect(window.localStorage.getItem('access_token')).toBeNull();
+            expect(window.localStorage.getItem('role')).toBeNull();
+            expect(TrackingWebSocket.instances).toHaveLength(1);
+        } finally {
+            globalThis.WebSocket = originalWebSocket;
+        }
     });
 });

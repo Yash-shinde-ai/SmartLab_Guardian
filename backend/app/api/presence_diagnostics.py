@@ -37,7 +37,7 @@ async def report_presence_diagnostics(
     Zero raw image or video data is accepted or stored.
     """
     device = db.get(Device, report.device_id)
-    if device is None:
+    if device is None or device.decommissioned_at is not None:
         raise HTTPException(status_code=404, detail="Device not registered")
 
     record_diagnostics_report(report)
@@ -69,7 +69,10 @@ def get_presence_diagnostics(
     """
     if device_id is None:
         # Resolve to first accessible workstation for the caller's scope
-        query = db.query(Device).filter(Device.device_id != "WEB_DASHBOARD")
+        query = db.query(Device).filter(
+            Device.device_id != "WEB_DASHBOARD",
+            Device.decommissioned_at.is_(None),
+        )
         if session.role != "SUPER_ADMIN":
             assigned_lab_ids = [
                 row[0]

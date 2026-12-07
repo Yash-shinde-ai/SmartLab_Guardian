@@ -2,6 +2,8 @@ export interface Device {
   device_id: string;
   pc_number: string;
   device_name: string;
+  hostname?: string | null;
+  details?: string | null;
   lab_name: string;
   lab_id: string | null;
   last_seen_at: string | null;
@@ -54,6 +56,52 @@ export interface Lab {
   description: string | null;
   total_devices: number;
   online_devices: number;
+}
+
+export type WorkstationEnrollmentState =
+  | 'NOT_ENROLLED'
+  | 'PENDING'
+  | 'ENROLLING'
+  | 'ACTIVE'
+  | 'FAILED'
+  | 'REVOKED';
+
+export interface WorkstationEnrollment {
+  device_id: string;
+  pc_number: string;
+  device_name: string;
+  hostname?: string | null;
+  details?: string | null;
+  lab_id: string | null;
+  lab_name: string;
+  status: WorkstationEnrollmentState;
+  last_seen_at: string | null;
+  expires_at: string | null;
+}
+
+export interface WorkstationUpdate {
+  device_name: string;
+  hostname: string | null;
+  details: string | null;
+  lab_id: string;
+}
+
+export interface WorkstationDecommission {
+  device_id: string;
+  status: 'DECOMMISSIONED';
+  decommissioned_at: string;
+}
+
+export interface WorkstationEnrollmentIssue extends WorkstationEnrollment {
+  status: 'PENDING';
+  expires_at: string;
+  enrollment_code: string;
+}
+
+export interface DeviceTokenActionResponse {
+  device_id: string;
+  status: string;
+  enrolled: boolean;
 }
 
 export interface WebActivity {
@@ -157,6 +205,56 @@ export interface LabScheduleCreate {
   enabled: boolean;
 }
 
+export interface MonitoringPolicy {
+  policy_id: string;
+  lab_id: string | null;
+  policy_name: string;
+  version: number;
+  effective_from: string;
+  effective_until: string | null;
+  idle_threshold_seconds: number;
+  minimum_confidence: number | null;
+  warning_duration_seconds: number;
+  allowed_shutdown_start: string | null;
+  allowed_shutdown_end: string | null;
+  protected_workloads: string;
+  presence_required: boolean;
+  enabled: boolean;
+  created_by: string;
+}
+
+export interface MonitoringPolicyCreate {
+  lab_id?: string | null;
+  policy_name: string;
+  effective_from: string;
+  effective_until?: string | null;
+  idle_threshold_seconds: number;
+  minimum_confidence?: number | null;
+  warning_duration_seconds?: number;
+  allowed_shutdown_start?: string | null;
+  allowed_shutdown_end?: string | null;
+  protected_workloads?: string[];
+  presence_required?: boolean;
+  enabled?: boolean;
+}
+
+export interface PolicyMutationResponse {
+  policy_id: string;
+  version: number;
+}
+
+export interface PolicyStatusUpdateResponse {
+  policy_id: string;
+  version: number;
+  enabled: boolean;
+}
+
+export interface PolicyArchiveResponse {
+  status: string;
+  policy_id: string;
+  version: number;
+}
+
 export interface DashboardStats {
   total_labs: number;
   total_workstations: number;
@@ -189,6 +287,7 @@ export interface AuditLogItem {
 }
 
 export interface EnergyAssumptions {
+  active_wattage?: number;
   idle_wattage: number;
   standby_wattage: number;
   delta_wattage: number;
@@ -240,6 +339,38 @@ export interface LabEnergyAnalytics {
   cost_saved: number | null;
   co2_avoided_kg: number | null;
   workstations: DeviceEnergyAnalytics[];
+  energy_consumed_kwh?: number;
+  estimated_cost?: number | null;
+  active_duration_seconds?: number;
+  idle_duration_seconds?: number;
+  background_work_duration_seconds?: number;
+}
+
+export interface EnergySeriesPoint {
+  bucket_start: string;
+  bucket_end: string;
+  label: string;
+  energy_consumed_kwh: number;
+  estimated_cost: number | null;
+  active_duration_seconds: number;
+  idle_duration_seconds: number;
+  background_work_duration_seconds: number;
+}
+
+export interface DeviceEnergyDurationAnalytics {
+  device_id: string;
+  pc_number: string;
+  device_name: string;
+  lab_id: string | null;
+  lab_name: string;
+  start_time: string | null;
+  end_time: string | null;
+  energy_consumed_kwh: number;
+  estimated_cost: number | null;
+  active_duration_seconds: number;
+  idle_duration_seconds: number;
+  background_work_duration_seconds: number;
+  measurement_type: string;
 }
 
 export interface EnergyAnalyticsResponse {
@@ -268,6 +399,17 @@ export interface EnergyAnalyticsResponse {
   total_cost_saved: number | null;
   co2_avoided_kg: number | null;
   labs: LabEnergyAnalytics[];
+  total_energy_consumed_kwh?: number;
+  estimated_cost?: number | null;
+  active_devices?: number;
+  average_consumption_kwh_per_device?: number;
+  idle_energy_consumed_kwh?: number;
+  active_duration_seconds?: number;
+  idle_duration_seconds?: number;
+  background_work_duration_seconds?: number;
+  granularity?: string;
+  series?: EnergySeriesPoint[];
+  devices?: DeviceEnergyDurationAnalytics[];
 }
 
 export interface PresenceDiagnosticsResponse {
@@ -326,6 +468,8 @@ export interface EnergyEstimationResponse {
   consumption: EnergyConsumptionEstimate;
   potential_savings: PotentialSavingsEstimate | null;
   is_calibrated: boolean;
+  physically_verified_power_off: boolean;
+  verification_note: string;
   profile_note: string;
   read_only: boolean;
 }
@@ -381,7 +525,260 @@ export interface AlertSummary {
 export interface AlertsListResponse {
   alerts: Alert[];
   summary: AlertSummary;
+  filtered_count?: number;
+  limit?: number;
+  offset?: number;
 }
+
+export type OverrideBackendStatus = 'ACTIVE' | 'EXPIRED' | 'CANCELLED' | string;
+
+export interface WorkstationOverride {
+  override_id: string;
+  device_id: string;
+  admin_session_id: string;
+  reason: string;
+  started_at: string;
+  expires_at: string;
+  status: OverrideBackendStatus;
+}
+
+export interface WorkstationOverrideCreate {
+  reason: string;
+  expires_at: string;
+}
+
+export interface WorkstationOverrideExtend {
+  expires_at: string;
+  reason?: string | null;
+}
+
+export interface OverrideCancelResponse {
+  status: string;
+}
+
+export type ReportCategory =
+  | 'WORKSTATION_ACTIVITY'
+  | 'ENERGY_USAGE'
+  | 'IDLE_UTILIZATION'
+  | 'ALERTS_INCIDENTS'
+  | 'ADMINISTRATIVE_AUDIT';
+
+export type ReportTimeRange = 'today' | 'week' | 'month' | 'all' | 'custom';
+export type ReportGranularity = 'daily' | 'weekly' | 'monthly';
+
+export interface ReportAppliedFilters {
+  category: string;
+  time_range: string;
+  start_time: string | null;
+  end_time: string | null;
+  lab_id: string | null;
+  lab_name: string | null;
+  device_id: string | null;
+  device_label: string | null;
+  granularity: string;
+  status_filter: string | null;
+  severity_filter: string | null;
+  search: string | null;
+}
+
+export interface ReportDataCoverage {
+  total_devices_in_scope: number;
+  online_devices: number;
+  offline_devices: number;
+  fresh_telemetry_devices: number;
+  stale_or_missing_telemetry_devices: number;
+  fresh_activity_devices: number;
+  stale_or_missing_activity_devices: number;
+  devices_with_period_evidence: number;
+  data_coverage_percent: number | null;
+  latest_telemetry_at: string | null;
+  latest_activity_at: string | null;
+  freshness_threshold_seconds: number;
+  offline_threshold_seconds: number;
+  coverage_status: 'GOOD' | 'PARTIAL' | 'STALE' | 'NO_DATA' | string;
+  data_notes: string[];
+}
+
+export interface ReportOverviewSummary {
+  total_labs: number;
+  total_workstations: number;
+  online_workstations: number;
+  offline_workstations: number;
+  active_workstations: number;
+  idle_workstations: number;
+  background_workstations: number;
+  likely_unused_workstations: number;
+  unknown_workstations: number;
+  average_utilization_percent: number | null;
+  active_duration_seconds: number;
+  idle_duration_seconds: number;
+  background_work_duration_seconds: number;
+  unused_idle_share_percent: number | null;
+  total_energy_consumed_kwh: number | null;
+  idle_energy_consumed_kwh: number | null;
+  total_potential_energy_avoided_kwh: number | null;
+  estimated_consumption_cost: number | null;
+  potential_cost_avoided: number | null;
+  co2_avoided_kg: number | null;
+  currency: string;
+  is_energy_estimated: boolean;
+  is_energy_measured: boolean;
+  physically_verified_power_off: boolean;
+  measurement_type: string;
+  energy_verification_note: string;
+  total_alerts: number;
+  open_alerts: number;
+  acknowledged_alerts: number;
+  resolved_alerts: number;
+  critical_alerts: number;
+  warning_alerts: number;
+  info_alerts: number;
+  mean_alert_resolution_minutes: number | null;
+  total_shutdown_events: number;
+  completed_shutdown_events: number;
+  cancelled_shutdown_events: number;
+  failed_shutdown_events: number;
+  simulated_shutdown_events: number;
+  active_overrides_count: number;
+  enabled_schedules_count: number;
+  active_policies_count: number;
+  audit_events_total: number | null;
+  audit_events_denied: number | null;
+}
+
+export interface ReportAuditAccess {
+  authorized: boolean;
+  reason: string | null;
+}
+
+export interface ReportTrendPoint {
+  label: string;
+  bucket_start: string | null;
+  bucket_end: string | null;
+  primary_value: number;
+  secondary_value: number | null;
+  tertiary_value: number | null;
+}
+
+export interface ReportBreakdownPoint {
+  name: string;
+  value: number;
+  tone: string;
+}
+
+export interface ReportWorkstationRow {
+  device_id: string;
+  pc_number: string;
+  device_name: string;
+  lab_id: string | null;
+  lab_name: string;
+  current_state: string;
+  decision: string;
+  reason: string;
+  telemetry_fresh: boolean;
+  activity_fresh: boolean;
+  cpu_percent: number | null;
+  memory_percent: number | null;
+  disk_percent: number | null;
+  idle_seconds: number | null;
+  active_duration_seconds: number;
+  idle_duration_seconds: number;
+  background_work_duration_seconds: number;
+  utilization_percent: number | null;
+  energy_consumed_kwh: number;
+  potential_energy_avoided_kwh: number;
+  estimated_cost: number | null;
+  shutdown_events_count: number;
+  simulated_events_count: number;
+  active_override_count: number;
+  last_seen_at: string | null;
+  data_status: string;
+}
+
+export interface ReportEnergyRow {
+  device_id: string;
+  pc_number: string;
+  device_name: string;
+  lab_id: string | null;
+  lab_name: string;
+  energy_consumed_kwh: number;
+  estimated_cost: number | null;
+  saved_hours: number;
+  potential_energy_avoided_kwh: number;
+  potential_cost_avoided: number | null;
+  co2_avoided_kg: number | null;
+  shutdown_commands_dispatched_count: number;
+  simulated_events_count: number;
+  incomplete_or_failed_events_count: number;
+  active_duration_seconds: number;
+  idle_duration_seconds: number;
+  background_work_duration_seconds: number;
+  measurement_type: string;
+}
+
+export interface ReportAlertRow {
+  alert_id: string;
+  title: string;
+  severity: string;
+  category: string;
+  status: string;
+  lab_id: string | null;
+  lab_name: string | null;
+  device_id: string | null;
+  pc_number: string | null;
+  source: string;
+  system_decision: string | null;
+  created_at: string;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
+}
+
+export interface ReportAuditRow {
+  event_id: string;
+  recorded_at: string;
+  admin_id: string;
+  admin_username: string | null;
+  admin_role: string | null;
+  resource_type: string;
+  resource_id: string;
+  resource_lab_id: string;
+  lab_name: string | null;
+  result: string;
+}
+
+export interface ReportResponse {
+  category: ReportCategory | string;
+  generated_at: string;
+  timezone: string;
+  reporting_period: string;
+  start_time: string | null;
+  end_time: string;
+  applied_filters: ReportAppliedFilters;
+  coverage: ReportDataCoverage;
+  summary: ReportOverviewSummary;
+  audit_access: ReportAuditAccess;
+  trend_series: ReportTrendPoint[];
+  breakdown_series: ReportBreakdownPoint[];
+  workstation_rows: ReportWorkstationRow[];
+  energy_rows: ReportEnergyRow[];
+  alert_rows: ReportAlertRow[];
+  audit_rows: ReportAuditRow[];
+  assumptions: Record<string, unknown>;
+}
+
+export interface ReportQueryParams {
+  category?: ReportCategory | string;
+  time_range?: ReportTimeRange;
+  start_time?: string;
+  end_time?: string;
+  lab_id?: string;
+  device_id?: string;
+  granularity?: ReportGranularity;
+  status_filter?: string;
+  severity_filter?: string;
+  search?: string;
+}
+
 
 
 

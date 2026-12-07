@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class AlertResponse(BaseModel):
@@ -29,13 +29,21 @@ class AlertResponse(BaseModel):
 class AlertCreate(BaseModel):
     device_id: Optional[str] = None
     lab_id: Optional[str] = None
-    title: str
-    description: str
+    title: str = Field(min_length=1, max_length=255)
+    description: str = Field(min_length=1, max_length=2000)
     severity: str = "INFO"
     category: str = "System"
     source: str = "System Monitor"
     system_decision: Optional[str] = None
     ai_assessment: Optional[str] = None
+
+    @field_validator("title", "description")
+    @classmethod
+    def validate_non_blank_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Value must not be empty")
+        return cleaned
 
 
 class AlertSummaryResponse(BaseModel):
@@ -49,3 +57,6 @@ class AlertSummaryResponse(BaseModel):
 class AlertsListResponse(BaseModel):
     alerts: list[AlertResponse]
     summary: AlertSummaryResponse
+    filtered_count: int = 0
+    limit: int = 100
+    offset: int = 0

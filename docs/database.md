@@ -13,16 +13,13 @@ Run migrations with:
 python -m alembic -c alembic.ini upgrade head
 ```
 
-The current head includes structured `maintenance_records` and
-`maintenance_audit_events` tables. Maintenance history is ordered by
-`maintenance_date DESC`, then `created_at DESC`, then `record_id DESC`.
+The current head revision is `b7e34a9c1d20` (following `001_initial` through `ea81c9d4b620`, including `maintenance_records`, `maintenance_audit_events`, `alerts`, durable `is_fresh`, `auth_failure_records` / `client_identity`, hashed `device_token_hash`, `workstation_enrollments`, and workstation inventory/decommission fields). Maintenance history is ordered by `maintenance_date DESC`, then `created_at DESC`, then `record_id DESC`.
 
-To preserve existing SQLite data, first run Alembic against the empty target,
-then validate and copy the backup with the controlled transfer utility:
+To preserve existing SQLite data (either at head `b7e34a9c1d20` or the legacy archived `167392cf5922` backup revision), first run Alembic against the empty target (`upgrade head`), then validate and copy the backup with the controlled transfer utility:
 
 ```powershell
 python scripts\migrate_sqlite_to_postgres.py .\smartlab.db.backup_YYYYMMDD_HHMMSS --dry-run
-python scripts\migrate_sqlite_to_postgres.py .\smartlab.db.backup_YYYYMMDD_HHMMSS
+python scripts\migrate_sqlite_to_postgres.py .\smartlab.db.backup_YYYYMMDD_HHMMSS --execute
 ```
 
 The utility refuses missing target tables and conflicting primary keys, and its

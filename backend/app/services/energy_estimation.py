@@ -58,6 +58,9 @@ class EnergyDataQualityError(ValueError):
     pass
 
 
+MAX_TARIFF_PER_KWH = 10_000.0
+
+
 def _validate_finite_non_negative(value: float, name: str) -> float:
     """Validate that a numeric parameter is finite and non-negative."""
     if not isinstance(value, (int, float)):
@@ -104,9 +107,16 @@ class TariffConfig:
     label: str = "Standard Institutional Electricity Tariff"
 
     def __post_init__(self) -> None:
-        _validate_finite_non_negative(self.rate_per_kwh, "rate_per_kwh")
-        if not self.currency or not self.currency.strip():
-            raise EnergyDataQualityError("Tariff 'currency' must not be empty")
+        rate = _validate_finite_non_negative(self.rate_per_kwh, "rate_per_kwh")
+        if rate > MAX_TARIFF_PER_KWH:
+            raise EnergyDataQualityError(
+                f"'rate_per_kwh' cannot exceed {MAX_TARIFF_PER_KWH:g}"
+            )
+        currency = self.currency.strip().upper() if self.currency else ""
+        if len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+            raise EnergyDataQualityError("Tariff currency must be a three-letter ISO currency code")
+        object.__setattr__(self, "rate_per_kwh", rate)
+        object.__setattr__(self, "currency", currency)
 
 
 @dataclass(frozen=True)
@@ -254,20 +264,19 @@ class EnergyEstimationService:
     ) -> EnergyCalculationResult:
         """
         Estimate energy consumed while in a specific workstation state.
-        If measured_watts is provided, it is labeled as MEASURED rather than ESTIMATED.
+        Caller-supplied wattage is an unverified estimate, not measurement evidence.
         """
         _validate_finite_non_negative(duration_seconds, "duration_seconds")
 
-        # Future hybrid operation: measured power takes precedence and is labeled MEASURED
         if measured_watts is not None:
-            valid_measured = _validate_finite_non_negative(measured_watts, "measured_watts")
+            valid_custom = _validate_finite_non_negative(measured_watts, "measured_watts")
             return cls.calculate_energy(
-                power_watts=valid_measured,
+                power_watts=valid_custom,
                 duration_seconds=duration_seconds,
                 tariff=tariff,
-                measurement_type=MeasurementType.MEASURED,
-                power_method=PowerMethod.HARDWARE_MEASURED,
-                is_calibrated=True,
+                measurement_type=MeasurementType.ESTIMATED,
+                power_method=PowerMethod.PROFILE_CUSTOM,
+                is_calibrated=False,
             )
 
         resolved_profile = profile if profile is not None else cls.get_default_power_profile()
@@ -358,10 +367,13 @@ class EnergyEstimationService:
         Load standard power profile from environment variables or illustrative defaults.
         Clearly records that uncalibrated defaults are assumptions.
         """
-        active = float(os.getenv("SMARTLAB_POWER_ACTIVE_WATTS", "120.0"))
-        idle = float(os.getenv("SMARTLAB_POWER_IDLE_WATTS", "65.0"))
-        sleep = float(os.getenv("SMARTLAB_POWER_SLEEP_WATTS", "2.0"))
-        off = float(os.getenv("SMARTLAB_POWER_OFF_WATTS", "1.0"))
+        try:
+            active = float(os.getenv("SMARTLAB_POWER_ACTIVE_WATTS", "120.0"))
+            idle = float(os.getenv("SMARTLAB_POWER_IDLE_WATTS", "65.0"))
+            sleep = float(os.getenv("SMARTLAB_POWER_SLEEP_WATTS", "2.0"))
+            off = float(os.getenv("SMARTLAB_POWER_OFF_WATTS", "1.0"))
+        except ValueError as exc:
+            raise EnergyDataQualityError("Power-profile wattage settings must be numeric") from exc
         calibrated = os.getenv("SMARTLAB_POWER_IS_CALIBRATED", "false").lower() in {"1", "true", "yes"}
         name = os.getenv("SMARTLAB_POWER_PROFILE_NAME", "Standard Workstation (Illustrative Default)")
 
@@ -385,6 +397,31 @@ class EnergyEstimationService:
         if not raw_rate or not raw_rate.strip():
             return None
 
-        rate = float(raw_rate)
+        try:
+            rate = float(raw_rate)
+        except ValueError as exc:
+            raise EnergyDataQualityError(
+                "SMARTLAB_TARIFF_PER_KWH must be a finite non-negative number"
+            ) from exc
         currency = os.getenv("SMARTLAB_TARIFF_CURRENCY", "INR")
         return TariffConfig(rate_per_kwh=rate, currency=currency)
+
+    @classmethod
+    def resolve_tariff(
+        cls,
+        rate_override: Optional[float] = None,
+        currency_override: Optional[str] = None,
+    ) -> Optional[TariffConfig]:
+        """Resolve request values before the shared environment tariff; never invent a rate."""
+        if rate_override is None:
+            configured = cls.get_default_tariff()
+            if configured is None:
+                if currency_override is not None:
+                    TariffConfig(0.0, currency_override)
+                return None
+            if currency_override is None:
+                return configured
+            return TariffConfig(configured.rate_per_kwh, currency_override)
+
+        currency = currency_override or os.getenv("SMARTLAB_TARIFF_CURRENCY", "INR")
+        return TariffConfig(rate_per_kwh=rate_override, currency=currency)

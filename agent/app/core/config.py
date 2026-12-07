@@ -1,9 +1,47 @@
 from dataclasses import dataclass
+import ipaddress
 import os
 from pathlib import Path
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+
+
+def backend_url_uses_secure_transport(backend_url: str) -> bool:
+    parsed = urlparse(backend_url)
+    if not parsed.hostname:
+        return False
+    if parsed.scheme == "https":
+        return True
+    if parsed.scheme != "http":
+        return False
+    hostname = parsed.hostname.lower().rstrip(".")
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_dashboard_login_url(login_url: str) -> str:
+    parsed = urlparse(login_url)
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path.rstrip("/") != "/login"
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "dashboard_login_url must be a /login URL without credentials, query, or fragment"
+        )
+    if not backend_url_uses_secure_transport(login_url):
+        raise ValueError(
+            "dashboard_login_url must use HTTPS except for loopback hosts"
+        )
+    return login_url
 
 
 @dataclass(frozen=True)
@@ -18,6 +56,8 @@ class AgentConfig:
     buffer_max_events: int
     log_level: str
     buffer_path: Path
+    device_token_path: Path | None = None
+    enrollment_code_path: Path | None = None
     web_monitor_enabled: bool = False
     file_monitor_enabled: bool = False
     file_monitor_paths: tuple[Path, ...] = ()
@@ -33,6 +73,8 @@ class AgentConfig:
     webcam_index: int = 0
     heartbeat_interval: float = 5.0
     heartbeat_timeout: float = 30.0
+    admin_access_attempt_ttl_seconds: int = 300
+    dashboard_login_url: str = "http://localhost:5173/login"
 
     @classmethod
     def from_environment(cls, env_file: str | Path | None = None) -> "AgentConfig":
@@ -48,6 +90,12 @@ class AgentConfig:
         def read_paths(name: str) -> tuple[Path, ...]:
             return tuple(Path(item.strip()) for item in os.getenv(name, "").split(",") if item.strip())
 
+        try:
+            access_attempt_ttl = int(os.getenv("SMARTLAB_ACCESS_ATTEMPT_TTL_SECONDS", "300"))
+        except ValueError:
+            access_attempt_ttl = 300
+
+        buffer_path = Path(os.getenv("SMARTLAB_BUFFER_PATH", "agent/data/events.jsonl"))
         config = cls(
             device_id=os.getenv("SMARTLAB_DEVICE_ID", "PC-01"),
             pc_number=os.getenv("SMARTLAB_PC_NUMBER", "PC-01"),
@@ -58,7 +106,15 @@ class AgentConfig:
             mode_selection_timeout=max(1.0, float(os.getenv("SMARTLAB_MODE_SELECTION_TIMEOUT", "15"))),
             buffer_max_events=max(1, int(os.getenv("SMARTLAB_BUFFER_MAX_EVENTS", "1000"))),
             log_level=os.getenv("SMARTLAB_LOG_LEVEL", "INFO").upper(),
-            buffer_path=Path(os.getenv("SMARTLAB_BUFFER_PATH", "agent/data/events.jsonl")),
+            buffer_path=buffer_path,
+            device_token_path=Path(
+                os.getenv("SMARTLAB_DEVICE_TOKEN_PATH", "").strip()
+                or str(buffer_path.parent / "device.token")
+            ),
+            enrollment_code_path=Path(
+                os.getenv("SMARTLAB_DEVICE_ENROLLMENT_CODE_PATH", "").strip()
+                or str(buffer_path.parent / "enrollment.code")
+            ),
             web_monitor_enabled=read_bool("SMARTLAB_WEB_MONITOR_ENABLED"),
             file_monitor_enabled=read_bool("SMARTLAB_FILE_MONITOR_ENABLED"),
             file_monitor_paths=read_paths("SMARTLAB_FILE_MONITOR_PATHS"),
@@ -74,6 +130,11 @@ class AgentConfig:
             webcam_index=int(os.getenv("SMARTLAB_WEBCAM_INDEX", "0")),
             heartbeat_interval=max(0.5, float(os.getenv("SMARTLAB_HEARTBEAT_INTERVAL", "5"))),
             heartbeat_timeout=max(1.0, float(os.getenv("SMARTLAB_HEARTBEAT_TIMEOUT", "30"))),
+            admin_access_attempt_ttl_seconds=max(1, access_attempt_ttl),
+            dashboard_login_url=os.getenv(
+                "SMARTLAB_DASHBOARD_LOGIN_URL",
+                "http://localhost:5173/login",
+            ).strip(),
         )
         config.validate()
         return config
@@ -85,10 +146,14 @@ class AgentConfig:
         parsed = urlparse(self.backend_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("backend_url must be an http or https URL")
+        if not backend_url_uses_secure_transport(self.backend_url):
+            raise ValueError("backend_url must use HTTPS except for loopback hosts")
         if self.telemetry_interval <= 0 or self.buffer_max_events <= 0 or self.mode_selection_timeout <= 0:
             raise ValueError("intervals, timeout, and buffer maximum must be positive")
         if self.heartbeat_interval <= 0 or self.heartbeat_timeout <= self.heartbeat_interval:
             raise ValueError("heartbeat_interval must be positive and heartbeat_timeout must exceed heartbeat_interval")
+        if self.admin_access_attempt_ttl_seconds <= 0:
+            raise ValueError("admin_access_attempt_ttl_seconds must be positive")
         if not self.buffer_path.name:
             raise ValueError("buffer_path must name a file")
         if self.file_monitor_enabled and not self.file_monitor_paths:

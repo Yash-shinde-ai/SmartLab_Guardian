@@ -3,17 +3,34 @@ import type {
   AuditLogItem,
   DashboardDevice,
   DashboardStats,
+  Device,
   EnergyAnalyticsResponse,
   EnergyEstimationRequest,
   EnergyEstimationResponse,
   FileActivity,
   Lab,
+  WorkstationEnrollment,
+  WorkstationEnrollmentIssue,
+  WorkstationUpdate,
+  WorkstationDecommission,
+  DeviceTokenActionResponse,
   LabSchedule,
   LabScheduleCreate,
+  MonitoringPolicy,
+  MonitoringPolicyCreate,
+  OverrideCancelResponse,
+  PolicyArchiveResponse,
+  PolicyMutationResponse,
+  PolicyStatusUpdateResponse,
   Alert,
   AlertsListResponse,
   PresenceDiagnosticsResponse,
+  ReportQueryParams,
+  ReportResponse,
   WebActivity,
+  WorkstationOverride,
+  WorkstationOverrideCreate,
+  WorkstationOverrideExtend,
 } from '../types/models';
 
 const API_BASE = `${import.meta.env.VITE_API_BASE_URL || ''}/api/v1`.replace(/\/+$/, '');
@@ -23,8 +40,13 @@ const ADMIN_ID_KEY = 'admin_id';
 const EXPIRES_AT_KEY = 'expires_at';
 const DASHBOARD_DEVICE_ID_KEY = 'dashboard_device_id';
 const DEFAULT_DASHBOARD_IDENTITY = 'WEB_DASHBOARD';
+export const ADMIN_SESSION_EXPIRED_EVENT = 'smartlab:admin-session-expired';
+
+type LogoutResult = 'logged-out' | 'already-expired';
 
 export class ApiClient {
+  private static logoutInFlight: Promise<LogoutResult> | null = null;
+
   static clearSession(): void {
     if (typeof localStorage === 'undefined') return;
     localStorage.removeItem(ACCESS_TOKEN_KEY);
@@ -52,11 +74,19 @@ export class ApiClient {
     return this.hasValidSession() ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
   }
 
+  static getCurrentRole(): string | null {
+    return typeof localStorage === 'undefined' ? null : localStorage.getItem(ROLE_KEY);
+  }
+
   private static handleUnauthorized(): void {
     this.clearSession();
-    if (typeof window !== 'undefined' && window.location && window.location.pathname !== '/login') {
-      window.location.href = '/login';
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(ADMIN_SESSION_EXPIRED_EVENT));
     }
+  }
+
+  static expireSession(): void {
+    this.handleUnauthorized();
   }
 
   private static resolveLoginDeviceId(explicitDeviceId?: string): string {
@@ -151,25 +181,48 @@ export class ApiClient {
     return res;
   }
 
-  static async logout(): Promise<void> {
+  static logout(): Promise<LogoutResult> {
+    if (this.logoutInFlight) return this.logoutInFlight;
+
+    const request = this.performLogout();
+    this.logoutInFlight = request;
+    const clearInFlight = () => {
+      if (this.logoutInFlight === request) this.logoutInFlight = null;
+    };
+    void request.then(clearInFlight, clearInFlight);
+    return request;
+  }
+
+  private static async performLogout(): Promise<LogoutResult> {
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
-    try {
-      if (token) {
-        await fetch(`${API_BASE}/auth/admin/logout`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({}),
-        }).catch(() => undefined);
-      }
-    } finally {
+    if (!token) {
       this.clearSession();
-      if (typeof window !== 'undefined' && window.location) {
-        window.location.href = '/login';
-      }
+      return 'already-expired';
     }
+
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}/auth/admin/logout`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+    } catch {
+      throw new Error('Unable to reach the server.');
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      this.clearSession();
+      return 'already-expired';
+    }
+
+    if (response.status === 200 || response.status === 204) {
+      this.clearSession();
+      return 'logged-out';
+    }
+
+    throw new Error(`The server could not confirm logout (HTTP ${response.status}).`);
   }
 
   // Assistant / RAG
@@ -209,6 +262,55 @@ export class ApiClient {
     return this.request<DashboardDevice[]>('/devices');
   }
 
+  static async getWorkstationEnrollments(): Promise<WorkstationEnrollment[]> {
+    return this.request<WorkstationEnrollment[]>('/workstation-enrollments');
+  }
+
+  static async createWorkstation(payload: {
+    device_id: string;
+    device_name: string;
+    hostname?: string | null;
+    details?: string | null;
+    lab_id: string;
+  }): Promise<WorkstationEnrollmentIssue> {
+    return this.request<WorkstationEnrollmentIssue>('/workstation-enrollments', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  static async updateWorkstation(deviceId: string, payload: WorkstationUpdate): Promise<Device> {
+    return this.request<Device>(`/workstation-enrollments/${encodeURIComponent(deviceId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  static async decommissionWorkstation(deviceId: string): Promise<WorkstationDecommission> {
+    return this.request<WorkstationDecommission>(`/workstation-enrollments/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  static async retryWorkstationEnrollment(deviceId: string): Promise<WorkstationEnrollmentIssue> {
+    return this.request<WorkstationEnrollmentIssue>(
+      `/workstation-enrollments/${encodeURIComponent(deviceId)}/retry`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  }
+
+  static async revokeWorkstationToken(deviceId: string): Promise<DeviceTokenActionResponse> {
+    const response = await this.request<DeviceTokenActionResponse>(
+      `/devices/${encodeURIComponent(deviceId)}/token/revoke`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+    return {
+      device_id: response.device_id,
+      status: response.status,
+      enrolled: response.enrolled,
+    };
+  }
+
   static async getApplications(deviceId: string): Promise<ActivityApplication[]> {
     return this.request<ActivityApplication[]>(`/devices/${encodeURIComponent(deviceId)}/applications`);
   }
@@ -246,6 +348,70 @@ export class ApiClient {
     });
   }
 
+  // Monitoring Policies
+  static async getPolicies(params?: {
+    lab_id?: string;
+    enabled?: boolean;
+    active_only?: boolean;
+    limit?: number;
+    offset?: number;
+  }): Promise<MonitoringPolicy[]> {
+    const query = new URLSearchParams();
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.enabled != null) query.set('enabled', String(params.enabled));
+    if (params?.active_only) query.set('active_only', 'true');
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return this.request<MonitoringPolicy[]>(`/policies${qs ? `?${qs}` : ''}`);
+  }
+
+  static async getPolicy(policyId: string): Promise<MonitoringPolicy> {
+    return this.request<MonitoringPolicy>(`/policies/${encodeURIComponent(policyId)}`);
+  }
+
+  static async getLabEffectivePolicy(labId: string): Promise<MonitoringPolicy | null> {
+    return this.request<MonitoringPolicy | null>(
+      `/labs/${encodeURIComponent(labId)}/effective-policy`,
+    );
+  }
+
+  static async createPolicy(payload: MonitoringPolicyCreate): Promise<PolicyMutationResponse> {
+    return this.request<PolicyMutationResponse>('/policies', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  static async updatePolicy(
+    policyId: string,
+    payload: MonitoringPolicyCreate,
+  ): Promise<PolicyMutationResponse> {
+    return this.request<PolicyMutationResponse>(`/policies/${encodeURIComponent(policyId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  static async updatePolicyStatus(
+    policyId: string,
+    enabled: boolean,
+  ): Promise<PolicyStatusUpdateResponse> {
+    return this.request<PolicyStatusUpdateResponse>(
+      `/policies/${encodeURIComponent(policyId)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ enabled }),
+      },
+    );
+  }
+
+  static async archivePolicy(policyId: string): Promise<PolicyArchiveResponse> {
+    return this.request<PolicyArchiveResponse>(`/policies/${encodeURIComponent(policyId)}`, {
+      method: 'DELETE',
+    });
+  }
+
   // Statistics & Audit Logs
   static async getDashboardStats(): Promise<DashboardStats> {
     return this.request<DashboardStats>('/dashboard/stats');
@@ -272,6 +438,8 @@ export class ApiClient {
     start_time?: string;
     end_time?: string;
     lab_id?: string;
+    device_id?: string;
+    granularity?: string;
     idle_wattage?: number;
     standby_wattage?: number;
     tariff_per_kwh?: number;
@@ -282,6 +450,8 @@ export class ApiClient {
     if (params?.start_time) query.set('start_time', params.start_time);
     if (params?.end_time) query.set('end_time', params.end_time);
     if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.device_id) query.set('device_id', params.device_id);
+    if (params?.granularity) query.set('granularity', params.granularity);
     if (params?.idle_wattage != null) query.set('idle_wattage', String(params.idle_wattage));
     if (params?.standby_wattage != null) query.set('standby_wattage', String(params.standby_wattage));
     if (params?.tariff_per_kwh != null) query.set('tariff_per_kwh', String(params.tariff_per_kwh));
@@ -291,7 +461,7 @@ export class ApiClient {
   }
 
   static async estimateEnergy(payload: EnergyEstimationRequest): Promise<EnergyEstimationResponse> {
-    return this.request<EnergyEstimationResponse>('/analytics/energy/estimate', {
+    return this.request<EnergyEstimationResponse>('/analytics/energy/admin-estimate', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -311,6 +481,8 @@ export class ApiClient {
     device_id?: string;
     category?: string;
     search?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<AlertsListResponse> {
     const query = new URLSearchParams();
     if (params?.severity && params.severity !== 'All Severity') query.set('severity', params.severity);
@@ -319,6 +491,8 @@ export class ApiClient {
     if (params?.device_id) query.set('device_id', params.device_id);
     if (params?.category && params.category !== 'All') query.set('category', params.category);
     if (params?.search) query.set('search', params.search);
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
 
     const qs = query.toString();
     return this.request<AlertsListResponse>(`/alerts${qs ? `?${qs}` : ''}`);
@@ -334,6 +508,76 @@ export class ApiClient {
     return this.request<Alert>(`/alerts/${encodeURIComponent(alertId)}/resolve`, {
       method: 'POST',
     });
+  }
+
+  // Workstation Overrides (Phase 5)
+  static async getDeviceOverrides(
+    deviceId: string,
+    params?: { limit?: number; offset?: number },
+  ): Promise<WorkstationOverride[]> {
+    const query = new URLSearchParams();
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return this.request<WorkstationOverride[]>(
+      `/devices/${encodeURIComponent(deviceId)}/overrides${qs ? `?${qs}` : ''}`,
+    );
+  }
+
+  static async createDeviceOverride(
+    deviceId: string,
+    payload: WorkstationOverrideCreate,
+  ): Promise<WorkstationOverride> {
+    return this.request<WorkstationOverride>(
+      `/devices/${encodeURIComponent(deviceId)}/overrides`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  static async cancelOverride(overrideId: string): Promise<OverrideCancelResponse> {
+    return this.request<OverrideCancelResponse>(
+      `/overrides/${encodeURIComponent(overrideId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+  }
+
+  static async extendOverride(
+    overrideId: string,
+    payload: WorkstationOverrideExtend,
+  ): Promise<WorkstationOverride> {
+    return this.request<WorkstationOverride>(
+      `/overrides/${encodeURIComponent(overrideId)}/extend`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  // Operational Reports
+  static async getReports(params?: ReportQueryParams): Promise<ReportResponse> {
+    const query = new URLSearchParams();
+    if (params?.category) query.set('category', params.category);
+    if (params?.time_range) query.set('time_range', params.time_range);
+    if (params?.start_time) query.set('start_time', params.start_time);
+    if (params?.end_time) query.set('end_time', params.end_time);
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.device_id) query.set('device_id', params.device_id);
+    if (params?.granularity) query.set('granularity', params.granularity);
+    if (params?.status_filter && params.status_filter !== 'ALL') {
+      query.set('status_filter', params.status_filter);
+    }
+    if (params?.severity_filter && params.severity_filter !== 'ALL') {
+      query.set('severity_filter', params.severity_filter);
+    }
+    if (params?.search?.trim()) query.set('search', params.search.trim());
+    const qs = query.toString();
+    return this.request<ReportResponse>(`/analytics/reports${qs ? `?${qs}` : ''}`);
   }
 }
 

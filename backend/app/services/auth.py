@@ -73,3 +73,27 @@ class AuthService:
                 db.commit()
             return None
         return session
+
+    def validate_session_account(self, db: Session, session: AdminSession) -> AdminAccount | None:
+        """Ensure a session is active, unexpired, and bound to an enabled account with unchanged role."""
+        now = datetime.now(timezone.utc)
+        expires_at = session.expires_at.replace(tzinfo=timezone.utc) if session.expires_at.tzinfo is None else session.expires_at
+        if session.status != "ACTIVE" or expires_at <= now:
+            if session.status == "ACTIVE":
+                session.status = "EXPIRED"
+                session.ended_at = now
+                db.commit()
+            return None
+        account = db.get(AdminAccount, session.admin_id)
+        if (
+            account is None
+            or not account.enabled
+            or account.role not in {"SUPER_ADMIN", "LAB_ADMIN", "FACULTY", "STUDENT"}
+            or account.role != session.role
+        ):
+            if session.status == "ACTIVE":
+                session.status = "REVOKED"
+                session.ended_at = now
+                db.commit()
+            return None
+        return account

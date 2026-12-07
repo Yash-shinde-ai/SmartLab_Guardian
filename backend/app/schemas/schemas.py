@@ -13,12 +13,29 @@ class DeviceRegister(BaseModel):
 
 class DeviceResponse(DeviceRegister):
     model_config = ConfigDict(from_attributes=True)
+    hostname: str | None = None
+    details: str | None = None
     last_seen_at: datetime | None = None
     lab_id: str | None = None
 
 
 class DeviceRegistrationResponse(DeviceResponse):
-    device_token: str
+    device_token: str | None = None
+    token_issued: bool = False
+
+
+class DeviceTokenActionResponse(BaseModel):
+    device_id: str
+    status: str
+    enrolled: bool
+    device_token: str | None = None
+    device_token_created_at: datetime | None = None
+
+
+class DeviceTokenStatusResponse(BaseModel):
+    device_id: str
+    enrolled: bool
+    device_token_created_at: datetime | None = None
 
 
 class DeviceHeartbeatRequest(BaseModel):

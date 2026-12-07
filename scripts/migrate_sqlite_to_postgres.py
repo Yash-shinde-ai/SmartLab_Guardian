@@ -11,15 +11,16 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from sqlalchemy import DateTime as SQLDateTime, Engine, Time as SQLTime, create_engine, insert, inspect, text
+from sqlalchemy import DateTime as SQLDateTime, Engine, Time as SQLTime, create_engine, insert, inspect, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.sql.schema import MetaData, Table
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 TARGET_DATABASE = "smartlab_guardian_audit"
-TARGET_REVISION = "7a4f3b2c1d90"
+TARGET_REVISION = "b7e34a9c1d20"
 SOURCE_REVISION = "167392cf5922"
+SUPPORTED_SOURCE_REVISIONS = {SOURCE_REVISION, TARGET_REVISION}
 QUARANTINE_PATH = PROJECT_ROOT / "quarantine" / "sqlite_orphan_admin_records_20260925.json"
 EXCLUDED_ROWS = {
     ("admin_access_events", "event_id", "06d6f755-bac9-4e12-9d9c-314a72cd5ab2"),
@@ -29,6 +30,7 @@ TABLE_ORDER = (
     "labs",
     "admin_accounts",
     "devices",
+    "workstation_enrollments",
     "device_sessions",
     "admin_sessions",
     "admin_access_events",
@@ -49,7 +51,32 @@ TABLE_ORDER = (
     "alerts",
     "auth_failure_records",
 )
-OPTIONAL_SOURCE_TABLES = {"maintenance_records", "maintenance_audit_events", "alerts", "auth_failure_records"}
+OPTIONAL_SOURCE_TABLES = {
+    "maintenance_records",
+    "maintenance_audit_events",
+    "alerts",
+    "auth_failure_records",
+    "workstation_enrollments",
+}
+_LEGACY_SOURCE_OMITTED_COLUMNS: dict[str, set[str]] = {
+    "workstation_state_history": {"is_fresh"},
+    "admin_sessions": {"client_identity"},
+    "admin_access_events": {"client_identity"},
+    "devices": {
+        "device_token_hash",
+        "device_token_created_at",
+        "hostname",
+        "details",
+        "decommissioned_at",
+    },
+}
+_LEGACY_SOURCE_COLUMN_NULLABILITY: dict[tuple[str, str], bool] = {
+    ("admin_sessions", "device_id"): False,
+    ("admin_access_events", "device_id"): False,
+}
+_LEGACY_SOURCE_OMITTED_UNIQUES: dict[str, set[tuple[str, ...]]] = {
+    "devices": {("device_token_hash",)},
+}
 
 
 class MigrationPreflightError(RuntimeError):
@@ -112,7 +139,11 @@ def _model_metadata() -> MetaData:
 
 
 def _table_rows(connection: Connection, table: Table) -> list[dict[str, Any]]:
-    return [dict(row) for row in connection.execute(table.select()).mappings()]
+    schema = "public" if connection.dialect.name == "postgresql" else None
+    existing_cols = {item["name"] for item in inspect(connection).get_columns(table.name, schema=schema)}
+    selected_cols = [col for col in table.columns if col.name in existing_cols]
+    query = select(*selected_cols) if selected_cols else table.select()
+    return [dict(row) for row in connection.execute(query).mappings()]
 
 
 def _pk_tuple(table: Table, row: dict[str, Any]) -> tuple[Any, ...]:
@@ -146,12 +177,24 @@ def _canonical_column_value(column, value: Any) -> Any:
     return _canonical(value)
 
 
-def _normalize_row_for_target(table: Table, row: dict[str, Any]) -> dict[str, Any]:
+def _normalize_row_for_target(
+    table: Table,
+    row: dict[str, Any],
+    *,
+    source_revision: str = TARGET_REVISION,
+) -> dict[str, Any]:
     normalized = dict(row)
     for column in table.columns:
         value = normalized.get(column.name)
         if isinstance(value, datetime) and getattr(column.type, "timezone", False) and value.tzinfo is None:
             normalized[column.name] = value.replace(tzinfo=timezone.utc)
+    if source_revision == SOURCE_REVISION:
+        if table.name == "workstation_state_history":
+            normalized.setdefault("is_fresh", False)
+        elif table.name in {"admin_sessions", "admin_access_events"}:
+            normalized.setdefault("client_identity", normalized.get("device_id") or "WEB_DASHBOARD")
+        for omitted_col in _LEGACY_SOURCE_OMITTED_COLUMNS.get(table.name, ()):
+            normalized.setdefault(omitted_col, None)
     return normalized
 
 
@@ -237,31 +280,50 @@ def _expected_orphan_signatures(connection: Connection, metadata: MetaData) -> t
     return signatures, excluded
 
 
-def _validate_source_schema(connection: Connection, metadata: MetaData) -> list[str]:
+def _read_source_revision(connection: Connection) -> str:
     source_tables = set(inspect(connection).get_table_names())
-    expected = set(metadata.tables) - OPTIONAL_SOURCE_TABLES
+    if "alembic_version" not in source_tables:
+        raise MigrationPreflightError("SQLite Alembic version table is missing")
+    revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one_or_none()
+    if revision not in SUPPORTED_SOURCE_REVISIONS:
+        raise MigrationPreflightError(f"Unexpected SQLite Alembic revision: {revision!r}")
+    return revision
+
+
+def _validate_source_schema(connection: Connection, metadata: MetaData) -> tuple[list[str], str]:
+    revision = _read_source_revision(connection)
+    source_tables = set(inspect(connection).get_table_names())
+    optional = OPTIONAL_SOURCE_TABLES if revision == SOURCE_REVISION else set()
+    expected = set(metadata.tables) - optional
     missing = expected - source_tables
     unexpected = source_tables - set(metadata.tables) - {"alembic_version"}
     if missing:
         raise MigrationPreflightError(f"SQLite schema missing expected tables: {sorted(missing)}")
     if unexpected:
         raise MigrationPreflightError(f"SQLite schema contains unrecognized tables: {sorted(unexpected)}")
-    if "alembic_version" not in source_tables:
-        raise MigrationPreflightError("SQLite Alembic version table is missing")
-    revision = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one_or_none()
-    if revision != SOURCE_REVISION:
-        raise MigrationPreflightError(f"Unexpected SQLite Alembic revision: {revision!r}")
-    return sorted(source_tables - {"alembic_version"}, key=lambda name: TABLE_ORDER.index(name))
+    return sorted(source_tables - {"alembic_version"}, key=lambda name: TABLE_ORDER.index(name)), revision
 
 
-def _assert_schema_compatible(source: Connection, target: Connection, table: Table) -> None:
+def _assert_schema_compatible(
+    source: Connection,
+    target: Connection,
+    table: Table,
+    *,
+    source_revision: str | None = None,
+) -> None:
+    resolved_source_revision = source_revision or _read_source_revision(source)
+    is_legacy_source = resolved_source_revision == SOURCE_REVISION
+    omitted_source_cols = _LEGACY_SOURCE_OMITTED_COLUMNS.get(table.name, set()) if is_legacy_source else set()
+    omitted_source_uniques = _LEGACY_SOURCE_OMITTED_UNIQUES.get(table.name, set()) if is_legacy_source else set()
+
     source_inspector = inspect(source)
     target_inspector = inspect(target)
     source_columns = {item["name"]: item for item in source_inspector.get_columns(table.name)}
     target_schema = "public" if target.dialect.name == "postgresql" else None
     target_columns = {item["name"]: item for item in target_inspector.get_columns(table.name, schema=target_schema)}
     expected_columns = {column.name for column in table.columns}
-    if set(source_columns) != expected_columns or set(target_columns) != expected_columns:
+    expected_source_columns = expected_columns - omitted_source_cols
+    if set(source_columns) != expected_source_columns or set(target_columns) != expected_columns:
         raise MigrationPreflightError(f"Column set mismatch for table {table.name}")
     source_pk = source_inspector.get_pk_constraint(table.name).get("constrained_columns", [])
     target_pk = target_inspector.get_pk_constraint(table.name, schema=target_schema).get("constrained_columns", [])
@@ -269,25 +331,36 @@ def _assert_schema_compatible(source: Connection, target: Connection, table: Tab
     if source_pk != expected_pk or target_pk != expected_pk:
         raise MigrationPreflightError(f"Primary key mismatch for table {table.name}")
     for column in table.columns:
-        source_column = source_columns[column.name]
         target_column = target_columns[column.name]
-        if not _column_type_compatible(column.type, source_column["type"], source.dialect.name):
-            raise MigrationPreflightError(f"Incompatible source data type for {table.name}.{column.name}")
         if not _column_type_compatible(column.type, target_column["type"], target.dialect.name):
             raise MigrationPreflightError(f"Incompatible data type for {table.name}.{column.name}")
-        if source_column["nullable"] != target_column["nullable"]:
-            raise MigrationPreflightError(f"Source/target nullability mismatch for {table.name}.{column.name}")
         expected_length = getattr(column.type, "length", None)
-        if expected_length is not None:
-            if getattr(source_column["type"], "length", None) != expected_length:
-                raise MigrationPreflightError(f"Incompatible source column length for {table.name}.{column.name}")
-            if getattr(target_column["type"], "length", None) != expected_length:
-                raise MigrationPreflightError(f"Incompatible target column length for {table.name}.{column.name}")
+        if expected_length is not None and getattr(target_column["type"], "length", None) != expected_length:
+            raise MigrationPreflightError(f"Incompatible target column length for {table.name}.{column.name}")
+
+        if column.name in omitted_source_cols:
+            if target_column["nullable"] != column.nullable:
+                raise MigrationPreflightError(f"Source/target nullability mismatch for {table.name}.{column.name}")
+            continue
+        source_column = source_columns[column.name]
+        if not _column_type_compatible(column.type, source_column["type"], source.dialect.name):
+            raise MigrationPreflightError(f"Incompatible source data type for {table.name}.{column.name}")
+        if is_legacy_source and (table.name, column.name) in _LEGACY_SOURCE_COLUMN_NULLABILITY:
+            if (
+                source_column["nullable"] != _LEGACY_SOURCE_COLUMN_NULLABILITY[(table.name, column.name)]
+                or target_column["nullable"] != column.nullable
+            ):
+                raise MigrationPreflightError(f"Source/target nullability mismatch for {table.name}.{column.name}")
+        elif source_column["nullable"] != target_column["nullable"]:
+            raise MigrationPreflightError(f"Source/target nullability mismatch for {table.name}.{column.name}")
+        if expected_length is not None and getattr(source_column["type"], "length", None) != expected_length:
+            raise MigrationPreflightError(f"Incompatible source column length for {table.name}.{column.name}")
     source_unique = _unique_signatures(source_inspector, table.name)
     target_unique = _unique_signatures(target_inspector, table.name, schema=target_schema)
     expected_unique = {tuple(sorted(column.name for column in constraint.columns)) for constraint in table.constraints if constraint.__class__.__name__ == "UniqueConstraint"}
     expected_unique.update((column.name,) for column in table.columns if column.unique)
-    if source_unique != expected_unique or target_unique != expected_unique:
+    expected_source_unique = expected_unique - omitted_source_uniques
+    if source_unique != expected_source_unique or target_unique != expected_unique:
         raise MigrationPreflightError(f"Unique constraint mismatch for table {table.name}")
     source_fks = _fk_signatures(source_inspector, table.name)
     target_fks = _fk_signatures(target_inspector, table.name, schema=target_schema)
@@ -476,17 +549,18 @@ def _reset_sequences(connection: Connection, metadata: MetaData, table_names: li
 
 def _build_plan(source: Connection, target: Connection, metadata: MetaData) -> tuple[MigrationPlan, dict[str, list[dict[str, Any]]]]:
     database, target_revision = _check_target_identity(target)
-    table_names = _validate_source_schema(source, metadata)
+    table_names, source_revision = _validate_source_schema(source, metadata)
     source_inspector = inspect(source)
     target_inspector = inspect(target)
     target_schema = "public" if target.dialect.name == "postgresql" else None
     target_tables = set(target_inspector.get_table_names(schema=target_schema))
-    missing = (set(table_names) | {"maintenance_records", "maintenance_audit_events", "alembic_version"}) - target_tables
+    missing = (set(metadata.tables) | {"alembic_version"}) - target_tables
     if missing:
         raise MigrationPreflightError(f"PostgreSQL schema missing expected tables: {sorted(missing)}")
     for table_name in OPTIONAL_SOURCE_TABLES:
         if table_name not in table_names:
-            count = target.execute(text(f'SELECT COUNT(*) FROM public."{table_name}"')).scalar_one()
+            table_reference = f'public."{table_name}"' if target.dialect.name == "postgresql" else f'"{table_name}"'
+            count = target.execute(text(f"SELECT COUNT(*) FROM {table_reference}")).scalar_one()
             if count:
                 raise MigrationPreflightError(f"Unexpected pre-existing target rows in {table_name}")
 
@@ -502,7 +576,7 @@ def _build_plan(source: Connection, target: Connection, metadata: MetaData) -> t
     identical_counts: dict[str, int] = {}
     for table_name in table_names:
         table = metadata.tables[table_name]
-        _assert_schema_compatible(source, target, table)
+        _assert_schema_compatible(source, target, table, source_revision=source_revision)
         rows = _table_rows(source, table)
         source_counts[table_name] = len(rows)
         keys_seen: set[tuple[Any, ...]] = set()
@@ -513,7 +587,7 @@ def _build_plan(source: Connection, target: Connection, metadata: MetaData) -> t
                 raise MigrationPreflightError(f"Duplicate primary key in SQLite source table {table_name}")
             keys_seen.add(key)
             if not _excluded_row(table, row):
-                candidate_rows.append(_normalize_row_for_target(table, row))
+                candidate_rows.append(_normalize_row_for_target(table, row, source_revision=source_revision))
         candidates[table_name] = candidate_rows
         target_table_rows = _table_rows(target, table)
         target_rows[table_name] = target_table_rows
@@ -537,7 +611,7 @@ def _build_plan(source: Connection, target: Connection, metadata: MetaData) -> t
         excluded=excluded,
         target_revision=target_revision,
         target_database=database,
-        source_revision=SOURCE_REVISION,
+        source_revision=source_revision,
         total_candidate_rows=sum(candidate_counts.values()),
     ), candidates
 
@@ -590,7 +664,9 @@ def migrate(source_path: Path, target_engine: Engine, *, execute: bool = False, 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="Path to the SQLite backup/source database")
-    parser.add_argument("--execute", action="store_true", help="Apply the transfer; default is read-only preflight")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Run read-only preflight validation (default)")
+    mode.add_argument("--execute", action="store_true", help="Apply the transfer; default is read-only preflight")
     args = parser.parse_args(argv)
     try:
         report = migrate(args.source, _target_engine(), execute=args.execute)

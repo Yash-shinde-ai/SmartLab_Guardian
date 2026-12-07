@@ -1,6 +1,6 @@
 from datetime import date, datetime, time, timezone
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -21,6 +21,37 @@ class ScheduleCreate(BaseModel):
     end_time: time
     enabled: bool = True
 
+    @field_validator("lab_id", "schedule_name")
+    @classmethod
+    def validate_non_empty_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Value must not be empty")
+        return cleaned
+
+    @field_validator("description")
+    @classmethod
+    def normalize_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("weekday", mode="before")
+    @classmethod
+    def reject_boolean_weekday(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Weekday must be an integer between 0 and 6")
+        return value
+
+    @model_validator(mode="after")
+    def validate_schedule_window(self):
+        if self.end_time <= self.start_time:
+            raise ValueError("End time must be after start time")
+        if self.weekday is not None and self.schedule_date is not None:
+            raise ValueError("Specify either weekday or schedule_date, not both")
+        return self
+
 
 class ScheduleResponse(ScheduleCreate):
     model_config = ConfigDict(from_attributes=True)
@@ -33,13 +64,37 @@ class PolicyCreate(BaseModel):
     effective_from: datetime
     effective_until: datetime | None = None
     idle_threshold_seconds: int = Field(ge=1)
-    minimum_confidence: float | None = Field(default=None, ge=0, le=1)
+    minimum_confidence: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     warning_duration_seconds: int = Field(default=0, ge=0)
     allowed_shutdown_start: time | None = None
     allowed_shutdown_end: time | None = None
     protected_workloads: list[str] = []
     presence_required: bool = True
     enabled: bool = True
+
+    @field_validator("lab_id")
+    @classmethod
+    def normalize_lab_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("policy_name")
+    @classmethod
+    def validate_policy_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Policy name must not be empty")
+        return cleaned
+
+    @field_validator("protected_workloads")
+    @classmethod
+    def normalize_protected_workloads(cls, value: list[str]) -> list[str]:
+        cleaned = sorted({item.strip() for item in value if isinstance(item, str) and item.strip()})
+        if len(",".join(cleaned)) > 2000:
+            raise ValueError("Protected workloads exceed maximum storage length of 2000 characters")
+        return cleaned
 
     @field_validator("effective_from", "effective_until", mode="before")
     @classmethod
@@ -50,14 +105,77 @@ class PolicyCreate(BaseModel):
             value = datetime.fromisoformat(value)
         return _as_utc(value)
 
+    @model_validator(mode="after")
+    def validate_policy_window(self):
+        if (self.allowed_shutdown_start is None) != (self.allowed_shutdown_end is None):
+            raise ValueError("Both allowed_shutdown_start and allowed_shutdown_end must be set together")
+        if self.allowed_shutdown_start is not None and self.allowed_shutdown_start == self.allowed_shutdown_end:
+            raise ValueError("allowed_shutdown_start and allowed_shutdown_end must differ")
+        if self.effective_until is not None and self.effective_until <= self.effective_from:
+            raise ValueError("effective_until must be after effective_from")
+        return self
+
+
+class PolicyStatusUpdate(BaseModel):
+    enabled: bool
+
+
+class PolicyResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    policy_id: str
+    lab_id: str | None = None
+    policy_name: str
+    version: int
+    effective_from: datetime
+    effective_until: datetime | None = None
+    idle_threshold_seconds: int
+    minimum_confidence: float | None = None
+    warning_duration_seconds: int
+    allowed_shutdown_start: time | None = None
+    allowed_shutdown_end: time | None = None
+    protected_workloads: str
+    presence_required: bool
+    enabled: bool
+    created_by: str
+
 
 class OverrideCreate(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
     expires_at: datetime
 
+    @field_validator("reason")
+    @classmethod
+    def validate_reason(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Override reason must not be empty")
+        return cleaned
+
     @field_validator("expires_at", mode="before")
     @classmethod
     def normalize_expiry(cls, value):
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        return _as_utc(value)
+
+
+class OverrideExtend(BaseModel):
+    expires_at: datetime
+    reason: str | None = Field(default=None, min_length=1, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_optional_reason(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Override reason must not be empty")
+        return cleaned
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def normalize_extend_expiry(cls, value):
         if isinstance(value, str):
             value = datetime.fromisoformat(value)
         return _as_utc(value)

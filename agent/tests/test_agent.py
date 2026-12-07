@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import httpx
+import pytest
 
 from agent.app.communication.buffer import EventBuffer
 from agent.app.communication.client import BackendClient
@@ -32,7 +33,7 @@ def test_application_sessions_merge_continuous_process():
 
 def test_backend_failure_is_buffered(tmp_path):
     buffer = EventBuffer(tmp_path / "events.jsonl")
-    client = BackendClient("http://backend.invalid", buffer, transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    client = BackendClient("https://backend.invalid", buffer, transport=httpx.MockTransport(lambda request: httpx.Response(503)))
     assert client.send_telemetry({"device_id": "PC-01"}) is False
     assert buffer.pending()[0]["event_type"] == "telemetry"
     client.close()
@@ -40,7 +41,7 @@ def test_backend_failure_is_buffered(tmp_path):
 
 def test_failed_replay_does_not_duplicate_event(tmp_path):
     buffer = EventBuffer(tmp_path / "events.jsonl")
-    client = BackendClient("http://backend", buffer, transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    client = BackendClient("https://backend", buffer, transport=httpx.MockTransport(lambda request: httpx.Response(503)))
     client.send_telemetry({"device_id": "PC-01"})
     client.flush(max_attempts=3, base_delay=0)
     assert len(buffer.pending()) == 1
@@ -50,7 +51,7 @@ def test_failed_replay_does_not_duplicate_event(tmp_path):
 def test_successful_session_delivery_uses_application_endpoint(tmp_path):
     requests = []
     transport = httpx.MockTransport(lambda request: (requests.append(request), httpx.Response(202))[1])
-    client = BackendClient("http://backend", EventBuffer(tmp_path / "events.jsonl"), transport=transport)
+    client = BackendClient("https://backend", EventBuffer(tmp_path / "events.jsonl"), transport=transport)
     assert client.send_application_session({"device_id": "PC-01", "process_name": "code.exe", "started_at": 10, "ended_at": 20, "duration_seconds": 10})
     assert requests[0].url.path == "/api/v1/application-sessions"
     client.close()
@@ -59,7 +60,7 @@ def test_successful_session_delivery_uses_application_endpoint(tmp_path):
 def test_send_heartbeat_delivers_to_heartbeat_endpoint(tmp_path):
     requests = []
     transport = httpx.MockTransport(lambda request: (requests.append(request), httpx.Response(200, json={"status": "active"}))[1])
-    client = BackendClient("http://backend", EventBuffer(tmp_path / "events.jsonl"), transport=transport)
+    client = BackendClient("https://backend", EventBuffer(tmp_path / "events.jsonl"), transport=transport)
     assert client.send_heartbeat({"device_id": "PC-01", "status": "active"}) is True
     assert requests[0].url.path == "/api/v1/devices/PC-01/heartbeat"
     client.close()
@@ -67,7 +68,7 @@ def test_send_heartbeat_delivers_to_heartbeat_endpoint(tmp_path):
 
 def test_heartbeat_failure_does_not_buffer(tmp_path):
     buffer = EventBuffer(tmp_path / "events.jsonl")
-    client = BackendClient("http://backend.invalid", buffer, transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    client = BackendClient("https://backend.invalid", buffer, transport=httpx.MockTransport(lambda request: httpx.Response(503)))
     assert client.send_heartbeat({"device_id": "PC-01"}) is False
     assert len(buffer.pending()) == 0
     client.close()
@@ -94,6 +95,16 @@ def test_invalid_configuration_fails_clearly():
         assert "device_id" in str(error)
     else:
         raise AssertionError("invalid configuration was accepted")
+
+
+def test_remote_http_backend_is_rejected_but_loopback_http_is_allowed():
+    config = AgentConfig("PC-01", "PC-01", "PC", "LAB", "http://backend.example", 5, 15, 10, "INFO", Path("events"))
+    with pytest.raises(ValueError, match="HTTPS except for loopback"):
+        config.validate()
+
+    for backend_url in ("http://localhost:8000", "http://127.0.0.1:8000", "http://[::1]:8000", "https://backend.example"):
+        allowed = AgentConfig("PC-01", "PC-01", "PC", "LAB", backend_url, 5, 15, 10, "INFO", Path("events"))
+        allowed.validate()
 
 
 def test_typed_content_configuration_is_rejected():

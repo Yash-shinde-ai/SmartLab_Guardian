@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AlertsPage from './AlertsPage';
@@ -11,6 +11,7 @@ let wsStatus: 'LIVE' | 'CONNECTING' | 'RECONNECTING' | 'OFFLINE' = 'LIVE';
 
 vi.mock('../services/api', () => ({
   ApiClient: {
+    getCurrentRole: vi.fn(),
     getAlerts: vi.fn(),
     getLabs: vi.fn(),
     acknowledgeAlert: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock('../hooks/useWebSocket', () => ({
   },
 }));
 
+const getCurrentRoleMock = vi.mocked(ApiClient.getCurrentRole);
 const getAlertsMock = vi.mocked(ApiClient.getAlerts);
 const getLabsMock = vi.mocked(ApiClient.getLabs);
 const acknowledgeAlertMock = vi.mocked(ApiClient.acknowledgeAlert);
@@ -88,6 +90,9 @@ const mockAlertsList: AlertsListResponse = {
     unresolved_count: 2,
     total_count: 3,
   },
+  filtered_count: 3,
+  limit: 15,
+  offset: 0,
 };
 
 describe('AlertsPage component', () => {
@@ -95,6 +100,7 @@ describe('AlertsPage component', () => {
     vi.clearAllMocks();
     wsStatus = 'LIVE';
     wsCallback = undefined;
+    getCurrentRoleMock.mockReturnValue('SUPER_ADMIN');
     getAlertsMock.mockResolvedValue(mockAlertsList);
     getLabsMock.mockResolvedValue([
       { lab_id: 'lab-01', name: 'AI Laboratory', description: null, total_devices: 10, online_devices: 8 },
@@ -119,12 +125,11 @@ describe('AlertsPage component', () => {
     expect(screen.getByText('High Memory Usage')).toBeInTheDocument();
     expect(screen.getByText('Scheduled Maintenance Notice')).toBeInTheDocument();
 
-    // Summary counts
-    expect(screen.getAllByText('1').length).toBeGreaterThanOrEqual(1); // Critical count or pagination
-    expect(screen.getAllByText('2').length).toBeGreaterThanOrEqual(1); // Unresolved count
+    expect(screen.getAllByText('1').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('2').length).toBeGreaterThanOrEqual(1);
   });
 
-  it('filters alerts using search input', async () => {
+  it('filters alerts using search input and forwards server pagination params', async () => {
     render(<AlertsPage />);
 
     await waitFor(() => {
@@ -136,9 +141,15 @@ describe('AlertsPage component', () => {
 
     expect(screen.getByText('High Memory Usage')).toBeInTheDocument();
     expect(screen.queryByText('High CPU Utilization')).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(getAlertsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ search: 'Memory', limit: 15, offset: 0 }),
+      );
+    });
   });
 
-  it('filters alerts by tab selection', async () => {
+  it('filters alerts by tab and laboratory dropdown selection', async () => {
     render(<AlertsPage />);
 
     await waitFor(() => {
@@ -151,6 +162,13 @@ describe('AlertsPage component', () => {
     expect(screen.getByText('High CPU Utilization')).toBeInTheDocument();
     expect(screen.queryByText('High Memory Usage')).not.toBeInTheDocument();
     expect(screen.queryByText('Scheduled Maintenance Notice')).not.toBeInTheDocument();
+
+    await userEvent.selectOptions(screen.getByLabelText('Filter by laboratory'), 'lab-01');
+    await waitFor(() => {
+      expect(getAlertsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ lab_id: 'lab-01', severity: 'CRITICAL', limit: 15, offset: 0 }),
+      );
+    });
   });
 
   it('opens and closes alert investigation drawer', async () => {
@@ -160,8 +178,10 @@ describe('AlertsPage component', () => {
       expect(screen.getByText('High CPU Utilization')).toBeInTheDocument();
     });
 
-    const viewDetailsButtons = screen.getAllByRole('button', { name: /View details for/i });
-    fireEvent.click(viewDetailsButtons[0]);
+    const viewDetailsButton = screen.getByRole('button', {
+      name: 'View details for High CPU Utilization',
+    });
+    fireEvent.click(viewDetailsButton);
 
     await waitFor(() => {
       expect(screen.getByText('Alert Investigation')).toBeInTheDocument();
@@ -176,35 +196,21 @@ describe('AlertsPage component', () => {
     });
   });
 
-  it('calls acknowledgeAlert API when clicking Acknowledge button', async () => {
-    const updatedAlert: Alert = {
+  it('calls acknowledgeAlert and resolveAlert APIs and keeps summary counts synchronized', async () => {
+    const ackedAlert: Alert = {
       ...mockAlertsList.alerts[0],
       status: 'ACKNOWLEDGED',
       acknowledged_at: '2026-11-02T10:10:00Z',
       acknowledged_by: 'admin_user',
     };
-    acknowledgeAlertMock.mockResolvedValue(updatedAlert);
-
-    render(<AlertsPage />);
-
-    await waitFor(() => {
-      expect(screen.getByText('High CPU Utilization')).toBeInTheDocument();
-    });
-
-    const ackButtons = screen.getAllByRole('button', { name: /Acknowledge/i });
-    await userEvent.click(ackButtons[0]);
-
-    expect(acknowledgeAlertMock).toHaveBeenCalledWith('alt-001');
-  });
-
-  it('calls resolveAlert API when clicking Resolve button', async () => {
-    const updatedAlert: Alert = {
-      ...mockAlertsList.alerts[0],
+    const resolvedAlert: Alert = {
+      ...ackedAlert,
       status: 'RESOLVED',
       resolved_at: '2026-11-02T10:12:00Z',
       resolved_by: 'admin_user',
     };
-    resolveAlertMock.mockResolvedValue(updatedAlert);
+    acknowledgeAlertMock.mockResolvedValue(ackedAlert);
+    resolveAlertMock.mockResolvedValue(resolvedAlert);
 
     render(<AlertsPage />);
 
@@ -212,10 +218,103 @@ describe('AlertsPage component', () => {
       expect(screen.getByText('High CPU Utilization')).toBeInTheDocument();
     });
 
-    const resolveButtons = screen.getAllByRole('button', { name: /Resolve/i });
-    await userEvent.click(resolveButtons[0]);
+    const ackButton = screen.getByRole('button', {
+      name: 'Acknowledge High CPU Utilization',
+    });
+    await userEvent.click(ackButton);
+
+    expect(acknowledgeAlertMock).toHaveBeenCalledWith('alt-001');
+    await waitFor(() => {
+      expect(screen.getByTestId('alert-row-alt-001')).toHaveTextContent('ACKNOWLEDGED');
+    });
+
+    const resolveButton = screen.getByRole('button', {
+      name: 'Resolve High CPU Utilization',
+    });
+    await userEvent.click(resolveButton);
 
     expect(resolveAlertMock).toHaveBeenCalledWith('alt-001');
+    await waitFor(() => {
+      expect(screen.getByTestId('alert-row-alt-001')).toHaveTextContent('RESOLVED');
+    });
+  });
+
+  it('enforces FACULTY read-only mode by hiding Acknowledge and Resolve controls', async () => {
+    getCurrentRoleMock.mockReturnValue('FACULTY');
+    render(<AlertsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('High CPU Utilization')).toBeInTheDocument();
+    });
+
+    expect(screen.getByRole('status')).toHaveTextContent(/Read-only access \(FACULTY\)/i);
+    expect(screen.queryByRole('button', { name: /^Acknowledge /i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Resolve /i })).toBeNull();
+
+    fireEvent.click(screen.getAllByRole('button', { name: /View details for/i })[0]);
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Acknowledge Alert/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Mark Resolved/i })).toBeNull();
+  });
+
+  it('supports server-backed multi-page pagination cleanly', async () => {
+    getAlertsMock.mockResolvedValueOnce({
+      ...mockAlertsList,
+      filtered_count: 20,
+      limit: 15,
+      offset: 0,
+    });
+    getAlertsMock.mockResolvedValueOnce({
+      alerts: [
+        {
+          ...mockAlertsList.alerts[0],
+          alert_id: 'alt-page2',
+          title: 'Page Two Alert',
+        },
+      ],
+      summary: mockAlertsList.summary,
+      filtered_count: 20,
+      limit: 15,
+      offset: 15,
+    });
+
+    render(<AlertsPage />);
+    await waitFor(() => {
+      expect(screen.getByText('High CPU Utilization')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '2' }));
+
+    await waitFor(() => {
+      expect(getAlertsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ limit: 15, offset: 15 }),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Page Two Alert')).toBeInTheDocument();
+    });
+  });
+
+  it('shows empty state cleanly when server returns zero alerts', async () => {
+    getAlertsMock.mockResolvedValue({
+      alerts: [],
+      summary: {
+        critical_count: 0,
+        warning_count: 0,
+        info_count: 0,
+        unresolved_count: 0,
+        total_count: 0,
+      },
+      filtered_count: 0,
+      limit: 15,
+      offset: 0,
+    });
+
+    render(<AlertsPage />);
+    await waitFor(() => {
+      expect(screen.getByText('No laboratory alerts recorded.')).toBeInTheDocument();
+    });
   });
 
   it('shows error state when API fails and allows retry', async () => {
@@ -247,7 +346,7 @@ describe('AlertsPage component', () => {
     expect(screen.getByText(/Real-time WebSocket stream is offline/i)).toBeInTheDocument();
   });
 
-  it('dynamically appends alert and updates count when WebSocket alert.created arrives', async () => {
+  it('handles WebSocket alert.created idempotently and updates monotonically on alert.updated', async () => {
     render(<AlertsPage />);
 
     await waitFor(() => {
@@ -266,20 +365,65 @@ describe('AlertsPage component', () => {
       category: 'Security',
       status: 'OPEN',
       source: 'Security Agent',
-      created_at: new Date().toISOString(),
+      created_at: '2026-11-02T11:00:00Z',
     };
 
     expect(wsCallback).toBeDefined();
-    wsCallback!({
-      type: 'alert.created',
-      timestamp: new Date().toISOString(),
-      device_id: 'DEV-09',
-      lab_id: 'lab-01',
-      data: newRealTimeAlert,
+    // Duplicate alert.created should only add once and count once
+    act(() => {
+      wsCallback!({
+        type: 'alert.created',
+        timestamp: newRealTimeAlert.created_at,
+        device_id: 'DEV-09',
+        lab_id: 'lab-01',
+        data: newRealTimeAlert,
+      });
+      wsCallback!({
+        type: 'alert.created',
+        timestamp: newRealTimeAlert.created_at,
+        device_id: 'DEV-09',
+        lab_id: 'lab-01',
+        data: newRealTimeAlert,
+      });
     });
 
     await waitFor(() => {
       expect(screen.getByText('Unauthorized Access Attempt')).toBeInTheDocument();
+    });
+    expect(screen.getAllByText('Unauthorized Access Attempt')).toHaveLength(1);
+    expect(screen.getByText('4 events matching filter')).toBeInTheDocument();
+
+    // Update to RESOLVED, then ignore a stale downgrade back to ACKNOWLEDGED
+    act(() => {
+      wsCallback!({
+        type: 'alert.updated',
+        timestamp: '2026-11-02T11:02:00Z',
+        device_id: 'DEV-09',
+        lab_id: 'lab-01',
+        data: {
+          ...newRealTimeAlert,
+          status: 'RESOLVED',
+          resolved_at: '2026-11-02T11:02:00Z',
+          resolved_by: 'admin',
+        },
+      });
+      wsCallback!({
+        type: 'alert.updated',
+        timestamp: '2026-11-02T11:01:00Z',
+        device_id: 'DEV-09',
+        lab_id: 'lab-01',
+        data: {
+          ...newRealTimeAlert,
+          status: 'ACKNOWLEDGED',
+          acknowledged_at: '2026-11-02T11:01:00Z',
+          acknowledged_by: 'admin',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      const row = screen.getByTestId('alert-row-alt-999');
+      expect(row).toHaveTextContent('RESOLVED');
     });
   });
 });

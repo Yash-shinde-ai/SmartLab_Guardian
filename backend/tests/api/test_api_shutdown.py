@@ -18,7 +18,7 @@ def client():
     return TestClient(app)
 
 @pytest.fixture
-def test_data(db):
+def test_data(db, monkeypatch):
     lab_id = f"LAB-{uuid.uuid4()}"
     device_id = f"PC-{uuid.uuid4()}"
     
@@ -28,8 +28,26 @@ def test_data(db):
     db.add(lab)
     db.add(device)
     db.commit()
-    
-    return {"lab_id": lab_id, "device_id": device_id}
+
+    enrollment_key = "test-shutdown-enrollment-key-6f4a2d8c"
+    monkeypatch.setenv("SMARTLAB_DEVICE_ENROLLMENT_KEY", enrollment_key)
+    with TestClient(app) as registration_client:
+        registration = registration_client.post(
+            "/api/v1/devices/register",
+            headers={"X-Enrollment-Key": enrollment_key},
+            json={
+                "device_id": device_id,
+                "pc_number": "PC-1",
+                "device_name": "PC-1",
+                "lab_name": lab_id,
+            },
+        )
+    assert registration.status_code == 200
+    return {
+        "lab_id": lab_id,
+        "device_id": device_id,
+        "device_token": registration.json()["device_token"],
+    }
 
 # Assuming tests mock the require_session or similar auth, 
 # for brevity here we'll just check if endpoints exist and return 401 if unauthorized
@@ -47,7 +65,11 @@ def test_record_shutdown_event(client, test_data):
     
     # Internal agent endpoint shouldn't require lab auth for posting events (it uses agent token ideally, but we test the route)
     # The route /api/v1/shutdown-events doesn't have require_session
-    response = client.post("/api/v1/shutdown-events", json=payload)
+    response = client.post(
+        "/api/v1/shutdown-events",
+        json=payload,
+        headers={"X-Device-Token": test_data["device_token"]},
+    )
     assert response.status_code == 202
     assert response.json()["status"] == "accepted"
 

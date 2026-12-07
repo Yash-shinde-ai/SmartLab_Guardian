@@ -9,9 +9,7 @@ Coverage:
   • Invalid / unknown command → INVALID_COMMAND error
   • Malformed JSON → MALFORMED_REQUEST error
   • Injected trust claims are stripped (is_admin, role)
-  • SUBMIT_ADMIN_LOGIN requires a prior registered event_id
-  • Unregistered event_id → NO_PENDING_ATTEMPT
-  • Rate-limit: > 5 login attempts per connection → RATE_LIMITED
+  • Native administrator login credentials are not accepted over IPC
   • ServiceUnavailableError when no server is running
   • UI disconnect → server continues
   • UI reconnect → returns current state
@@ -47,7 +45,6 @@ def _make_server(**extra_handlers) -> IPCServer:
         IPCCommand.REQUEST_USER_MODE: lambda _r: {"mode_state": "USER"},
         IPCCommand.REQUEST_ADMIN_MODE: lambda _r: {"event_id": "evt-123", "status": "ADMIN_PENDING"},
         IPCCommand.CANCEL_ADMIN_MODE: lambda _r: {"mode_state": "USER", "status": "CANCELLED"},
-        IPCCommand.SUBMIT_ADMIN_LOGIN: lambda _r: {"mode_state": "ADMIN_ACTIVE", "role": "LAB_ADMIN"},
         IPCCommand.LOGOUT_ADMIN:      lambda _r: {"mode_state": "ADMIN_LOGGED_OUT"},
         IPCCommand.GET_ADMIN_SESSION: lambda _r: {"admin_session": None, "mode_state": "USER"},
     }
@@ -206,76 +203,14 @@ def test_ipc_injected_is_admin_claim_is_stripped(server):
     assert resp["data"]["mode_state"] == "USER"
 
 
-def test_ipc_submit_login_requires_registered_event_id(server):
-    """SUBMIT_ADMIN_LOGIN with an unregistered event_id must be rejected."""
-    req = make_request(IPCCommand.SUBMIT_ADMIN_LOGIN, event_id="fake-event-id", username="admin", password="pw")
-    resp = _call(server, req)
-    assert resp["ok"] is False
-    assert resp["error"] == str(IPCError.NO_PENDING_ATTEMPT)
+def test_ipc_rejects_legacy_native_admin_login_command(server):
+    """The service no longer accepts native administrator credentials over IPC."""
+    from agent.app.ipc.client import IPCClient
 
-
-def test_ipc_submit_login_succeeds_with_registered_event_id(server):
-    """SUBMIT_ADMIN_LOGIN with a server-registered event_id must reach the handler."""
-    server.register_pending_event("legit-event-id")
-    req = make_request(IPCCommand.SUBMIT_ADMIN_LOGIN, event_id="legit-event-id", username="admin", password="pw")
-    resp = _call(server, req)
-    assert resp["ok"] is True
-    assert resp["data"]["mode_state"] == "ADMIN_ACTIVE"
-
-
-def test_ipc_submit_login_event_id_consumed_once(server):
-    """An event_id can only be used once for SUBMIT_ADMIN_LOGIN."""
-    server.register_pending_event("single-use-id")
-    req = make_request(IPCCommand.SUBMIT_ADMIN_LOGIN, event_id="single-use-id", username="u", password="p")
-    resp1 = _call(server, req)
-    assert resp1["ok"] is True
-    # Second attempt with same event_id must be rejected
-    resp2 = _call(server, req)
-    assert resp2["ok"] is False
-    assert resp2["error"] == str(IPCError.NO_PENDING_ATTEMPT)
-
-
-# ---------------------------------------------------------------------------
-# Test: rate limiting
-# ---------------------------------------------------------------------------
-
-def test_ipc_login_rate_limit_triggers_after_five_attempts(server):
-    """More than 5 SUBMIT_ADMIN_LOGIN attempts from the same connection trigger RATE_LIMITED."""
-    import agent.app.ipc.server as srv_mod
-    from agent.app.ipc.server import SOCKET_PORT_FILE
-    deadline = time.time() + 3
-    port = None
-    while time.time() < deadline:
-        try:
-            with open(SOCKET_PORT_FILE, encoding="utf-8") as f:
-                port = int(f.read().strip())
-            break
-        except (OSError, ValueError):
-            time.sleep(0.05)
-    assert port is not None
-
-    def one_call(event_id):
-        server.register_pending_event(event_id)
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-            req = json.dumps(make_request(IPCCommand.SUBMIT_ADMIN_LOGIN, event_id=event_id, username="u", password="p")) + "\n"
-            s.sendall(req.encode())
-            buf = b""
-            while b"\n" not in buf:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk
-        return json.loads(buf.split(b"\n", 1)[0])
-
-    # Inject timestamps to simulate 5 previous attempts on connection_id=-1 (rate bucket)
-    # We do this by directly manipulating internal state to avoid slow network calls
-    conn_id_sentinel = -99999
-    with server._attempts_lock:
-        server._login_attempts[conn_id_sentinel] = [time.monotonic()] * 5
-    # Now a fresh rate check on that same conn_id should be limited
-    result = server._check_login_rate(conn_id_sentinel)
-    assert result is not None
-    assert result["error"] == str(IPCError.RATE_LIMITED)
+    response = _call(server, {"cmd": "SUBMIT_ADMIN_LOGIN"})
+    assert response["ok"] is False
+    assert response["error"] == str(IPCError.INVALID_COMMAND)
+    assert not hasattr(IPCClient(), "submit_admin_login")
 
 
 # ---------------------------------------------------------------------------

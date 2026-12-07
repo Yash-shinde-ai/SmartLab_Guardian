@@ -13,6 +13,7 @@ import httpx
 _TEST_DB_PATH: Path | None = None
 _DEVICE_TOKENS: dict[str, str] = {}
 _DEVICE_TOKENS_LOCK = threading.Lock()
+_TEST_ENROLLMENT_KEY = "test-only-enrollment-key-for-isolated-suite"
 
 
 def _request_device_id(url: str, json_payload: object) -> str | None:
@@ -71,15 +72,23 @@ def _capture_registration_token(url: str, response: httpx.Response) -> None:
 
 
 @pytest.fixture(autouse=True)
-def inject_device_tokens_for_test_http(monkeypatch):
-    """Test-only device header injection; production auth is never bypassed."""
+def inject_device_tokens_for_test_http(monkeypatch, request):
+    """Provide test enrollment credentials and device tokens without bypassing production auth."""
     sync_request = httpx.Client.request
     async_request = httpx.AsyncClient.request
 
     def sync_wrapper(self, method, url, **kwargs):
         json_payload = kwargs.get("json")
         device_id = _request_device_id(str(url), json_payload)
-        kwargs["headers"] = _inject_device_token(kwargs.get("headers"), device_id)
+        headers = _inject_device_token(kwargs.get("headers"), device_id)
+        if (
+            str(url).rstrip("/").endswith("/api/v1/devices/register")
+            and Path(str(request.node.fspath)).name != "test_device_auth.py"
+        ):
+            enrollment_key = os.getenv("SMARTLAB_DEVICE_ENROLLMENT_KEY", "").strip()
+            if enrollment_key and not any(name.lower() == "x-enrollment-key" for name in headers):
+                headers["X-Enrollment-Key"] = enrollment_key
+        kwargs["headers"] = headers
         response = sync_request(self, method, url, **kwargs)
         _capture_registration_token(str(url), response)
         return response
@@ -87,7 +96,15 @@ def inject_device_tokens_for_test_http(monkeypatch):
     async def async_wrapper(self, method, url, **kwargs):
         json_payload = kwargs.get("json")
         device_id = _request_device_id(str(url), json_payload)
-        kwargs["headers"] = _inject_device_token(kwargs.get("headers"), device_id)
+        headers = _inject_device_token(kwargs.get("headers"), device_id)
+        if (
+            str(url).rstrip("/").endswith("/api/v1/devices/register")
+            and Path(str(request.node.fspath)).name != "test_device_auth.py"
+        ):
+            enrollment_key = os.getenv("SMARTLAB_DEVICE_ENROLLMENT_KEY", "").strip()
+            if enrollment_key and not any(name.lower() == "x-enrollment-key" for name in headers):
+                headers["X-Enrollment-Key"] = enrollment_key
+        kwargs["headers"] = headers
         response = await async_request(self, method, url, **kwargs)
         _capture_registration_token(str(url), response)
         return response
@@ -119,6 +136,7 @@ def pytest_configure(config):
     global _TEST_DB_PATH
     _TEST_DB_PATH = _sqlite_temp_path()
     os.environ["SMARTLAB_DATABASE_URL"] = f"sqlite:///{_TEST_DB_PATH.as_posix()}"
+    os.environ.setdefault("SMARTLAB_DEVICE_ENROLLMENT_KEY", _TEST_ENROLLMENT_KEY)
 
     from alembic import command
     from alembic.config import Config

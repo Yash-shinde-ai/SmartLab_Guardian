@@ -2,6 +2,7 @@
 
 import time
 import uuid
+import os
 
 from starlette.testclient import TestClient
 
@@ -41,6 +42,8 @@ def _seed_development_fixture() -> None:
             "pc_number": device_id,
             "device_name": device_id,
             "lab_name": lab_name,
+        }, headers={
+            "X-Enrollment-Key": os.environ["SMARTLAB_DEVICE_ENROLLMENT_KEY"],
         })
         assert registration.status_code == 200
         E2E_DEVICE_TOKENS[device_id] = registration.json()["device_token"]

@@ -2,9 +2,37 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class EnergySeriesPoint(BaseModel):
+    bucket_start: datetime
+    bucket_end: datetime
+    label: str
+    energy_consumed_kwh: float = Field(default=0.0, ge=0.0)
+    estimated_cost: float | None = None
+    active_duration_seconds: float = Field(default=0.0, ge=0.0)
+    idle_duration_seconds: float = Field(default=0.0, ge=0.0)
+    background_work_duration_seconds: float = Field(default=0.0, ge=0.0)
+
+
+class DeviceEnergyDurationAnalytics(BaseModel):
+    device_id: str
+    pc_number: str
+    device_name: str
+    lab_id: str | None = None
+    lab_name: str
+    start_time: datetime | None = None
+    end_time: datetime | None = None
+    energy_consumed_kwh: float = Field(default=0.0, ge=0.0)
+    estimated_cost: float | None = None
+    active_duration_seconds: float = Field(default=0.0, ge=0.0)
+    idle_duration_seconds: float = Field(default=0.0, ge=0.0)
+    background_work_duration_seconds: float = Field(default=0.0, ge=0.0)
+    measurement_type: str = "ESTIMATED"
+
+
 class EnergyAssumptions(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    active_wattage: float = Field(ge=0.0, description="Estimated power draw for active and background intervals (Watts)")
     idle_wattage: float = Field(ge=0.0, description="Estimated power draw of workstation when idle (Watts)")
     standby_wattage: float = Field(ge=0.0, description="Estimated power draw of workstation in shutdown/standby state (Watts)")
     delta_wattage: float = Field(ge=0.0, description="Avoided power draw when powered down (idle - standby) (Watts)")
@@ -59,6 +87,11 @@ class DeviceEnergyAnalytics(BaseModel):
     energy_metric_type: str = "ESTIMATED_POTENTIAL_AVOIDED"
     physically_verified_power_off: bool = False
     is_energy_measured: bool = False
+    energy_consumed_kwh: float = Field(default=0.0, ge=0.0)
+    estimated_cost: float | None = None
+    active_duration_seconds: float = Field(default=0.0, ge=0.0)
+    idle_duration_seconds: float = Field(default=0.0, ge=0.0)
+    background_work_duration_seconds: float = Field(default=0.0, ge=0.0)
 
 
 class LabEnergyAnalytics(BaseModel):
@@ -78,6 +111,11 @@ class LabEnergyAnalytics(BaseModel):
     cost_saved: float | None = None
     co2_avoided_kg: float | None = None
     workstations: list[DeviceEnergyAnalytics] = Field(default_factory=list)
+    energy_consumed_kwh: float = Field(default=0.0, ge=0.0)
+    estimated_cost: float | None = None
+    active_duration_seconds: float = Field(default=0.0, ge=0.0)
+    idle_duration_seconds: float = Field(default=0.0, ge=0.0)
+    background_work_duration_seconds: float = Field(default=0.0, ge=0.0)
 
 
 class EnergyAnalyticsResponse(BaseModel):
@@ -116,6 +154,17 @@ class EnergyAnalyticsResponse(BaseModel):
     total_cost_saved: float | None = Field(default=None, description="Alias for total_potential_cost_avoided")
     co2_avoided_kg: float | None = None
     labs: list[LabEnergyAnalytics] = Field(default_factory=list)
+    total_energy_consumed_kwh: float = Field(default=0.0, ge=0.0)
+    estimated_cost: float | None = None
+    active_devices: int = Field(default=0, ge=0)
+    average_consumption_kwh_per_device: float = Field(default=0.0, ge=0.0)
+    idle_energy_consumed_kwh: float = Field(default=0.0, ge=0.0)
+    active_duration_seconds: float = Field(default=0.0, ge=0.0)
+    idle_duration_seconds: float = Field(default=0.0, ge=0.0)
+    background_work_duration_seconds: float = Field(default=0.0, ge=0.0)
+    granularity: str = "daily"
+    series: list[EnergySeriesPoint] = Field(default_factory=list)
+    devices: list[DeviceEnergyDurationAnalytics] = Field(default_factory=list)
 
 
 # Export Phase E2 energy estimation schemas
@@ -127,6 +176,8 @@ from .energy_estimation import (
 )
 
 __all__ = [
+    "EnergySeriesPoint",
+    "DeviceEnergyDurationAnalytics",
     "EnergyAssumptions",
     "DeviceEnergyAnalytics",
     "LabEnergyAnalytics",

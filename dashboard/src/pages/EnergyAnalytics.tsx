@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   AlertTriangle,
   Battery,
@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Download,
   ExternalLink,
   Gauge,
   Info,
@@ -16,10 +17,23 @@ import {
   ShieldCheck,
   Zap,
 } from 'lucide-react';
+import './EnergyAnalytics.css';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { ApiClient } from '../services/api';
 import type {
   DashboardDevice,
   EnergyAnalyticsResponse,
+  EnergyEstimationRequest,
   EnergyEstimationResponse,
   Lab,
 } from '../types/models';
@@ -29,6 +43,7 @@ const rangeOptions = [
   { label: 'This Week', value: 'week' },
   { label: 'This Month', value: 'month' },
   { label: 'All Time', value: 'all' },
+  { label: 'Custom', value: 'custom' },
 ];
 
 /**
@@ -47,9 +62,15 @@ export default function EnergyAnalytics() {
   const [devices, setDevices] = useState<DashboardDevice[]>([]);
   const [selectedLabId, setSelectedLabId] = useState<string>('ALL');
   const [selectedRange, setSelectedRange] = useState<string>('today');
+  const [customStartDate, setCustomStartDate] = useState<string>('');
+  const [customEndDate, setCustomEndDate] = useState<string>('');
+  const [selectedGranularity, setSelectedGranularity] = useState<string>('daily');
+  const [selectedAnalyticsDeviceId, setSelectedAnalyticsDeviceId] = useState<string>('ALL');
   const [data, setData] = useState<EnergyAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
+  const [metadataLoading, setMetadataLoading] = useState<boolean>(true);
+  const [metadataError, setMetadataError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
   // Accordion state for Methodology & Assumptions
@@ -63,74 +84,182 @@ export default function EnergyAnalytics() {
   const [estimationLoading, setEstimationLoading] = useState<boolean>(false);
   const [estimationError, setEstimationError] = useState<string | null>(null);
   const [isDemoCalculation, setIsDemoCalculation] = useState<boolean>(false);
+  const analyticsRequestId = useRef(0);
 
-  // Load available labs and devices for selection
-  useEffect(() => {
-    async function fetchMetadata() {
-      try {
-        const labList = await ApiClient.getLabs();
-        setLabs(labList);
-      } catch {
-        // Fallback gracefully if labs list fails
-      }
-
-      try {
-        const deviceList = await ApiClient.getDevices();
-        setDevices(deviceList);
-        if (deviceList.length > 0) {
-          setSelectedDeviceId(deviceList[0].device_id);
-        }
-      } catch {
-        // Fallback gracefully if devices list fails
-      }
+  const loadMetadata = useCallback(async () => {
+    setMetadataLoading(true);
+    setMetadataError(null);
+    try {
+      const [labList, deviceList] = await Promise.all([
+        ApiClient.getLabs(),
+        ApiClient.getDevices(),
+      ]);
+      setLabs(labList);
+      setDevices(deviceList);
+      setSelectedDeviceId((current) => (
+        deviceList.some((device) => device.device_id === current)
+          ? current
+          : deviceList[0]?.device_id ?? ''
+      ));
+    } catch (err) {
+      setMetadataError(err instanceof Error ? err.message : 'Failed to load authorized labs and workstations.');
+    } finally {
+      setMetadataLoading(false);
     }
-    void fetchMetadata();
   }, []);
 
+  useEffect(() => {
+    void loadMetadata();
+  }, [loadMetadata]);
+
   const loadAnalytics = useCallback(async () => {
+    const requestId = ++analyticsRequestId.current;
     setLoading(true);
     setError(null);
+    setData(null);
+    if (selectedRange === 'custom') {
+      if (!customStartDate || !customEndDate) {
+        setData(null);
+        setError('Choose both a start date and an end date for the custom reporting period.');
+        setLoading(false);
+        return;
+      }
+      const start = new Date(`${customStartDate}T00:00:00`);
+      const end = new Date(`${customEndDate}T23:59:59.999`);
+      if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) {
+        setData(null);
+        setError('The custom reporting period is invalid. The end date must not precede the start date.');
+        setLoading(false);
+        return;
+      }
+    }
     try {
       const response = await ApiClient.getEnergyAnalytics({
-        time_range: selectedRange,
+        time_range: selectedRange === 'custom' ? 'all' : selectedRange,
+        start_time: selectedRange === 'custom'
+          ? new Date(`${customStartDate}T00:00:00`).toISOString()
+          : undefined,
+        end_time: selectedRange === 'custom'
+          ? new Date(`${customEndDate}T23:59:59.999`).toISOString()
+          : undefined,
         lab_id: selectedLabId === 'ALL' ? undefined : selectedLabId,
+        device_id: selectedAnalyticsDeviceId === 'ALL' ? undefined : selectedAnalyticsDeviceId,
+        granularity: selectedGranularity,
       });
+      if (requestId !== analyticsRequestId.current) return;
       setData(response);
       setLastUpdated(new Date());
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to retrieve energy analytics.');
+      if (requestId === analyticsRequestId.current) {
+        setError(err instanceof Error ? err.message : 'Failed to retrieve energy analytics.');
+      }
     } finally {
-      setLoading(false);
+      if (requestId === analyticsRequestId.current) setLoading(false);
     }
-  }, [selectedRange, selectedLabId]);
+  }, [
+    selectedRange,
+    customStartDate,
+    customEndDate,
+    selectedLabId,
+    selectedAnalyticsDeviceId,
+    selectedGranularity,
+  ]);
 
   useEffect(() => {
     void loadAnalytics();
+    return () => {
+      analyticsRequestId.current += 1;
+    };
   }, [loadAnalytics]);
+
+  const exportCsv = () => {
+    if (!data) return;
+    const rows: Array<Array<string | number | boolean>> = [
+      ['reporting_period', data.reporting_period],
+      ['selected_range', selectedRange],
+      ['start_time', data.start_time ?? 'Unavailable'],
+      ['end_time', data.end_time ?? 'Unavailable'],
+      ['selected_lab_id', selectedLabId],
+      ['selected_device_id', selectedAnalyticsDeviceId],
+      ['granularity', selectedGranularity],
+      ['tariff_per_kwh', data.assumptions.tariff_per_kwh ?? 'Unavailable'],
+      ['currency', data.assumptions.currency],
+      ['energy_measured', data.is_energy_measured ?? false],
+      ['physical_power_off_verified', data.physically_verified_power_off ?? false],
+      [],
+      ['summary_metric', 'value', 'unit'],
+      [isConsumptionMeasured ? 'measured_energy_consumed' : 'modeled_energy_consumed', data.total_energy_consumed_kwh ?? 'Unavailable', 'kWh'],
+      ['estimated_consumption_cost', data.estimated_cost ?? 'Unavailable', data.assumptions.currency],
+      ['potential_estimated_energy_avoided', data.total_energy_saved_kwh, 'kWh'],
+      ['potential_estimated_cost_avoided', data.total_cost_saved ?? 'Unavailable', data.assumptions.currency],
+      [],
+      ['device_id', 'lab_name', 'energy_consumed_kwh', 'active_seconds', 'idle_seconds', 'background_seconds', 'estimated_cost', 'measurement_type'],
+      ...(data.devices ?? []).map((device) => [
+        device.device_id,
+        device.lab_name,
+        device.energy_consumed_kwh,
+        device.active_duration_seconds,
+        device.idle_duration_seconds,
+        device.background_work_duration_seconds,
+        device.estimated_cost ?? '',
+        device.measurement_type,
+      ]),
+      [],
+      ['bucket_start', 'bucket_end', 'label', 'energy_consumed_kwh', 'estimated_cost', 'active_seconds', 'idle_seconds', 'background_seconds'],
+      ...(data.series ?? []).map((point) => [
+        point.bucket_start,
+        point.bucket_end,
+        point.label,
+        point.energy_consumed_kwh,
+        point.estimated_cost ?? '',
+        point.active_duration_seconds,
+        point.idle_duration_seconds,
+        point.background_work_duration_seconds,
+      ]),
+    ];
+    const csv = rows
+      .map((row) => row.map((value) => {
+        const cell = String(value);
+        const safeCell = typeof value === 'string' && /^[\t\r ]*[=+\-@]/.test(cell) ? `'${cell}` : cell;
+        return `"${safeCell.replaceAll('"', '""')}"`;
+      }).join(','))
+      .join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `energy-analytics-${selectedRange}-${selectedGranularity}.csv`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
 
   // Handle Workstation Energy Estimation (Phase E2 Backend API)
   const handleRunEstimation = async () => {
     setEstimationLoading(true);
     setEstimationError(null);
+    setEstimationResult(null);
+    setIsDemoCalculation(false);
+    let usedCustomWattage = false;
     try {
       const durationSeconds = estimationDurationHours * 3600;
       const targetDevice = devices.find((d) => d.device_id === selectedDeviceId);
       const isCustomWatt = customWattage.trim() !== '';
 
-      let payload;
+      let payload: EnergyEstimationRequest;
       if (isCustomWatt) {
-        const parsedWatts = parseFloat(customWattage);
-        if (isNaN(parsedWatts) || parsedWatts < 0) {
+        const parsedWatts = Number(customWattage);
+        if (!Number.isFinite(parsedWatts) || parsedWatts < 0) {
           throw new Error('Custom power wattage must be a valid non-negative number.');
         }
+        usedCustomWattage = true;
         payload = {
+          device_id: selectedDeviceId || undefined,
           duration_seconds: durationSeconds,
           power_watts: parsedWatts,
           target_power_watts: 2.0, // sleep target
           tariff_per_kwh: data?.assumptions.tariff_per_kwh ?? undefined,
           currency: data?.assumptions.currency ?? 'INR',
         };
-        setIsDemoCalculation(true);
       } else {
         if (!selectedDeviceId) {
           throw new Error('Please select a registered workstation.');
@@ -146,11 +275,11 @@ export default function EnergyAnalytics() {
           tariff_per_kwh: data?.assumptions.tariff_per_kwh ?? undefined,
           currency: data?.assumptions.currency ?? 'INR',
         };
-        setIsDemoCalculation(false);
       }
 
       const res = await ApiClient.estimateEnergy(payload);
       setEstimationResult(res);
+      setIsDemoCalculation(usedCustomWattage);
     } catch (err) {
       setEstimationError(err instanceof Error ? err.message : 'Energy estimation calculation failed.');
       setEstimationResult(null);
@@ -161,65 +290,115 @@ export default function EnergyAnalytics() {
 
   const selectedDevice = devices.find((d) => d.device_id === selectedDeviceId);
   const isSelectedDeviceStale = selectedDevice?.telemetry?.is_stale || selectedDevice?.state === 'OFFLINE';
+  const isConsumptionMeasured = data?.is_energy_measured === true;
+  const consumptionProvenanceLabel = isConsumptionMeasured ? 'Measured consumption' : 'Modeled consumption';
 
   return (
-    <div className="space-y-6 text-slate-100">
+    <div className="energy-dashboard">
       {/* 1. Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 p-5 rounded-2xl bg-[#0b1220]/90 border border-slate-800 shadow-xl backdrop-blur-md">
-        <div>
-          <div className="flex flex-wrap items-center gap-2.5 mb-1.5">
-            <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.22em] rounded-full bg-cyan-950/80 text-cyan-300 border border-cyan-500/40 shadow-xs">
-              ESTIMATED · NON-METERED
+      <header className="energy-dashboard__header">
+        <div className="energy-dashboard__intro">
+          <div className="energy-dashboard__badges">
+            <span className="energy-dashboard__badge energy-dashboard__badge--estimate">
+              {isConsumptionMeasured ? 'MEASURED CONSUMPTION · METER EVIDENCE' : 'ESTIMATED ENERGY · NON-METERED'}
             </span>
-            <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.22em] rounded-full bg-slate-900 text-slate-300 border border-slate-700/70">
-              ESTIMATED MODEL (NON-METERED)
-            </span>
-            <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.22em] rounded-full bg-slate-900/90 text-slate-400 border border-slate-800">
-              UNMEASURED HARDWARE
+            <span className="energy-dashboard__badge energy-dashboard__badge--verification">
+              {data?.physically_verified_power_off ? 'POWER-OFF VERIFIED' : 'POWER-OFF NOT VERIFIED'}
             </span>
             {data && data.simulated_events_count > 0 && (
-              <span className="px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.22em] rounded-full bg-amber-950/70 text-amber-300 border border-amber-500/40">
+              <span className="energy-dashboard__badge energy-dashboard__badge--warning">
                 {data.simulated_events_count} Simulated Events Excluded
               </span>
             )}
           </div>
-          <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-white flex items-center gap-2.5">
-            Energy-Savings Analytics
+          <h1 className="energy-dashboard__title">
+            <Zap aria-hidden="true" size={26} />
+            Energy Analytics
           </h1>
-          <p className="text-xs sm:text-sm text-slate-400 mt-1 max-w-3xl leading-relaxed">
-            Estimated energy, cost, and carbon avoidance from eligible workstation shutdown events.
+          <p className="energy-dashboard__subtitle">
+            {isConsumptionMeasured
+              ? 'Meter-backed consumption and modeled potential shutdown savings. Physical shutdown is not implied.'
+              : 'Modeled workstation consumption and potential shutdown savings. No physical meter readings are available.'}
           </p>
         </div>
 
-        <div className="flex items-center gap-3 self-start sm:self-auto">
-          {lastUpdated && (
-            <div className="text-right hidden md:block">
-              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Last Synchronized</div>
-              <div className="text-xs font-mono text-slate-300">{lastUpdated.toLocaleTimeString()}</div>
-            </div>
-          )}
+        <div className="energy-dashboard__header-actions">
+          <div className={`energy-dashboard__sync ${loading ? 'energy-dashboard__sync--loading' : ''}`} role="status" aria-live="polite">
+            <span aria-hidden="true" />
+            <span>
+              {loading ? 'Syncing data' : lastUpdated ? `Synced ${lastUpdated.toLocaleTimeString()}` : 'Not synchronized'}
+            </span>
+          </div>
           <button
+            type="button"
             onClick={() => void loadAnalytics()}
             disabled={loading}
             aria-label="Refresh energy analytics"
-            className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-slate-200 bg-slate-900/90 hover:bg-slate-800 border border-slate-700/80 rounded-xl transition-all shadow-sm disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+            className="energy-dashboard__button energy-dashboard__button--secondary"
             title="Refresh analytics data"
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-cyan-400 ${loading ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
+            <RefreshCw className={loading ? 'energy-dashboard__spin' : ''} size={16} />
+            Refresh
           </button>
+          {data && (
+            <button
+              type="button"
+              onClick={exportCsv}
+              disabled={loading}
+              aria-label="Export energy analytics CSV"
+              className="energy-dashboard__button energy-dashboard__button--primary"
+            >
+              <Download size={16} />
+              Export CSV
+            </button>
+          )}
         </div>
-      </div>
+      </header>
 
       {/* 2. Filters & Reporting Period Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-2xl bg-[#0d1527]/90 border border-slate-800 shadow-md">
-        <div className="flex flex-wrap items-center gap-4">
+      <section className="energy-dashboard__filters" aria-label="Energy analytics filters">
+        <div className="energy-dashboard__filters-heading">
+          <div>
+            <h2>Reporting filters</h2>
+            <p>Choose the authorized lab, workstation and reporting window.</p>
+          </div>
+          {data && (
+            <div className="energy-dashboard__scope">
+              <MonitorSmartphone size={16} aria-hidden="true" />
+              <span><strong>{data.total_workstations}</strong> workstations</span>
+              <span className="energy-dashboard__scope-divider" />
+              <span><strong>{data.total_labs}</strong> {data.total_labs === 1 ? 'lab' : 'labs'}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="energy-dashboard__filter-controls">
           {/* Lab Filter */}
-          <div className="relative">
+          <label className="energy-dashboard__filter-field">
+            <span>Laboratory</span>
+            <div className="energy-dashboard__select-wrap">
             <select
               value={selectedLabId}
-              onChange={(e) => setSelectedLabId(e.target.value)}
-              className="appearance-none bg-[#070c18] border border-slate-700/80 text-slate-200 text-xs font-medium rounded-xl pl-3 pr-8 py-2 focus:outline-none focus:ring-2 focus:ring-cyan-500/50 shadow-inner"
+              onChange={(e) => {
+                const nextLabId = e.target.value;
+                setSelectedLabId(nextLabId);
+                setSelectedAnalyticsDeviceId('ALL');
+                const labDevices = devices.filter(
+                  (device) => nextLabId === 'ALL' || device.lab_id === nextLabId,
+                );
+                const nextSelectedDeviceId = (
+                  labDevices.some((device) => device.device_id === selectedDeviceId)
+                    ? selectedDeviceId
+                    : labDevices[0]?.device_id ?? ''
+                );
+                setSelectedDeviceId(nextSelectedDeviceId);
+                if (nextSelectedDeviceId !== selectedDeviceId) {
+                  setEstimationResult(null);
+                  setEstimationError(null);
+                  setIsDemoCalculation(false);
+                }
+              }}
+              className="energy-dashboard__select"
               aria-label="Filter by Laboratory"
             >
               <option value="ALL">All Authorized Labs</option>
@@ -229,61 +408,136 @@ export default function EnergyAnalytics() {
                 </option>
               ))}
             </select>
-            <ChevronDown size={14} className="absolute right-2.5 top-2.5 text-slate-400 pointer-events-none" />
-          </div>
+            <ChevronDown size={15} aria-hidden="true" />
+            </div>
+          </label>
+
+          <label className="energy-dashboard__filter-field">
+            <span>Workstation</span>
+            <div className="energy-dashboard__select-wrap">
+            <select
+              value={selectedAnalyticsDeviceId}
+              onChange={(e) => setSelectedAnalyticsDeviceId(e.target.value)}
+              className="energy-dashboard__select"
+              aria-label="Filter by Workstation"
+            >
+              <option value="ALL">All Workstations</option>
+              {devices
+                .filter((device) => selectedLabId === 'ALL' || device.lab_id === selectedLabId)
+                .map((device) => (
+                  <option key={device.device_id} value={device.device_id}>
+                    {device.device_id}
+                  </option>
+                ))}
+            </select>
+            <ChevronDown size={15} aria-hidden="true" />
+            </div>
+          </label>
+
+          <label className="energy-dashboard__filter-field">
+            <span>Granularity</span>
+            <div className="energy-dashboard__select-wrap">
+            <select
+              value={selectedGranularity}
+              onChange={(e) => setSelectedGranularity(e.target.value)}
+              className="energy-dashboard__select"
+              aria-label="Consumption granularity"
+            >
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="monthly">Monthly</option>
+            </select>
+            <ChevronDown size={15} aria-hidden="true" />
+            </div>
+          </label>
 
           {/* Time Range Filter Buttons */}
-          <div className="flex bg-[#070c18] p-1 rounded-xl border border-slate-800 text-xs font-medium">
+          <div className="energy-dashboard__period-field">
+            <span>Period</span>
+            <div className="energy-dashboard__period-options">
             {rangeOptions.map((opt) => (
               <button
                 key={opt.value}
                 type="button"
                 onClick={() => setSelectedRange(opt.value)}
-                className={`px-3 py-1.5 rounded-lg transition-all ${
-                  selectedRange === opt.value
-                    ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 shadow-xs font-bold'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
-                }`}
+                className={`energy-dashboard__period-option ${selectedRange === opt.value ? 'is-selected' : ''}`}
+                aria-pressed={selectedRange === opt.value}
               >
                 {opt.label}
               </button>
             ))}
+            </div>
           </div>
         </div>
 
-        {data && (
-          <div className="text-xs text-slate-400 flex items-center gap-2 bg-[#070c18]/60 px-3 py-1.5 rounded-xl border border-slate-800/80">
-            <MonitorSmartphone size={14} className="text-cyan-400" />
-            <span>
-              <strong className="text-slate-200">{data.total_workstations}</strong> workstations monitored across{' '}
-              <strong className="text-slate-200">{data.total_labs}</strong> {data.total_labs === 1 ? 'lab' : 'labs'}
-            </span>
+        {selectedRange === 'custom' && (
+          <div className="energy-dashboard__custom-dates" data-testid="custom-reporting-period">
+            <label>
+              Start date
+              <input
+                type="date"
+                aria-label="Custom start date"
+                value={customStartDate}
+                onChange={(event) => setCustomStartDate(event.target.value)}
+                className="energy-dashboard__date-input"
+              />
+            </label>
+            <label>
+              End date
+              <input
+                type="date"
+                aria-label="Custom end date"
+                value={customEndDate}
+                onChange={(event) => setCustomEndDate(event.target.value)}
+                className="energy-dashboard__date-input"
+              />
+            </label>
           </div>
         )}
-      </div>
+      </section>
+
+      {metadataError && (
+        <div
+          className="energy-dashboard__notice energy-dashboard__notice--error"
+          data-testid="energy-metadata-error"
+        >
+          <span>
+            Unable to load authorized lab and workstation filters: {metadataError}
+          </span>
+          <button
+            type="button"
+            onClick={() => void loadMetadata()}
+            disabled={metadataLoading}
+            className="energy-dashboard__button energy-dashboard__button--secondary"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* 3. Loading State */}
       {loading && (
-        <div className="p-12 text-center rounded-2xl bg-[#0d1527]/90 border border-slate-800 shadow-md" data-testid="energy-loading">
-          <div className="inline-block animate-spin text-cyan-400 mb-3">
+        <div className="energy-dashboard__state-card" data-testid="energy-loading">
+          <div className="energy-dashboard__state-icon energy-dashboard__state-icon--loading">
             <RefreshCw size={32} />
           </div>
-          <h3 className="text-base font-bold text-white">Calculating energy analytics</h3>
-          <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
-            Processing verified shutdown intervals, operating hours, and calibrated baseline assumptions...
+          <h3>Loading energy analytics</h3>
+          <p>
+            Processing reporting-period activity and modeled power assumptions. Physical consumption is not metered.
           </p>
         </div>
       )}
 
       {/* 4. Error State */}
       {!loading && error && (
-        <div className="p-6 rounded-2xl bg-rose-950/40 border border-rose-800/80 flex flex-col items-center justify-center text-center shadow-lg" data-testid="energy-error">
+        <div className="energy-dashboard__state-card energy-dashboard__state-card--error" data-testid="energy-error">
           <AlertTriangle className="text-rose-400 mb-2.5" size={32} />
-          <h3 className="text-base font-bold text-rose-200">Unable to load energy analytics</h3>
-          <p className="text-xs text-rose-300 mt-1 max-w-md">{error}</p>
+          <h3>Unable to load energy analytics</h3>
+          <p>{error}</p>
           <button
+            type="button"
             onClick={() => void loadAnalytics()}
-            className="mt-4 px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold transition-all shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400"
+            className="energy-dashboard__button energy-dashboard__button--primary"
             data-testid="energy-retry"
           >
             Retry Connection
@@ -293,206 +547,361 @@ export default function EnergyAnalytics() {
 
       {/* 5. Success State */}
       {!loading && !error && data && (
-        <>
-          {/* KPI Summary Cards Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
+        <div className="energy-dashboard__content">
+          <section className="energy-dashboard__kpis" aria-label="Key energy metrics">
             <KPICard
-              title="Estimated Energy Avoided"
+              title={isConsumptionMeasured ? 'Measured Energy Consumed' : 'Energy Consumed'}
+              value={data.total_energy_consumed_kwh == null ? 'Unavailable' : `${data.total_energy_consumed_kwh.toFixed(3)} kWh`}
+              subtitle={isConsumptionMeasured ? 'Supported by trusted meter evidence' : 'Modeled from active, idle and background use'}
+              icon={<Gauge size={20} />}
+              badge={isConsumptionMeasured ? 'Measured' : 'Estimated'}
+              tone="blue"
+            />
+            <KPICard
+              title="Estimated Cost"
+              value={formatCurrency(data.estimated_cost, data.assumptions.currency)}
+              subtitle={data.estimated_cost == null ? 'Unavailable — no configured tariff' : 'Modeled using configured tariff'}
+              testId="modeled-consumption-cost"
+              icon={<Battery size={20} />}
+              badge="Tariff"
+              tone="cyan"
+            />
+            <KPICard
+              title="Potential Estimated Energy Avoided"
               value={`${data.total_energy_saved_kwh.toFixed(2)} kWh`}
-              subtitle={data.total_energy_saved_kwh > 0 ? 'Model-estimated avoidance from verified shutdowns' : '0.00 kWh (No dispatches)'}
-              icon={<Zap size={20} className="text-emerald-400" />}
-              badge="Avoided"
-              accentClass="text-emerald-400"
-              bgClass="bg-emerald-500/10 border-emerald-500/20"
+              subtitle={data.total_energy_saved_kwh > 0 ? 'Model estimate from OS-accepted shutdown commands; power-off is unverified' : '0.00 kWh (No eligible shutdown intervals)'}
+              icon={<Zap size={20} />}
+              badge="Estimated"
+              tone="green"
             />
             <KPICard
-              title="Estimated Cost Avoided"
+              title="Workstations Monitored"
+              value={`${data.total_workstations}`}
+              subtitle={data.active_devices == null ? 'In the selected authorized scope' : `${data.active_devices} with activity evidence in this period`}
+              icon={<MonitorSmartphone size={20} />}
+              badge="Scope"
+              tone="violet"
+            />
+          </section>
+
+          <section className="energy-dashboard__kpis energy-dashboard__kpis--secondary" aria-label="Additional energy metrics">
+            <KPICard
+              title="Potential Estimated Cost Avoided"
               value={formatCurrency(data.total_cost_saved, data.assumptions.currency)}
-              subtitle={data.total_cost_saved != null ? 'Based on configured electricity tariff' : 'Tariff price not configured'}
-              icon={<Battery size={20} className="text-cyan-400" />}
-              badge="Financial"
-              accentClass="text-cyan-400"
-              bgClass="bg-cyan-500/10 border-cyan-500/20"
+              subtitle={data.total_cost_saved != null ? 'Modeled amount; not realized financial savings' : 'Unavailable — no configured tariff'}
+              icon={<Battery size={19} />}
+              badge="Estimated"
+              tone="cyan"
             />
             <KPICard
-              title="Avoided CO₂ Emissions"
+              title="Estimated CO₂ Avoided"
               value={data.co2_avoided_kg != null ? `${data.co2_avoided_kg.toFixed(2)} kg` : 'Unavailable'}
               subtitle={data.assumptions.co2_includes_renewables === false ? `${data.assumptions.co2_database_version || 'CEA Baseline'} (excl. RES)` : 'CEA grid baseline'}
-              icon={<Leaf size={20} className="text-teal-400" />}
-              badge="Carbon Impact"
-              accentClass="text-teal-400"
-              bgClass="bg-teal-500/10 border-teal-500/20"
+              icon={<Leaf size={19} />}
+              badge="Estimate"
+              tone="green"
             />
             <KPICard
-              title="Potential Off-Hours"
+              title="Estimated Off-Hours"
               value={`${data.total_saved_hours.toFixed(1)} hrs`}
-              subtitle={`${data.total_shutdown_commands_dispatched ?? data.total_shutdown_events} confirmed commands dispatched`}
-              icon={<Clock size={20} className="text-indigo-400" />}
-              badge="Uptime Reduced"
-              accentClass="text-indigo-400"
-              bgClass="bg-indigo-500/10 border-indigo-500/20"
+              subtitle={`${data.total_shutdown_commands_dispatched ?? data.total_shutdown_events} OS-accepted shutdown commands`}
+              icon={<Clock size={19} />}
+              badge="Estimate"
+              tone="violet"
             />
+            <KPICard
+              title={`${isConsumptionMeasured ? 'Measured' : 'Modeled'} Average / Workstation`}
+              value={data.average_consumption_kwh_per_device == null ? 'Unavailable' : `${data.average_consumption_kwh_per_device.toFixed(3)} kWh`}
+              subtitle="Average across the authorized reporting scope"
+              icon={<Server size={19} />}
+              badge={isConsumptionMeasured ? 'Measured' : 'Estimated'}
+              tone="amber"
+            />
+          </section>
+
+          <div className="energy-dashboard__chart-grid">
+            <section className="energy-dashboard__panel energy-dashboard__chart-card">
+              <h2 className="energy-dashboard__panel-title">
+                {(data.granularity ?? 'daily').toString()[0].toUpperCase()}
+                {(data.granularity ?? 'daily').toString().slice(1)} Consumption Trend
+              </h2>
+              <div className="energy-dashboard__chart">
+                {data.series?.length ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={data.series}>
+                      <CartesianGrid stroke="#1e293b" strokeDasharray="4 4" />
+                      <XAxis dataKey="label" stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <Tooltip
+                        contentStyle={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 12 }}
+                        formatter={(value) => [`${Number(value).toFixed(3)} kWh`, consumptionProvenanceLabel]}
+                      />
+                      <Line type="monotone" dataKey="energy_consumed_kwh" stroke="#22d3ee" strokeWidth={2} dot={false} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <ChartEmptyState message="No consumption trend data was returned for this reporting period." />
+                )}
+              </div>
+            </section>
+
+            <section className="energy-dashboard__panel energy-dashboard__chart-card">
+              <h2 className="energy-dashboard__panel-title">Estimated Energy Avoided by Laboratory</h2>
+              <div className="energy-dashboard__chart">
+                {data.labs.length ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={data.labs}>
+                      <CartesianGrid stroke="#243449" strokeDasharray="4 4" />
+                      <XAxis dataKey="lab_name" stroke="#8292a8" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="#8292a8" tick={{ fontSize: 11 }} />
+                      <Tooltip
+                        contentStyle={{ background: '#0b1524', border: '1px solid #2a3c53', borderRadius: 12 }}
+                        formatter={(value) => [`${Number(value).toFixed(3)} kWh`, 'Estimated energy avoided']}
+                      />
+                      <Bar dataKey="energy_saved_kwh" fill="#34d399" radius={[6, 6, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <ChartEmptyState message="No laboratory shutdown-savings data was returned for this period." />
+                )}
+              </div>
+            </section>
           </div>
 
+          <div className="energy-dashboard__chart-grid">
+            <section className="energy-dashboard__panel energy-dashboard__chart-card">
+              <h2 className="energy-dashboard__panel-title">Workstation Consumption</h2>
+              <div className="energy-dashboard__chart">
+                {data.devices?.length ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={data.devices}>
+                      <CartesianGrid stroke="#1e293b" strokeDasharray="4 4" />
+                      <XAxis dataKey="device_id" stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <Tooltip
+                        contentStyle={{ background: '#0b1524', border: '1px solid #2a3c53', borderRadius: 12 }}
+                        formatter={(value) => [`${Number(value).toFixed(3)} kWh`, consumptionProvenanceLabel]}
+                      />
+                      <Bar dataKey="energy_consumed_kwh" fill="#38bdf8" radius={[5, 5, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <ChartEmptyState message="No workstation consumption data was returned for this reporting period." />
+                )}
+              </div>
+            </section>
+
+            <section className="energy-dashboard__panel energy-dashboard__chart-card">
+              <h2 className="energy-dashboard__panel-title">Laboratory Consumption</h2>
+              <div className="energy-dashboard__chart">
+                {data.labs.length ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={data.labs}>
+                      <CartesianGrid stroke="#1e293b" strokeDasharray="4 4" />
+                      <XAxis dataKey="lab_name" stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <Tooltip
+                        contentStyle={{ background: '#0b1524', border: '1px solid #2a3c53', borderRadius: 12 }}
+                        formatter={(value) => [`${Number(value).toFixed(3)} kWh`, consumptionProvenanceLabel]}
+                      />
+                      <Bar dataKey="energy_consumed_kwh" fill="#a78bfa" radius={[5, 5, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <ChartEmptyState message="No laboratory consumption data was returned for this reporting period." />
+                )}
+              </div>
+            </section>
+          </div>
+
+          <section className="energy-dashboard__panel energy-dashboard__duration-panel">
+              <h2 className="energy-dashboard__panel-title">Usage Duration Breakdown</h2>
+              <div className="energy-dashboard__duration-grid">
+                {[
+                  ['Active', data.active_duration_seconds ?? 0, 'active'],
+                  ['Idle', data.idle_duration_seconds ?? 0, 'idle'],
+                  ['Background', data.background_work_duration_seconds ?? 0, 'background'],
+                ].map(([label, seconds, tone]) => (
+                  <div key={String(label)} className="energy-dashboard__duration-item">
+                    <div className="energy-dashboard__duration-label">{label}</div>
+                    <div className={`energy-dashboard__duration-value energy-dashboard__duration-value--${tone}`}>
+                      {((Number(seconds) / 3600)).toFixed(1)} hrs
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <p className="energy-dashboard__helper-text">
+                Active, background, and idle intervals are clipped to this reporting period and reconciled as disjoint
+                sets. Active takes precedence, then background work; only remaining evidenced time is modeled as idle.
+              </p>
+          </section>
+
           {/* Baseline Consumption Availability Disclosure Notice */}
-          <div className="p-4 rounded-2xl bg-amber-950/30 border border-amber-600/30 flex items-start gap-3.5 text-xs text-amber-200/90 shadow-sm">
-            <Gauge className="text-amber-400 shrink-0 mt-0.5" size={18} />
+          <div className="energy-dashboard__notice energy-dashboard__notice--caution">
+            <Gauge size={19} aria-hidden="true" />
             <div>
-              <span className="font-bold text-amber-300">Baseline Physical Power Consumption: Unavailable (Non-Metered)</span>
+              <span className="font-bold text-amber-300">
+                {isConsumptionMeasured ? 'Shutdown Verification: Unavailable' : 'Physical Meter Readings and Shutdown Verification: Unavailable'}
+              </span>
               <p className="mt-0.5 text-amber-200/80 leading-relaxed">
-                Workstations in SmartLab Guardian do not have independent hardware power meters, smart PDUs, or current sensors installed.
-                Actual electricity consumption and physical power-off are not measured. Values displayed represent transparent mathematical model estimates calculated strictly from operating system confirmed shutdown intervals.
+                {isConsumptionMeasured
+                  ? 'Consumption is supported by trusted meter evidence. Shutdown savings remain modeled estimates, not realized financial savings. OS-accepted shutdown commands do not independently confirm physical power-off.'
+                  : 'Workstations in SmartLab Guardian do not have independent hardware power meters, smart PDUs, or current sensors installed. Consumption and savings are model estimates, not measured energy or realized financial savings. OS-accepted shutdown commands do not independently confirm physical power-off.'}
               </p>
             </div>
           </div>
 
           {/* 6. Shutdown Activity Summary */}
-          <div className="p-5 rounded-2xl bg-[#0d1527]/90 border border-slate-800 shadow-md space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <section className="energy-dashboard__panel energy-dashboard__shutdown">
+            <div className="energy-dashboard__panel-heading">
               <div>
-                <h2 className="text-sm font-bold uppercase tracking-wider text-slate-200 flex items-center gap-2">
-                  <ShieldCheck size={16} className="text-cyan-400" />
-                  Shutdown Command Audit & Verification Activity
+                <h2 className="energy-dashboard__panel-title">
+                  <ShieldCheck size={18} aria-hidden="true" />
+                  Shutdown Command Activity (Physical State Unverified)
                 </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Categorized command dispatch activity across the monitored laboratory infrastructure.
+                <p className="energy-dashboard__panel-description">
+                  OS-accepted commands may contribute to estimated savings; they do not prove physical power-off.
                 </p>
               </div>
-              <span className="text-[11px] px-2.5 py-1 rounded-full bg-slate-900 border border-slate-700 text-slate-400 self-start sm:self-auto">
-                Reporting Period: <strong className="text-slate-200 uppercase">{selectedRange}</strong>
+              <span className="energy-dashboard__period-chip">
+                Reporting period <strong>{selectedRange}</strong>
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-              <div className="p-3.5 rounded-xl bg-[#070c18] border border-slate-800/80">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Confirmed Dispatched</div>
-                <div className="text-xl font-black text-white mt-1">
+            <div className="energy-dashboard__stat-grid">
+              <div className="energy-dashboard__stat">
+                <div className="energy-dashboard__stat-label">OS-accepted commands</div>
+                <div className="energy-dashboard__stat-value">
                   {data.total_shutdown_commands_dispatched ?? data.total_shutdown_events}
                 </div>
-                <div className="text-[10px] text-emerald-400 mt-0.5">Eligible for realized savings</div>
+                <div className="energy-dashboard__stat-note">Eligible for modeled savings only</div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-[#070c18] border border-slate-800/80">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Simulated / Mock</div>
-                <div className="text-xl font-black text-amber-300 mt-1">
+              <div className="energy-dashboard__stat">
+                <div className="energy-dashboard__stat-label">Simulated / mock</div>
+                <div className="energy-dashboard__stat-value energy-dashboard__stat-value--warning">
                   {data.simulated_events_count}
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">Strictly excluded from savings</div>
+                <div className="energy-dashboard__stat-note">Strictly excluded from savings</div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-[#070c18] border border-slate-800/80">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Failed / Incomplete</div>
-                <div className="text-xl font-black text-slate-300 mt-1">
+              <div className="energy-dashboard__stat">
+                <div className="energy-dashboard__stat-label">Failed / incomplete</div>
+                <div className="energy-dashboard__stat-value">
                   {data.incomplete_or_failed_events_count ?? 0}
                 </div>
-                <div className="text-[10px] text-slate-500 mt-0.5">Excluded from calculations</div>
+                <div className="energy-dashboard__stat-note">Excluded from calculations</div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-[#070c18] border border-slate-800/80">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Execution Mode</div>
-                <div className="text-xs font-bold text-slate-300 mt-1.5 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-slate-500" />
-                  <span>Dry-Run / Simulated</span>
+              <div className="energy-dashboard__stat">
+                <div className="energy-dashboard__stat-label">Physical power-off</div>
+                <div className="energy-dashboard__verification">
+                  <span />
+                  <span>{data.physically_verified_power_off ? 'Independently verified' : 'Not independently verified'}</span>
                 </div>
-                <div className="text-[10px] font-mono text-slate-500 mt-0.5">EXECUTION_ENABLED=false</div>
+                <div className="energy-dashboard__stat-note">Meter or independent confirmation required</div>
               </div>
             </div>
 
             {/* Zero Events Clean Empty State */}
             {data.total_shutdown_events === 0 && (
-              <div className="p-6 text-center rounded-xl bg-[#070c18] border border-slate-800/90 space-y-2 mt-2" data-testid="energy-empty">
-                <Zap className="mx-auto text-slate-500 mb-2" size={28} />
-                <h3 className="text-sm font-bold text-slate-200">
-                  No confirmed shutdown events in this reporting period.
+              <div className="energy-dashboard__empty" data-testid="energy-empty">
+                <Zap size={28} aria-hidden="true" />
+                <h3>
+                  No eligible shutdown events in this reporting period.
                 </h3>
-                <div className="text-xs font-semibold text-cyan-400">
-                  Realized energy savings: 0.00 kWh.
+                <div className="energy-dashboard__empty-value">
+                  Estimated potential energy avoided: 0.00 kWh.
                 </div>
-                <p className="text-[11px] text-slate-400 max-w-lg mx-auto">
-                  The value remains zero because no eligible events were recorded, rather than suggesting that electricity consumption was measured. Workstations lack hardware meters, and automated shutdown execution is disabled in development mode (<code>SMARTLAB_SHUTDOWN_EXECUTION_ENABLED=false</code>).
+                <p>
+                  This estimate remains zero because no eligible event was recorded. It is not a measurement of electricity consumption or proof of physical power-off.
                 </p>
-                <div className="text-[10px] text-slate-500 pt-1">
+                <div className="energy-dashboard__empty-caption">
                   No Automated Shutdowns in Period
                 </div>
               </div>
             )}
-          </div>
+          </section>
 
           {/* 7. Calculation Methodology & Assumptions Expandable Panel */}
-          <div className="rounded-2xl bg-[#0d1527]/90 border border-slate-800 shadow-md overflow-hidden">
+          <section className="energy-dashboard__panel energy-dashboard__methodology">
             <button
               type="button"
               onClick={() => setMethodologyExpanded(!methodologyExpanded)}
               aria-expanded={methodologyExpanded}
-              className="w-full flex items-center justify-between p-4.5 bg-[#0d1527] hover:bg-slate-800/40 transition-colors text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+              className="energy-dashboard__accordion-trigger"
             >
-              <div className="flex items-center gap-2.5">
-                <Info size={17} className="text-cyan-400 shrink-0" />
+              <div className="energy-dashboard__accordion-title">
+                <Info size={19} aria-hidden="true" />
                 <div>
-                  <h3 className="text-sm font-bold text-white tracking-wide">
+                  <h3>
                     Calculation Methodology & Assumptions
                   </h3>
-                  <p className="text-xs text-slate-400 mt-0.5">
+                  <p>
                     Defensible mathematical modeling, baseline emissions factors, and physical metering limitations.
                   </p>
                 </div>
               </div>
-              <div className="flex items-center gap-2 text-xs font-semibold text-slate-400">
+              <div className="energy-dashboard__accordion-action">
                 <span>{methodologyExpanded ? 'Hide Details' : 'View Details'}</span>
                 {methodologyExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
               </div>
             </button>
 
             {methodologyExpanded && (
-              <div className="p-5 bg-[#080e1b] border-t border-slate-800 text-xs text-slate-300 space-y-4">
-                <p className="leading-relaxed">
+              <div className="energy-dashboard__methodology-content">
+                <p>
                   <strong>Verification Status:</strong> Energy avoidance figures are mathematical model estimates based on operating system shutdown commands accepted by the OS.
                   <strong> Physical power-off and actual electricity consumption are NOT measured</strong> because workstations lack independent hardware meters, current sensors, or smart PDUs.
                   Simulated demonstration events, incomplete attempts, failed dispatches, cancelled countdowns, and telemetry silence are strictly excluded from energy avoidance figures.
                 </p>
 
                 {/* Parameters Bar */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 p-3.5 rounded-xl bg-[#050912] border border-slate-800 font-mono text-xs">
+                <div className="energy-dashboard__assumptions-grid">
                   <div>
-                    <span className="text-slate-500 block text-[10px] uppercase font-semibold">Idle Draw</span>
-                    <strong className="text-slate-200">{data.assumptions.idle_wattage} W</strong>
+                    <span>Active / background draw</span>
+                    <strong>{data.assumptions.active_wattage ?? '—'} W</strong>
                   </div>
                   <div>
-                    <span className="text-slate-500 block text-[10px] uppercase font-semibold">Standby Draw</span>
-                    <strong className="text-slate-200">{data.assumptions.standby_wattage} W</strong>
+                    <span>Idle draw</span>
+                    <strong>{data.assumptions.idle_wattage} W</strong>
                   </div>
                   <div>
-                    <span className="text-slate-500 block text-[10px] uppercase font-semibold">Avoided Power (ΔP)</span>
-                    <strong className="text-emerald-400">Avoided Power (ΔP): {data.assumptions.delta_wattage} W</strong>
+                    <span>Standby draw</span>
+                    <strong>{data.assumptions.standby_wattage} W</strong>
                   </div>
                   <div>
-                    <span className="text-slate-500 block text-[10px] uppercase font-semibold">Electricity Tariff</span>
-                    <strong className="text-cyan-300">
-                      Tariff: {data.assumptions.tariff_per_kwh != null ? `${formatCurrency(data.assumptions.tariff_per_kwh, data.assumptions.currency)}/kWh` : 'Unavailable (Not configured)'}
+                    <span>Avoided power (ΔP)</span>
+                    <strong>{data.assumptions.delta_wattage} W</strong>
+                  </div>
+                  <div>
+                    <span>Electricity tariff</span>
+                    <strong className={data.assumptions.tariff_per_kwh == null ? 'is-unavailable' : ''}>
+                      {data.assumptions.tariff_per_kwh != null ? `${formatCurrency(data.assumptions.tariff_per_kwh, data.assumptions.currency)}/kWh` : 'Unavailable — not configured'}
                     </strong>
                   </div>
                   <div>
-                    <span className="text-slate-500 block text-[10px] uppercase font-semibold">CO₂ Factor</span>
-                    <strong className="text-teal-300">
+                    <span>CO₂ factor</span>
+                    <strong>
                       {data.assumptions.co2_factor_kg_per_kwh != null ? `${data.assumptions.co2_factor_kg_per_kwh} kg/kWh` : 'Not configured'}
                     </strong>
                   </div>
                 </div>
 
                 {/* Formula and Limitations */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-                  <div className="p-3.5 rounded-xl bg-[#050912] border border-slate-800 space-y-1.5">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Formulas & Computation</div>
-                    <ul className="list-disc list-inside space-y-1 text-slate-400 text-[11px]">
-                      <li><strong className="text-slate-200">Energy Avoided:</strong> <code>ΔE (kWh) = (Idle W - Standby W) × Off-Hours / 1000</code></li>
-                      <li><strong className="text-slate-200">Cost Avoided:</strong> <code>Cost = ΔE (kWh) × Tariff per kWh</code></li>
+                <div className="energy-dashboard__methodology-grid">
+                  <div className="energy-dashboard__methodology-card">
+                    <div className="energy-dashboard__methodology-card-title">Formulas & Computation</div>
+                    <ul>
+                        <li><strong className="text-slate-200">Estimated Energy Avoided:</strong> <code>ΔE (kWh) = (Idle W - Standby W) × Eligible Seconds / 3,600,000</code></li>
+                        <li><strong className="text-slate-200">Potential Cost Avoided:</strong> <code>Estimate = ΔE (kWh) × Tariff per kWh</code></li>
                       <li><strong className="text-slate-200">Interval Merging:</strong> Non-overlapping intervals merged to prevent double-counting.</li>
                     </ul>
                   </div>
 
-                  <div className="p-3.5 rounded-xl bg-[#050912] border border-slate-800 space-y-1.5">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">CO₂ Baseline Reference</div>
-                    <p className="text-slate-400 text-[11px] leading-relaxed">
+                  <div className="energy-dashboard__methodology-card">
+                    <div className="energy-dashboard__methodology-card-title">CO₂ Baseline Reference</div>
+                    <p>
                       Calculated using Central Electricity Authority (CEA) CO₂ Baseline Database Version 19.0 (FY 2022-23, User Guide Table 1). The 0.82 kg CO₂/kWh factor represents the national weighted-average grid generation excluding renewable sources (0.823 tCO₂/MWh ≈ 0.82 kg CO₂/kWh).
                     </p>
                     {data.assumptions.co2_official_url && (
@@ -500,7 +909,7 @@ export default function EnergyAnalytics() {
                         href={data.assumptions.co2_official_url}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300 underline font-medium pt-0.5"
+                        className="energy-dashboard__external-link"
                       >
                         <span>[CEA Guide v19.0 Documentation]</span>
                         <ExternalLink size={11} />
@@ -510,47 +919,47 @@ export default function EnergyAnalytics() {
                 </div>
               </div>
             )}
-          </div>
+          </section>
 
           {/* 8. Laboratory Savings Breakdown Table */}
           {data.labs.length > 0 && (
-            <div className="rounded-2xl bg-[#0d1527]/90 border border-slate-800 shadow-md overflow-hidden" data-testid="lab-breakdown-table">
-              <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <section className="energy-dashboard__panel energy-dashboard__table-panel" data-testid="lab-breakdown-table">
+              <div className="energy-dashboard__panel-heading">
                 <div>
-                  <h2 className="text-sm font-bold uppercase tracking-wider text-slate-200">Laboratory Energy Savings Breakdown</h2>
-                  <p className="text-xs text-slate-400 mt-0.5">Aggregated avoidance per authorized laboratory facility</p>
+                  <h2 className="energy-dashboard__panel-title">Potential Energy Avoidance by Laboratory</h2>
+                  <p className="energy-dashboard__panel-description">Estimated values for authorized laboratories; not meter readings</p>
                 </div>
-                <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-[#070c18] text-slate-300 border border-slate-700">
+                <span className="energy-dashboard__count-chip">
                   {data.labs.length} {data.labs.length === 1 ? 'Laboratory' : 'Laboratories'}
                 </span>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs whitespace-nowrap">
-                  <thead className="bg-[#080e1b] text-slate-400 font-semibold border-b border-slate-800">
+              <div className="energy-dashboard__table-scroll">
+                <table className="energy-dashboard__table">
+                  <thead>
                     <tr>
                       <th className="px-5 py-3">Laboratory</th>
                       <th className="px-5 py-3">Total PCs</th>
                       <th className="px-5 py-3">Dispatched Commands</th>
                       <th className="px-5 py-3">Saved Hours</th>
                       <th className="px-5 py-3">Est. Energy Saved</th>
-                      <th className="px-5 py-3">Est. Cost Saved</th>
+                      <th className="px-5 py-3">Potential Est. Cost Avoided</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/80">
+                  <tbody>
                     {data.labs.map((lab) => (
-                      <tr key={lab.lab_id} className="hover:bg-slate-800/40 transition-colors">
-                        <td className="px-5 py-3.5 font-bold text-white flex items-center gap-2">
-                          <Server size={15} className="text-cyan-400 shrink-0" />
+                      <tr key={lab.lab_id}>
+                        <td>
+                          <Server size={15} aria-hidden="true" />
                           <span>{lab.lab_name}</span>
                         </td>
-                        <td className="px-5 py-3.5 text-slate-300">{lab.total_devices}</td>
-                        <td className="px-5 py-3.5 text-slate-300">{lab.shutdown_events_count}</td>
-                        <td className="px-5 py-3.5 text-slate-300 font-mono">{lab.saved_hours.toFixed(1)} hrs</td>
-                        <td className="px-5 py-3.5 font-bold text-emerald-400 font-mono">
+                        <td>{lab.total_devices}</td>
+                        <td>{lab.shutdown_events_count}</td>
+                        <td>{lab.saved_hours.toFixed(1)} hrs</td>
+                        <td className="energy-dashboard__positive">
                           {lab.energy_saved_kwh.toFixed(2)} kWh
                         </td>
-                        <td className="px-5 py-3.5 text-cyan-300 font-semibold font-mono">
+                        <td>
                           {formatCurrency(lab.cost_saved, data.assumptions.currency)}
                         </td>
                       </tr>
@@ -558,41 +967,43 @@ export default function EnergyAnalytics() {
                   </tbody>
                 </table>
               </div>
-            </div>
+            </section>
           )}
 
           {/* 9. Workstation Details Table */}
           {data.labs.some((l) => l.workstations.length > 0) && (
-            <div className="rounded-2xl bg-[#0d1527]/90 border border-slate-800 shadow-md overflow-hidden" data-testid="workstation-breakdown-table">
-              <div className="px-5 py-4 border-b border-slate-800">
-                <h2 className="text-sm font-bold uppercase tracking-wider text-slate-200">Workstation Details</h2>
-                <p className="text-xs text-slate-400 mt-0.5">Individual device contribution to avoided energy waste</p>
+            <section className="energy-dashboard__panel energy-dashboard__table-panel" data-testid="workstation-breakdown-table">
+              <div className="energy-dashboard__panel-heading">
+                <div>
+                  <h2 className="energy-dashboard__panel-title">Workstation Details</h2>
+                  <p className="energy-dashboard__panel-description">Per-device modeled avoidance; physical power-off is unverified</p>
+                </div>
               </div>
 
-              <div className="overflow-x-auto max-h-96">
-                <table className="w-full text-left text-xs whitespace-nowrap">
-                  <thead className="bg-[#080e1b] text-slate-400 font-semibold border-b border-slate-800 sticky top-0 z-10 backdrop-blur-sm">
+              <div className="energy-dashboard__table-scroll energy-dashboard__table-scroll--bounded">
+                <table className="energy-dashboard__table">
+                  <thead>
                     <tr>
                       <th className="px-5 py-3">Workstation</th>
                       <th className="px-5 py-3">Laboratory</th>
                       <th className="px-5 py-3">Shutdowns</th>
                       <th className="px-5 py-3">Saved Hours</th>
                       <th className="px-5 py-3">Est. Energy Saved</th>
-                      <th className="px-5 py-3">Est. Cost Saved</th>
+                      <th className="px-5 py-3">Potential Est. Cost Avoided</th>
                       <th className="px-5 py-3">Status</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/80">
+                  <tbody>
                     {data.labs.flatMap((l) => l.workstations).map((ws) => (
-                      <tr key={ws.device_id} className="hover:bg-slate-800/40 transition-colors">
-                        <td className="px-5 py-3.5 font-bold text-white">{ws.pc_number}</td>
-                        <td className="px-5 py-3.5 text-slate-300">{ws.lab_name}</td>
-                        <td className="px-5 py-3.5 text-slate-300">{ws.shutdown_events_count}</td>
-                        <td className="px-5 py-3.5 text-slate-300 font-mono">{ws.saved_hours.toFixed(1)} hrs</td>
-                        <td className="px-5 py-3.5 font-bold text-emerald-400 font-mono">{ws.energy_saved_kwh.toFixed(2)} kWh</td>
-                        <td className="px-5 py-3.5 text-cyan-300 font-mono">{formatCurrency(ws.cost_saved, data.assumptions.currency)}</td>
-                        <td className="px-5 py-3.5">
-                          <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-cyan-950/60 text-cyan-300 border border-cyan-500/30">
+                      <tr key={ws.device_id}>
+                        <td>{ws.pc_number}</td>
+                        <td>{ws.lab_name}</td>
+                        <td>{ws.shutdown_events_count}</td>
+                        <td>{ws.saved_hours.toFixed(1)} hrs</td>
+                        <td className="energy-dashboard__positive">{ws.energy_saved_kwh.toFixed(2)} kWh</td>
+                        <td>{formatCurrency(ws.cost_saved, data.assumptions.currency)}</td>
+                        <td>
+                          <span className="energy-dashboard__status-chip">
                             {ws.measurement_type}
                           </span>
                         </td>
@@ -601,32 +1012,32 @@ export default function EnergyAnalytics() {
                   </tbody>
                 </table>
               </div>
-            </div>
+            </section>
           )}
 
           {/* 10. Workstation Energy Estimator (Phase E2 API Integration) */}
-          <div className="rounded-2xl bg-[#0d1527]/90 border border-slate-800 p-5 space-y-4 shadow-md" data-testid="workstation-estimator-panel">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <section className="energy-dashboard__panel energy-dashboard__estimator" data-testid="workstation-estimator-panel">
+            <div className="energy-dashboard__panel-heading">
               <div>
-                <div className="flex items-center gap-2">
-                  <Calculator className="text-cyan-400" size={18} />
-                  <h2 className="text-sm font-bold uppercase tracking-wider text-slate-200">
-                    Workstation Energy Estimator (Real-Time Modeling)
+                <div className="energy-dashboard__estimator-heading">
+                  <Calculator size={19} aria-hidden="true" />
+                  <h2 className="energy-dashboard__panel-title">
+                    Workstation Energy Estimator
                   </h2>
                 </div>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Evaluate interval energy consumption and hypothetical savings using the Phase E2 calculation engine (<code>/api/v1/analytics/energy/estimate</code>).
+                <p className="energy-dashboard__panel-description">
+                  Admin-authorized estimates use the reporting API (<code>/api/v1/analytics/energy/admin-estimate</code>). These estimates do not dispatch shutdown commands.
                 </p>
               </div>
-              <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-full bg-[#070c18] text-cyan-300 border border-cyan-500/30 self-start sm:self-auto">
-                Phase E2 Calculation Engine
+              <span className="energy-dashboard__badge energy-dashboard__badge--estimate">
+                Read-only model
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="energy-dashboard__estimator-controls">
               {/* Workstation Selection */}
               <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                <label className="energy-dashboard__estimator-label">
                   Select Workstation
                 </label>
                 <select
@@ -634,21 +1045,26 @@ export default function EnergyAnalytics() {
                   onChange={(e) => {
                     setSelectedDeviceId(e.target.value);
                     setCustomWattage('');
+                    setEstimationResult(null);
+                    setEstimationError(null);
+                    setIsDemoCalculation(false);
                   }}
-                  className="w-full bg-[#070c18] border border-slate-700/80 text-slate-200 text-xs rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-cyan-500/50"
+                  className="energy-dashboard__form-control"
                   data-testid="estimator-device-select"
                 >
                   <option value="">-- Choose Workstation --</option>
-                  {devices.map((d) => (
+                  {devices
+                    .filter((device) => selectedLabId === 'ALL' || device.lab_id === selectedLabId)
+                    .map((d) => (
                     <option key={d.device_id} value={d.device_id}>
                       {d.pc_number} ({d.lab_name || d.device_name}) [{d.state}]
                     </option>
-                  ))}
+                    ))}
                 </select>
                 {selectedDevice && (
-                  <div className="mt-1.5 flex items-center gap-2 text-[11px]">
-                    <span className={`inline-block w-2 h-2 rounded-full ${isSelectedDeviceStale ? 'bg-amber-400' : 'bg-emerald-400'}`} />
-                    <span className="text-slate-400">
+                  <div className={`energy-dashboard__telemetry ${isSelectedDeviceStale ? 'is-stale' : 'is-fresh'}`}>
+                    <span />
+                    <span>
                       State: <strong className="text-slate-200">{selectedDevice.state}</strong> | Telemetry:{' '}
                       {isSelectedDeviceStale ? (
                         <span className="text-amber-400 font-semibold">Stale/Offline</span>
@@ -662,13 +1078,18 @@ export default function EnergyAnalytics() {
 
               {/* Observation Interval */}
               <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                <label className="energy-dashboard__estimator-label">
                   Observation Interval
                 </label>
                 <select
                   value={estimationDurationHours}
-                  onChange={(e) => setEstimationDurationHours(Number(e.target.value))}
-                  className="w-full bg-[#070c18] border border-slate-700/80 text-slate-200 text-xs rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-cyan-500/50"
+                  onChange={(e) => {
+                    setEstimationDurationHours(Number(e.target.value));
+                    setEstimationResult(null);
+                    setEstimationError(null);
+                    setIsDemoCalculation(false);
+                  }}
+                  className="energy-dashboard__form-control"
                   data-testid="estimator-duration-select"
                 >
                   <option value={1}>1 Hour (3,600 s)</option>
@@ -676,46 +1097,51 @@ export default function EnergyAnalytics() {
                   <option value={8}>8 Hours (28,800 s)</option>
                   <option value={24}>24 Hours (86,400 s)</option>
                 </select>
-                <span className="text-[10px] text-slate-500 mt-1 block">
+                <span className="energy-dashboard__field-help">
                   Eligible operational interval for energy calculation
                 </span>
               </div>
 
               {/* Custom Wattage (Optional Demo) */}
               <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                <label className="energy-dashboard__estimator-label">
                   Custom Wattage (Demo / Simulation)
                 </label>
                 <input
                   type="number"
-                  placeholder="e.g. 120 (leave blank for PC telemetry)"
+                  placeholder="e.g. 120 (leave blank for device telemetry)"
                   value={customWattage}
-                  onChange={(e) => setCustomWattage(e.target.value)}
+                  onChange={(e) => {
+                    setCustomWattage(e.target.value);
+                    setEstimationResult(null);
+                    setEstimationError(null);
+                    setIsDemoCalculation(false);
+                  }}
                   min="0"
                   step="1"
-                  className="w-full bg-[#070c18] border border-slate-700/80 text-slate-200 text-xs rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-cyan-500/50 placeholder:text-slate-600"
+                  className="energy-dashboard__form-control"
                   data-testid="estimator-custom-watts-input"
                 />
-                <span className="text-[10px] text-slate-500 mt-1 block">
-                  Optional: Override with hypothetical demonstration power
+                <span className="energy-dashboard__field-help">
+                  Optional: Use an unverified modeled power value
                 </span>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+            <div className="energy-dashboard__estimator-actions">
               <button
                 type="button"
                 onClick={() => void handleRunEstimation()}
-                disabled={estimationLoading || (!selectedDeviceId && !customWattage)}
-                className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-2 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                disabled={estimationLoading || (!selectedDeviceId && customWattage.trim() === '')}
+                className="energy-dashboard__button energy-dashboard__button--primary"
                 data-testid="estimator-submit-button"
               >
-                {estimationLoading ? <RefreshCw className="animate-spin" size={15} /> : <Zap size={15} />}
-                <span>Calculate Workstation Energy</span>
+                {estimationLoading ? <RefreshCw className="energy-dashboard__spin" size={16} /> : <Zap size={16} />}
+                Calculate estimate
               </button>
 
               {isDemoCalculation && (
-                <span className="text-[11px] text-amber-300 font-bold bg-amber-950/70 px-3 py-1 rounded-lg border border-amber-500/40">
+                <span className="energy-dashboard__badge energy-dashboard__badge--warning">
                   DEMONSTRATION CALCULATION - UNCALIBRATED ASSUMPTION
                 </span>
               )}
@@ -723,81 +1149,90 @@ export default function EnergyAnalytics() {
 
             {/* Error Notification */}
             {estimationError && (
-              <div className="p-3.5 bg-rose-950/40 border border-rose-800/80 rounded-xl text-xs text-rose-300" data-testid="estimator-error">
+              <div className="energy-dashboard__notice energy-dashboard__notice--error" data-testid="estimator-error">
                 <strong>Calculation Error:</strong> {estimationError}
               </div>
             )}
 
             {/* Estimation Calculation Results */}
             {estimationResult && (
-              <div className="p-4 rounded-xl bg-[#080e1b] border border-slate-800 space-y-3.5 mt-3" data-testid="estimator-results">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
-                  <div className="flex items-center gap-2.5">
-                    <span className="font-bold text-xs text-white">
+              <div className="energy-dashboard__estimator-results" data-testid="estimator-results">
+                <div className="energy-dashboard__panel-heading">
+                  <div className="energy-dashboard__estimator-result-title">
+                    <span>
                       Estimation Results for {selectedDevice?.pc_number || 'Custom Demonstration Input'}
                     </span>
                     <span
-                      className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold uppercase tracking-wider ${
-                        estimationResult.is_calibrated
+                      data-testid="estimation-measurement-provenance"
+                      className={`energy-dashboard__badge ${
+                        estimationResult.consumption.is_energy_measured
                           ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-500/40'
                           : 'bg-cyan-950/80 text-cyan-300 border border-cyan-500/40'
                       }`}
                     >
-                      {estimationResult.consumption.measurement_type} ({estimationResult.is_calibrated ? 'CALIBRATED' : 'UNMETERED ASSUMPTION'})
+                      {estimationResult.consumption.is_energy_measured
+                        ? 'MEASURED ENERGY'
+                        : 'ESTIMATED ENERGY · NON-METERED'}
                     </span>
                   </div>
-                  <span className="text-[11px] text-slate-400 font-mono">
-                    Method: {estimationResult.consumption.power_method}
-                  </span>
+                    <span className="energy-dashboard__method">
+                      Method: {estimationResult.consumption.power_method}
+                    </span>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="bg-[#050912] p-3 rounded-xl border border-slate-800">
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Estimated Consumption</div>
-                    <div className="text-base font-black text-white mt-1 font-mono">
+                <div className="energy-dashboard__estimator-metrics">
+                  <div className="energy-dashboard__estimator-metric">
+                    <div className="energy-dashboard__estimator-metric-label">
+                      {estimationResult.consumption.is_energy_measured ? 'Measured Consumption' : 'Estimated Consumption'}
+                    </div>
+                    <div className="energy-dashboard__estimator-metric-value">
                       {estimationResult.consumption.energy_kwh.toFixed(4)} kWh
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
+                    <div className="energy-dashboard__estimator-metric-note">
                       Power: {estimationResult.consumption.power_watts.toFixed(1)} W
                     </div>
                   </div>
 
-                  <div className="bg-[#050912] p-3 rounded-xl border border-slate-800">
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Estimated Cost</div>
-                    <div className="text-base font-black text-cyan-300 mt-1 font-mono">
+                  <div className="energy-dashboard__estimator-metric">
+                    <div className="energy-dashboard__estimator-metric-label">Estimated Cost</div>
+                    <div className="energy-dashboard__estimator-metric-value energy-dashboard__estimator-metric-value--cyan">
                       {formatCurrency(estimationResult.consumption.cost, estimationResult.consumption.currency || data?.assumptions.currency || 'INR')}
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">Active electricity tariff</div>
+                    <div className="energy-dashboard__estimator-metric-note">
+                      {estimationResult.consumption.cost == null ? 'Unavailable — no valid tariff configured' : 'Modeled using configured tariff'}
+                    </div>
                   </div>
 
-                  <div className="bg-[#050912] p-3 rounded-xl border border-slate-800">
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Potential Savings</div>
-                    <div className="text-base font-black text-emerald-400 mt-1 font-mono">
+                  <div className="energy-dashboard__estimator-metric">
+                    <div className="energy-dashboard__estimator-metric-label">Estimated Potential Energy Avoided</div>
+                    <div className="energy-dashboard__estimator-metric-value energy-dashboard__estimator-metric-value--green">
                       {estimationResult.potential_savings ? `${estimationResult.potential_savings.potential_savings_kwh.toFixed(4)} kWh` : 'N/A'}
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
+                    <div className="energy-dashboard__estimator-metric-note">
                       Avoidable: {estimationResult.potential_savings ? `${estimationResult.potential_savings.delta_power_watts.toFixed(1)} W` : '0 W'}
                     </div>
                   </div>
 
-                  <div className="bg-[#050912] p-3 rounded-xl border border-slate-800">
-                    <div className="text-[10px] text-slate-400 uppercase font-semibold">Potential Cost Savings</div>
-                    <div className="text-base font-black text-emerald-400 mt-1 font-mono">
+                  <div className="energy-dashboard__estimator-metric">
+                    <div className="energy-dashboard__estimator-metric-label">Potential Cost Avoided (Estimate)</div>
+                    <div className="energy-dashboard__estimator-metric-value energy-dashboard__estimator-metric-value--green">
                       {estimationResult.potential_savings
                         ? formatCurrency(estimationResult.potential_savings.potential_cost_savings, estimationResult.potential_savings.currency || data?.assumptions.currency || 'INR')
                         : 'N/A'}
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">Hypothetical sleep transition</div>
+                    <div className="energy-dashboard__estimator-metric-note">Not realized financial savings</div>
                   </div>
                 </div>
 
-                <div className="text-xs text-slate-400 bg-[#050912] p-3 rounded-xl border border-slate-800">
-                  <strong className="text-slate-300">Provenance & Transparency:</strong> {estimationResult.profile_note}
+                <div className="energy-dashboard__provenance">
+                  <strong>Provenance & Transparency:</strong>{' '}
+                  {estimationResult.profile_note} Physical power-off is not independently verified.
+                  {estimationResult.consumption.is_calibrated && ' The power profile is configured as calibrated; this remains an estimate, not a meter reading.'}
                 </div>
               </div>
             )}
-          </div>
-        </>
+          </section>
+        </div>
       )}
     </div>
   );
@@ -809,34 +1244,47 @@ function KPICard({
   subtitle,
   icon,
   badge,
-  accentClass = 'text-white',
-  bgClass = 'bg-slate-800 border-slate-700',
+  tone,
+  testId,
 }: {
   title: string;
   value: string;
   subtitle: string;
   icon: React.ReactNode;
   badge?: string;
-  accentClass?: string;
-  bgClass?: string;
+  tone: 'blue' | 'cyan' | 'green' | 'violet' | 'amber';
+  testId?: string;
 }) {
   return (
-    <div className="rounded-2xl bg-gradient-to-br from-[#0d162a] to-[#09101f] border border-slate-800/90 p-5 shadow-lg flex flex-col justify-between hover:border-slate-700/80 transition-all">
-      <div className="flex items-start justify-between mb-3.5">
-        <div className={`p-2.5 rounded-xl border ${bgClass}`}>
+    <article data-testid={testId} className={`energy-dashboard__kpi energy-dashboard__kpi--${tone}`}>
+      <div className="energy-dashboard__kpi-top">
+        <div className="energy-dashboard__kpi-icon">
           {icon}
         </div>
         {badge && (
-          <span className="text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-900/80 text-slate-400 border border-slate-800">
+          <span className="energy-dashboard__kpi-badge">
             {badge}
           </span>
         )}
       </div>
-      <div>
-        <div className={`text-2xl font-black tracking-tight ${accentClass} font-mono`}>{value}</div>
-        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mt-1">{title}</div>
-        <div className="text-[11px] text-slate-500 mt-0.5 leading-snug">{subtitle}</div>
+      <div className="energy-dashboard__kpi-content">
+        <div className="energy-dashboard__kpi-value">{value}</div>
+        <h3 className="energy-dashboard__kpi-title">{title}</h3>
+        <p className="energy-dashboard__kpi-subtitle">{subtitle}</p>
       </div>
+    </article>
+  );
+}
+
+function ChartEmptyState({ message }: { message: string }) {
+  return (
+    <div
+      data-testid="energy-chart-empty"
+      className="energy-dashboard__chart-empty"
+    >
+      <Gauge size={22} aria-hidden="true" />
+      <p>{message}</p>
+      <span>No substitute or demo data is shown.</span>
     </div>
   );
 }

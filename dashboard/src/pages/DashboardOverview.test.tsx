@@ -6,11 +6,16 @@ const { getDashboardStats } = vi.hoisted(() => ({
     getDashboardStats: vi.fn(),
 }));
 
-vi.mock('../services/api', () => ({
-    ApiClient: {
-        getDashboardStats,
-    },
-}));
+vi.mock('../services/api', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('../services/api')>();
+    class MockApiClient extends actual.ApiClient {
+        static getDashboardStats = getDashboardStats;
+    }
+    return {
+        ...actual,
+        ApiClient: MockApiClient,
+    };
+});
 
 // Mock recharts ResponsiveContainer to avoid size measurement issues in JSDOM
 vi.mock('recharts', async () => {

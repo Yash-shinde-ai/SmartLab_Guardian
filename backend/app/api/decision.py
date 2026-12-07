@@ -5,10 +5,22 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..core.database import commit_with_rollback
-from ..models.models import AdminLabAssignment, DecisionEvent, Device, Lab, LabSchedule, MonitoringPolicy, WorkstationOverride
-from ..schemas.decision import DecisionCreate, OverrideCreate, OverrideResponse, PolicyCreate, ScheduleCreate, ScheduleResponse, _as_utc
+from ..models.models import AdminLabAssignment, AuthorizationAuditEvent, DecisionEvent, Device, Lab, LabSchedule, MonitoringPolicy, WorkstationOverride
+from ..schemas.decision import (
+    DecisionCreate,
+    OverrideCreate,
+    OverrideExtend,
+    OverrideResponse,
+    PolicyCreate,
+    PolicyResponse,
+    PolicyStatusUpdate,
+    ScheduleCreate,
+    ScheduleResponse,
+    _as_utc,
+)
 from ..services.device_sessions import resolve_device_session_id
 from ..services.device_auth import require_device, require_device_for_id
+from ..services.intelligence import is_policy_in_window, select_active_monitoring_policy
 from ..core.database import get_db
 from .auth import require_lab_access, require_roles
 
@@ -30,16 +42,72 @@ def _authorize_resource(db: Session, session, lab_id: str, resource_type: str, r
     require_lab_access(session, lab_id, db, resource_type, resource_id)
 
 
+def _record_audit_event(
+    db: Session,
+    admin_id: str,
+    resource_type: str,
+    resource_id: str,
+    lab_id: str,
+    result: str = "ALLOWED",
+) -> None:
+    db.add(
+        AuthorizationAuditEvent(
+            event_id=str(uuid4()),
+            admin_id=admin_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            resource_lab_id=lab_id,
+            result=result,
+        )
+    )
+
+
+def _resolve_canonical_lab_id(db: Session, device: Device) -> str | None:
+    if device.lab_id:
+        lab = db.get(Lab, device.lab_id)
+        if lab is not None:
+            return lab.lab_id
+    lab_ref = (device.lab_name or "").strip()
+    if not lab_ref:
+        return None
+    lab = db.get(Lab, lab_ref) or db.query(Lab).filter_by(name=lab_ref).first()
+    return lab.lab_id if lab is not None else None
+
+
+def _format_override_audit_resource_id(device_id: str, override_id: str) -> str:
+    combined = f"{device_id}:{override_id}"
+    return combined if len(combined) <= 100 else override_id
+
+
+def _latest_policy_version(db: Session, lab_id: str | None, policy_name: str) -> MonitoringPolicy | None:
+    return (
+        db.query(MonitoringPolicy)
+        .filter_by(policy_name=policy_name, lab_id=lab_id)
+        .order_by(MonitoringPolicy.version.desc())
+        .first()
+    )
+
+
+def _is_policy_archived(policy: MonitoringPolicy, now_utc: datetime) -> bool:
+    if policy.enabled or policy.effective_until is None:
+        return False
+    return _as_utc(policy.effective_until) <= now_utc
+
+
 @router.post("/labs/{lab_id}/schedules", response_model=ScheduleResponse)
 def create_schedule(lab_id: str, payload: ScheduleCreate, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN"))):
     if payload.lab_id != lab_id:
         raise HTTPException(status_code=400, detail="Lab path and payload do not match")
-    if db.get(Lab, lab_id) is None:
+    lab = db.get(Lab, lab_id)
+    if lab is None:
         raise HTTPException(status_code=404, detail="Laboratory not found")
     _authorize_resource(db, _session, lab_id, "SCHEDULE", lab_id)
+    if not lab.active:
+        raise HTTPException(status_code=400, detail="Laboratory is inactive")
     schedule = LabSchedule(schedule_id=str(uuid4()), **payload.model_dump())
     db.add(schedule)
-    db.commit()
+    _record_audit_event(db, _session.admin_id, "SCHEDULE", schedule.schedule_id, schedule.lab_id)
+    commit_with_rollback(db)
     db.refresh(schedule)
     return schedule
 
@@ -73,9 +141,13 @@ def update_schedule(schedule_id: str, payload: ScheduleCreate, db: Session = Dep
     _authorize_resource(db, _session, schedule.lab_id, "SCHEDULE", schedule_id)
     if payload.lab_id != schedule.lab_id:
         raise HTTPException(status_code=403, detail="Schedule laboratory cannot be changed")
+    lab = db.get(Lab, schedule.lab_id)
+    if lab is not None and not lab.active:
+        raise HTTPException(status_code=400, detail="Laboratory is inactive")
     for key, value in payload.model_dump().items():
         setattr(schedule, key, value)
-    db.commit()
+    _record_audit_event(db, _session.admin_id, "SCHEDULE", schedule.schedule_id, schedule.lab_id)
+    commit_with_rollback(db)
     db.refresh(schedule)
     return schedule
 
@@ -86,8 +158,10 @@ def delete_schedule(schedule_id: str, db: Session = Depends(get_db), _session=De
     if schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found")
     _authorize_resource(db, _session, schedule.lab_id, "SCHEDULE", schedule_id)
+    lab_id = schedule.lab_id
     db.delete(schedule)
-    db.commit()
+    _record_audit_event(db, _session.admin_id, "SCHEDULE", schedule_id, lab_id)
+    commit_with_rollback(db)
     return {"status": "deleted"}
 
 
@@ -97,10 +171,15 @@ def create_policy(payload: PolicyCreate, db: Session = Depends(get_db), session=
     if lab_id is None:
         device = db.get(Device, session.device_id) if session.device_id else None
         lab_id = _device_lab(device) if device else None
-    if lab_id is None or db.get(Lab, lab_id) is None:
+    lab = db.get(Lab, lab_id) if lab_id is not None else None
+    if lab_id is None or lab is None:
         raise HTTPException(status_code=400, detail="A valid laboratory is required")
     _authorize_resource(db, session, lab_id, "POLICY", payload.policy_name)
-    latest = db.query(MonitoringPolicy).filter_by(policy_name=payload.policy_name, lab_id=lab_id).order_by(MonitoringPolicy.version.desc()).first()
+    if not lab.active:
+        raise HTTPException(status_code=400, detail="Laboratory is inactive")
+    latest = _latest_policy_version(db, lab_id, payload.policy_name)
+    if latest is not None and (latest.effective_until is None or _as_utc(latest.effective_until) > payload.effective_from):
+        latest.effective_until = payload.effective_from
     policy = MonitoringPolicy(
         policy_id=str(uuid4()),
         version=(latest.version + 1) if latest else 1,
@@ -110,7 +189,8 @@ def create_policy(payload: PolicyCreate, db: Session = Depends(get_db), session=
         **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "lab_id"}},
     )
     db.add(policy)
-    db.commit()
+    _record_audit_event(db, session.admin_id, "POLICY", policy.policy_id, lab_id)
+    commit_with_rollback(db)
     return {"policy_id": policy.policy_id, "version": policy.version}
 
 
@@ -124,8 +204,17 @@ def revise_policy(policy_id: str, payload: PolicyCreate, db: Session = Depends(g
     _authorize_resource(db, session, previous.lab_id, "POLICY", policy_id)
     if payload.lab_id is not None and payload.lab_id != previous.lab_id:
         raise HTTPException(status_code=403, detail="Policy laboratory cannot be changed")
+    lab = db.get(Lab, previous.lab_id)
+    latest = _latest_policy_version(db, previous.lab_id, previous.policy_name)
+    if latest is not None and latest.policy_id != previous.policy_id:
+        raise HTTPException(status_code=409, detail="Policy version has already been superseded; revise the latest version instead")
+    if _is_policy_archived(previous, datetime.now(timezone.utc)):
+        raise HTTPException(status_code=409, detail="Archived policy cannot be revised; create a new policy instead")
+    if lab is not None and not lab.active:
+        raise HTTPException(status_code=400, detail="Laboratory is inactive")
+    if payload.policy_name != previous.policy_name:
+        raise HTTPException(status_code=400, detail="Policy name cannot be changed when creating a revision")
     previous.effective_until = payload.effective_from
-    latest = db.query(MonitoringPolicy).filter_by(policy_name=previous.policy_name, lab_id=previous.lab_id).order_by(MonitoringPolicy.version.desc()).first()
     policy = MonitoringPolicy(
         policy_id=str(uuid4()),
         version=(latest.version + 1) if latest else previous.version + 1,
@@ -135,27 +224,162 @@ def revise_policy(policy_id: str, payload: PolicyCreate, db: Session = Depends(g
         **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "lab_id"}},
     )
     db.add(policy)
-    db.commit()
+    _record_audit_event(db, session.admin_id, "POLICY", policy.policy_id, previous.lab_id)
+    commit_with_rollback(db)
     return {"policy_id": policy.policy_id, "version": policy.version}
+
+
+@router.patch("/policies/{policy_id}/status", response_model=dict)
+def update_policy_status(
+    policy_id: str,
+    payload: PolicyStatusUpdate,
+    db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN")),
+):
+    target = db.get(MonitoringPolicy, policy_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    if target.lab_id is None:
+        raise HTTPException(status_code=403, detail="Policy has no laboratory scope")
+    _authorize_resource(db, session, target.lab_id, "POLICY", policy_id)
+    now_utc = datetime.now(timezone.utc)
+    latest = _latest_policy_version(db, target.lab_id, target.policy_name)
+    if latest is not None and latest.policy_id != target.policy_id:
+        raise HTTPException(status_code=409, detail="Policy version has already been superseded")
+    if _is_policy_archived(target, now_utc):
+        raise HTTPException(status_code=409, detail="Archived policy cannot change status")
+    if payload.enabled:
+        lab = db.get(Lab, target.lab_id)
+        if lab is not None and not lab.active:
+            raise HTTPException(status_code=400, detail="Laboratory is inactive")
+    if target.enabled == payload.enabled:
+        return {"policy_id": target.policy_id, "version": target.version, "enabled": target.enabled}
+
+    prev_from = _as_utc(target.effective_from)
+    effective_from = now_utc if prev_from is None or now_utc >= prev_from else prev_from
+    existing_until = _as_utc(target.effective_until)
+    target.effective_until = effective_from
+    next_until = existing_until if existing_until is not None and existing_until > effective_from else None
+
+    revised = MonitoringPolicy(
+        policy_id=str(uuid4()),
+        lab_id=target.lab_id,
+        policy_name=target.policy_name,
+        version=(latest.version + 1) if latest else target.version + 1,
+        effective_from=effective_from,
+        effective_until=next_until,
+        idle_threshold_seconds=target.idle_threshold_seconds,
+        minimum_confidence=target.minimum_confidence,
+        warning_duration_seconds=target.warning_duration_seconds,
+        allowed_shutdown_start=target.allowed_shutdown_start,
+        allowed_shutdown_end=target.allowed_shutdown_end,
+        protected_workloads=target.protected_workloads,
+        presence_required=target.presence_required,
+        enabled=payload.enabled,
+        created_by=session.admin_id,
+    )
+    db.add(revised)
+    audit_type = "POLICY_ENABLE" if payload.enabled else "POLICY_DISABLE"
+    _record_audit_event(db, session.admin_id, audit_type, revised.policy_id, target.lab_id, "ALLOWED")
+    commit_with_rollback(db)
+    return {"policy_id": revised.policy_id, "version": revised.version, "enabled": revised.enabled}
+
+
+@router.delete("/policies/{policy_id}", response_model=dict)
+def archive_policy(
+    policy_id: str,
+    db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN")),
+):
+    target = db.get(MonitoringPolicy, policy_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    if target.lab_id is None:
+        raise HTTPException(status_code=403, detail="Policy has no laboratory scope")
+    _authorize_resource(db, session, target.lab_id, "POLICY", policy_id)
+    latest = _latest_policy_version(db, target.lab_id, target.policy_name)
+    if latest is not None and latest.policy_id != target.policy_id:
+        raise HTTPException(status_code=409, detail="Only the latest policy version can be archived")
+    now_utc = datetime.now(timezone.utc)
+    if _is_policy_archived(target, now_utc):
+        return {"status": "archived", "policy_id": target.policy_id, "version": target.version}
+
+    prev_from = _as_utc(target.effective_from)
+    archive_at = now_utc if prev_from is None or now_utc >= prev_from else prev_from
+    target.enabled = False
+    target.effective_until = archive_at
+    _record_audit_event(db, session.admin_id, "POLICY_ARCHIVE", target.policy_id, target.lab_id, "ALLOWED")
+    commit_with_rollback(db)
+    return {"status": "archived", "policy_id": target.policy_id, "version": target.version}
 
 
 @router.get("/policies")
 def list_policies(
+    lab_id: str | None = Query(default=None),
+    enabled: bool | None = Query(default=None),
+    active_only: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
 ):
+    if lab_id is not None:
+        if db.get(Lab, lab_id) is None:
+            raise HTTPException(status_code=404, detail="Laboratory not found")
+        _authorize_resource(db, _session, lab_id, "POLICY", lab_id)
+
     query = db.query(MonitoringPolicy)
     if _session.role != "SUPER_ADMIN":
         lab_ids = [assignment.lab_id for assignment in db.query(AdminLabAssignment).filter_by(admin_id=_session.admin_id, active=True)]
         query = query.filter(MonitoringPolicy.lab_id.in_(lab_ids))
-    return (
-        query.order_by(MonitoringPolicy.policy_name, MonitoringPolicy.version.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+    if lab_id is not None:
+        query = query.filter(MonitoringPolicy.lab_id == lab_id)
+    if enabled is not None:
+        query = query.filter(MonitoringPolicy.enabled.is_(enabled))
+
+    ordered = query.order_by(MonitoringPolicy.policy_name, MonitoringPolicy.version.desc())
+    if active_only:
+        now_utc = datetime.now(timezone.utc)
+        rows = [p for p in ordered.all() if p.enabled and is_policy_in_window(p, now_utc)]
+        return rows[offset : offset + limit]
+    return ordered.offset(offset).limit(limit).all()
+
+
+@router.get("/policies/{policy_id}", response_model=PolicyResponse)
+def get_policy(
+    policy_id: str,
+    db: Session = Depends(get_db),
+    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+):
+    policy = db.get(MonitoringPolicy, policy_id)
+    if policy is None:
+        raise HTTPException(status_code=404, detail="Policy not found")
+    if policy.lab_id is None:
+        if _session.role != "SUPER_ADMIN":
+            raise HTTPException(status_code=403, detail="Policy has no laboratory scope")
+        return policy
+    _authorize_resource(db, _session, policy.lab_id, "POLICY", policy_id)
+    return policy
+
+
+@router.get("/labs/{lab_id}/effective-policy", response_model=PolicyResponse | None)
+def get_lab_effective_policy(
+    lab_id: str,
+    db: Session = Depends(get_db),
+    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+):
+    lab = db.get(Lab, lab_id)
+    if lab is None:
+        raise HTTPException(status_code=404, detail="Laboratory not found")
+    _authorize_resource(db, _session, lab_id, "POLICY", lab_id)
+    probe_device = Device(
+        device_id=f"PROBE-{lab_id}",
+        pc_number=f"PROBE-{lab_id}",
+        device_name=f"PROBE-{lab_id}",
+        lab_name=lab.name,
+        lab_id=lab.lab_id,
     )
+    return select_active_monitoring_policy(db, probe_device, datetime.now(timezone.utc))
 
 
 @router.post("/devices/{device_id}/overrides", response_model=OverrideResponse)
@@ -165,9 +389,27 @@ def create_override(device_id: str, payload: OverrideCreate, db: Session = Depen
     now = datetime.now(timezone.utc)
     if payload.expires_at <= now:
         raise HTTPException(status_code=400, detail="Override must expire in the future")
-    override = WorkstationOverride(override_id=str(uuid4()), device_id=device_id, admin_session_id=session.admin_session_id, reason=payload.reason, started_at=now, expires_at=payload.expires_at, status="ACTIVE")
+    override = WorkstationOverride(
+        override_id=str(uuid4()),
+        device_id=device_id,
+        admin_session_id=session.admin_session_id,
+        reason=payload.reason,
+        started_at=now,
+        expires_at=payload.expires_at,
+        status="ACTIVE",
+    )
     db.add(override)
-    db.commit()
+    canonical_lab_id = _resolve_canonical_lab_id(db, device)
+    if canonical_lab_id:
+        _record_audit_event(
+            db,
+            session.admin_id,
+            "OVERRIDE_CREATE",
+            _format_override_audit_resource_id(device_id, override.override_id),
+            canonical_lab_id,
+            "ALLOWED",
+        )
+    commit_with_rollback(db)
     db.refresh(override)
     return override
 
@@ -202,6 +444,83 @@ def list_overrides(
     )
 
 
+@router.post("/overrides/{override_id}/extend", response_model=OverrideResponse)
+def extend_override(
+    override_id: str,
+    payload: OverrideExtend,
+    db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+):
+    override = db.get(WorkstationOverride, override_id)
+    if override is None:
+        raise HTTPException(status_code=404, detail="Override not found")
+    device = _device(db, override.device_id)
+    _authorize_resource(db, session, _device_lab(device), "OVERRIDE", override_id)
+
+    now = datetime.now(timezone.utc)
+    current_status = (override.status or "").upper()
+    current_expires = _as_utc(override.expires_at)
+
+    if current_status != "ACTIVE":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot extend override with status {current_status}",
+        )
+    if current_expires is not None and current_expires <= now:
+        override.status = "EXPIRED"
+        commit_with_rollback(db)
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot extend an expired override",
+        )
+
+    if payload.expires_at <= now:
+        raise HTTPException(status_code=400, detail="Extended override must expire in the future")
+    if current_expires is not None and payload.expires_at <= current_expires:
+        raise HTTPException(
+            status_code=400,
+            detail="Extended expiration must be later than current expiration",
+        )
+
+    next_reason = payload.reason if payload.reason is not None else override.reason
+    updated_count = (
+        db.query(WorkstationOverride)
+        .filter(
+            WorkstationOverride.override_id == override_id,
+            WorkstationOverride.status == "ACTIVE",
+        )
+        .update(
+            {
+                "expires_at": payload.expires_at,
+                "admin_session_id": session.admin_session_id,
+                "reason": next_reason,
+            },
+            synchronize_session=False,
+        )
+    )
+    if updated_count == 0:
+        db.rollback()
+        db.refresh(override)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot extend override with status {(override.status or '').upper()}",
+        )
+
+    canonical_lab_id = _resolve_canonical_lab_id(db, device)
+    if canonical_lab_id:
+        _record_audit_event(
+            db,
+            session.admin_id,
+            "OVERRIDE_EXTEND",
+            _format_override_audit_resource_id(device.device_id, override_id),
+            canonical_lab_id,
+            "ALLOWED",
+        )
+    commit_with_rollback(db)
+    db.refresh(override)
+    return override
+
+
 @router.delete("/overrides/{override_id}")
 def cancel_override(override_id: str, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
     override = db.get(WorkstationOverride, override_id)
@@ -209,8 +528,53 @@ def cancel_override(override_id: str, db: Session = Depends(get_db), _session=De
         raise HTTPException(status_code=404, detail="Override not found")
     device = _device(db, override.device_id)
     _authorize_resource(db, _session, _device_lab(device), "OVERRIDE", override_id)
-    override.status = "CANCELLED"
-    db.commit()
+    current_status = (override.status or "").upper()
+    if current_status == "CANCELLED":
+        return {"status": "CANCELLED"}
+    now = datetime.now(timezone.utc)
+    current_expires = _as_utc(override.expires_at)
+    if current_status == "EXPIRED" or (
+        current_status == "ACTIVE" and current_expires is not None and current_expires <= now
+    ):
+        if override.status != "EXPIRED":
+            override.status = "EXPIRED"
+            commit_with_rollback(db)
+        raise HTTPException(status_code=409, detail="Cannot cancel an expired override")
+    if current_status != "ACTIVE":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot cancel override with status {current_status}",
+        )
+
+    updated_count = (
+        db.query(WorkstationOverride)
+        .filter(
+            WorkstationOverride.override_id == override_id,
+            WorkstationOverride.status == "ACTIVE",
+        )
+        .update({"status": "CANCELLED"}, synchronize_session=False)
+    )
+    if updated_count == 0:
+        db.rollback()
+        db.refresh(override)
+        if (override.status or "").upper() == "CANCELLED":
+            return {"status": "CANCELLED"}
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot cancel override with status {(override.status or '').upper()}",
+        )
+
+    canonical_lab_id = _resolve_canonical_lab_id(db, device)
+    if canonical_lab_id:
+        _record_audit_event(
+            db,
+            _session.admin_id,
+            "OVERRIDE_CANCEL",
+            _format_override_audit_resource_id(device.device_id, override_id),
+            canonical_lab_id,
+            "ALLOWED",
+        )
+    commit_with_rollback(db)
     return {"status": "CANCELLED"}
 
 
@@ -322,10 +686,7 @@ def current_state(device_id: str, db: Session = Depends(get_db), _session=Depend
     activity = select_latest_fresh_activity(db, device.device_id, now_utc) or get_latest_activity(db, device.device_id)
     application = db.query(ApplicationUsage).filter_by(device_id=device.device_id).order_by(ApplicationUsage.started_at.desc()).first()
     override = db.query(WorkstationOverride).filter_by(device_id=device.device_id, status="ACTIVE").first()
-    policy = db.query(MonitoringPolicy).filter(
-        (MonitoringPolicy.lab_id == device.lab_id) | (MonitoringPolicy.lab_id.is_(None)),
-        MonitoringPolicy.enabled.is_(True)
-    ).order_by(MonitoringPolicy.version.desc()).first()
+    policy = select_active_monitoring_policy(db, device, now_utc)
     schedule = db.query(LabSchedule).filter_by(lab_id=device.lab_id, enabled=True).first() if device.lab_id else None
 
     engine = WorkstationIntelligenceEngine()

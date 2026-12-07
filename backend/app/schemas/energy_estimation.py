@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class EnergyConsumptionEstimate(BaseModel):
-    """Actual or estimated energy consumption over an observation interval."""
+    """Metered energy only when backed by trusted measurement evidence; otherwise modeled energy."""
     model_config = ConfigDict(from_attributes=True)
 
     duration_seconds: float = Field(..., ge=0.0, description="Observation or calculation interval in seconds")
@@ -22,7 +22,7 @@ class EnergyConsumptionEstimate(BaseModel):
     measurement_type: str = Field(..., description="Classification: 'ESTIMATED' or 'MEASURED'")
     power_method: str = Field(..., description="Specific method used (e.g. PROFILE_ACTIVE, HARDWARE_MEASURED, TELEMETRY_LOAD_MODEL)")
     is_calibrated: bool = Field(default=False, description="Whether power values are calibrated to specific hardware")
-    is_energy_measured: bool = Field(default=False, description="True ONLY when hardware-metered power was supplied")
+    is_energy_measured: bool = Field(default=False, description="True only when trusted hardware-meter evidence supports the value")
 
 
 class PotentialSavingsEstimate(BaseModel):
@@ -49,7 +49,10 @@ class EnergyEstimationRequest(BaseModel):
     device_id: Optional[str] = Field(default=None, description="Registered workstation device identifier")
     duration_seconds: float = Field(..., description="Observation interval in seconds (must be non-negative and finite)")
     power_watts: Optional[float] = Field(default=None, description="Average power draw in Watts (must be non-negative and finite)")
-    measured_power_watts: Optional[float] = Field(default=None, description="Hardware-metered power draw in Watts")
+    measured_power_watts: Optional[float] = Field(
+        default=None,
+        description="Caller-supplied wattage; treated as an unverified estimate without trusted meter evidence",
+    )
     state: Optional[str] = Field(default=None, description="Workstation operating state (e.g. ACTIVE, IDLE, SLEEP, OFF)")
     target_power_watts: Optional[float] = Field(default=None, description="Target power in Watts for potential savings calculation")
     target_state: Optional[str] = Field(default=None, description="Target workstation state for potential savings calculation")
@@ -75,6 +78,16 @@ class EnergyEstimationRequest(BaseModel):
             raise ValueError("Cannot be negative")
         return v
 
+    @field_validator("currency")
+    @classmethod
+    def validate_currency_code(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        currency = value.strip().upper()
+        if len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+            raise ValueError("Currency must be a three-letter ISO currency code")
+        return currency
+
 
 class EnergyEstimationResponse(BaseModel):
     """Unified response returning consumption, optional potential savings, and provenance metadata."""
@@ -87,6 +100,13 @@ class EnergyEstimationResponse(BaseModel):
         description="Hypothetical avoided energy projection (strictly separated from consumption)",
     )
     is_calibrated: bool = Field(default=False, description="Whether power inputs are calibrated to specific hardware")
+    physically_verified_power_off: bool = Field(
+        default=False,
+        description="True only when independent evidence confirms the workstation is physically powered off",
+    )
+    verification_note: str = Field(
+        default="Power-off state is not independently verified by this estimator.",
+    )
     profile_note: str = Field(..., description="Audit statement clarifying assumptions vs physical measurements")
     read_only: bool = Field(
         default=True,

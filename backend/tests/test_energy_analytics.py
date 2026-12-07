@@ -12,7 +12,9 @@ from backend.app.models.models import (
     AdminAccount,
     AdminLabAssignment,
     AdminSession,
+    ApplicationUsage,
     Device,
+    DeviceSession,
     Lab,
     PCTelemetry,
     ShutdownEvent,
@@ -115,6 +117,8 @@ def test_energy_analytics_known_calculation():
             "standby_wattage": 0.0,
             "tariff_per_kwh": 0.20,
             "time_range": "all",
+            "granularity": "weekly",
+            "device_id": dev_id,
         },
         headers=headers,
     )
@@ -132,6 +136,13 @@ def test_energy_analytics_known_calculation():
     # 0.2 kWh * 0.20 $/kWh = 0.04
     assert pytest.approx(data["total_cost_saved"], abs=0.01) == 0.04
     assert data["co2_avoided_kg"] is not None
+    assert data["granularity"] == "weekly"
+    assert "total_energy_consumed_kwh" in data
+    assert "active_duration_seconds" in data
+    assert "idle_duration_seconds" in data
+    assert "background_work_duration_seconds" in data
+    assert isinstance(data["series"], list)
+    assert len(data["devices"]) == 1
 
 
 def test_energy_analytics_empty_dataset():
@@ -160,7 +171,9 @@ def test_energy_analytics_empty_dataset():
     assert data["labs"][0]["total_devices"] == 0
 
 
-def test_energy_analytics_missing_tariff_returns_null_cost():
+def test_energy_analytics_missing_tariff_returns_null_cost(monkeypatch):
+    monkeypatch.delenv("SMARTLAB_TARIFF_PER_KWH", raising=False)
+    monkeypatch.delenv("SMARTLAB_TARIFF_CURRENCY", raising=False)
     client = TestClient(app)
     lab_id = f"NOTARIFF-LAB-{uuid4().hex[:6]}"
 
@@ -178,6 +191,150 @@ def test_energy_analytics_missing_tariff_returns_null_cost():
     data = res.json()
     assert data["assumptions"]["tariff_per_kwh"] is None
     assert data["total_cost_saved"] is None
+
+
+def test_energy_analytics_uses_shared_tariff_and_power_profile_with_request_precedence(monkeypatch):
+    monkeypatch.setenv("SMARTLAB_TARIFF_PER_KWH", "12.5")
+    monkeypatch.setenv("SMARTLAB_TARIFF_CURRENCY", "usd")
+    monkeypatch.setenv("SMARTLAB_POWER_ACTIVE_WATTS", "150")
+    monkeypatch.setenv("SMARTLAB_POWER_IDLE_WATTS", "70")
+    monkeypatch.setenv("SMARTLAB_POWER_SLEEP_WATTS", "3")
+    client = TestClient(app)
+    lab_id = f"CONFIG-LAB-{uuid4().hex[:6]}"
+
+    with SessionLocal() as db:
+        db.add(Lab(lab_id=lab_id, name=lab_id, active=True))
+        db.commit()
+        _, token = create_admin_session(
+            db,
+            f"config-{uuid4().hex[:4]}",
+            "SUPER_ADMIN",
+            [lab_id],
+        )
+
+    headers = {"Authorization": f"Bearer {token}"}
+    default_response = client.get(
+        "/api/v1/analytics/energy",
+        params={"lab_id": lab_id, "time_range": "all"},
+        headers=headers,
+    )
+    override_response = client.get(
+        "/api/v1/analytics/energy",
+        params={
+            "lab_id": lab_id,
+            "time_range": "all",
+            "tariff_per_kwh": 8.0,
+            "currency": "eur",
+        },
+        headers=headers,
+    )
+
+    assert default_response.status_code == 200
+    assert default_response.json()["assumptions"]["active_wattage"] == 150.0
+    assert default_response.json()["assumptions"]["idle_wattage"] == 70.0
+    assert default_response.json()["assumptions"]["standby_wattage"] == 3.0
+    assert default_response.json()["assumptions"]["tariff_per_kwh"] == 12.5
+    assert default_response.json()["assumptions"]["currency"] == "USD"
+    assert override_response.status_code == 200
+    assert override_response.json()["assumptions"]["tariff_per_kwh"] == 8.0
+    assert override_response.json()["assumptions"]["currency"] == "EUR"
+
+
+def test_energy_analytics_clips_intervals_and_ignores_out_of_period_evidence():
+    client = TestClient(app)
+    lab_id = f"WINDOW-LAB-{uuid4().hex[:6]}"
+    active_device_id = f"PC-WINDOW-A-{uuid4().hex[:6]}"
+    outside_device_id = f"PC-WINDOW-B-{uuid4().hex[:6]}"
+    end = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=1)
+    start = end - timedelta(hours=1)
+
+    with SessionLocal() as db:
+        db.add(Lab(lab_id=lab_id, name=lab_id, active=True))
+        db.flush()
+        db.add_all([
+            Device(
+                device_id=active_device_id,
+                pc_number=active_device_id,
+                device_name=active_device_id,
+                lab_name=lab_id,
+                lab_id=lab_id,
+            ),
+            Device(
+                device_id=outside_device_id,
+                pc_number=outside_device_id,
+                device_name=outside_device_id,
+                lab_name=lab_id,
+                lab_id=lab_id,
+            ),
+        ])
+        db.add_all([
+            DeviceSession(
+                session_id=str(uuid4()),
+                device_id=active_device_id,
+                mode="ACTIVE",
+                started_at=start - timedelta(minutes=30),
+                ended_at=start + timedelta(minutes=30),
+                status="ended",
+            ),
+            ApplicationUsage(
+                event_id=str(uuid4()),
+                device_id=active_device_id,
+                process_name="python.exe",
+                started_at=start + timedelta(minutes=10),
+                ended_at=None,
+            ),
+            DeviceSession(
+                session_id=str(uuid4()),
+                device_id=outside_device_id,
+                mode="ACTIVE",
+                started_at=start - timedelta(hours=3),
+                ended_at=start - timedelta(hours=2),
+                status="ended",
+            ),
+            PCTelemetry(
+                event_id=str(uuid4()),
+                device_id=outside_device_id,
+                collected_at=start - timedelta(hours=2),
+                cpu_percent=10.0,
+                memory_percent=20.0,
+                disk_percent=30.0,
+                bytes_sent=0,
+                bytes_received=0,
+                uptime_seconds=60.0,
+            ),
+        ])
+        db.commit()
+        _, token = create_admin_session(
+            db,
+            f"window-{uuid4().hex[:4]}",
+            "SUPER_ADMIN",
+            [lab_id],
+        )
+
+    response = client.get(
+        "/api/v1/analytics/energy",
+        params={
+            "lab_id": lab_id,
+            "time_range": "all",
+            "start_time": start.isoformat(),
+            "end_time": end.isoformat(),
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 200
+    devices = {item["device_id"]: item for item in response.json()["devices"]}
+
+    active = devices[active_device_id]
+    assert active["active_duration_seconds"] == pytest.approx(1800.0)
+    assert active["background_work_duration_seconds"] == pytest.approx(1800.0)
+    assert active["idle_duration_seconds"] == 0.0
+    assert active["energy_consumed_kwh"] == pytest.approx(0.12)
+
+    outside = devices[outside_device_id]
+    assert outside["active_duration_seconds"] == 0.0
+    assert outside["background_work_duration_seconds"] == 0.0
+    assert outside["idle_duration_seconds"] == 0.0
+    assert outside["energy_consumed_kwh"] == 0.0
 
 
 def test_energy_analytics_invalid_inputs_rejected():
@@ -199,6 +356,9 @@ def test_energy_analytics_invalid_inputs_rejected():
     start = (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     end = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     assert client.get(f"/api/v1/analytics/energy?start_time={start}&end_time={end}", headers=headers).status_code == 400
+    assert client.get("/api/v1/analytics/energy?granularity=hourly", headers=headers).status_code == 400
+    future_end = (now + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert client.get(f"/api/v1/analytics/energy?end_time={future_end}", headers=headers).status_code == 400
 
 
 def test_energy_analytics_overlapping_events_do_not_inflate_savings():
@@ -286,8 +446,25 @@ def test_energy_analytics_lab_scoping_and_unauthorized():
     with SessionLocal() as db:
         db.add(Lab(lab_id=lab_allowed, name=f"Allowed {lab_allowed}"))
         db.add(Lab(lab_id=lab_forbidden, name=f"Forbidden {lab_forbidden}"))
+        db.flush()
+        allowed_device = Device(
+            device_id=f"PC-ALLOWED-{uuid4().hex[:6]}",
+            pc_number="PC-A",
+            device_name="Allowed Device",
+            lab_name=f"Allowed {lab_allowed}",
+            lab_id=lab_allowed,
+        )
+        forbidden_device = Device(
+            device_id=f"PC-FORBIDDEN-{uuid4().hex[:6]}",
+            pc_number="PC-B",
+            device_name="Forbidden Device",
+            lab_name=f"Forbidden {lab_forbidden}",
+            lab_id=lab_forbidden,
+        )
+        db.add_all([allowed_device, forbidden_device])
         db.commit()
         admin, token = create_admin_session(db, f"scoped-{uuid4().hex[:4]}", "LAB_ADMIN", [lab_allowed])
+        forbidden_device_id = forbidden_device.device_id
 
     # 1. Unauthenticated request
     assert client.get("/api/v1/analytics/energy").status_code == 401
@@ -302,6 +479,13 @@ def test_energy_analytics_lab_scoping_and_unauthorized():
     res_forbidden = client.get(f"/api/v1/analytics/energy?lab_id={lab_forbidden}", headers=headers)
     assert res_forbidden.status_code == 403
     assert "access denied" in res_forbidden.json()["detail"].lower()
+
+    # 4. Device filter outside the assigned lab is denied identically
+    res_device_forbidden = client.get(
+        f"/api/v1/analytics/energy?device_id={forbidden_device_id}",
+        headers=headers,
+    )
+    assert res_device_forbidden.status_code == 403
 
 
 def test_energy_analytics_period_crossing_start_and_end():

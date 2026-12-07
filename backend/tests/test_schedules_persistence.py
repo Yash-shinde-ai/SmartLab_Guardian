@@ -12,11 +12,13 @@ Verifies:
 """
 import uuid
 
+from datetime import date, datetime, time, timezone
+
 import pytest
 
 from backend.tests.test_api import request
 from backend.app.core.database import SessionLocal
-from backend.app.models.models import AdminAccount, AdminLabAssignment, Lab
+from backend.app.models.models import AdminAccount, AdminLabAssignment, AuthorizationAuditEvent, Lab
 from backend.app.services.auth import AuthService
 
 # ---------------------------------------------------------------------------
@@ -250,3 +252,189 @@ def test_super_admin_can_access_any_lab():
     create_resp = request("POST", f"/api/v1/labs/{LAB_B}/schedules", headers=headers,
                           json=_schedule_payload(LAB_B, "Super-Admin-Test"))
     assert create_resp.status_code == 200, create_resp.text
+
+
+def test_schedule_name_trimmed_and_blank_rejected():
+    """Schedule name should trim surrounding whitespace and reject blank values."""
+    headers = {"Authorization": f"Bearer {_get_admin_token()}"}
+
+    blank = request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers,
+                    json=_schedule_payload(LAB_A, "   \t  "))
+    assert blank.status_code == 422, blank.text
+
+    padded = request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers,
+                     json=_schedule_payload(LAB_A, "  Morning Practical  "))
+    assert padded.status_code == 200, padded.text
+    assert padded.json()["schedule_name"] == "Morning Practical"
+
+
+def test_schedule_rejects_end_time_not_after_start_time():
+    """Schedules must have end_time strictly greater than start_time."""
+    headers = {"Authorization": f"Bearer {_get_admin_token()}"}
+
+    equal_times = _schedule_payload(LAB_A, "Zero Length")
+    equal_times["start_time"] = "09:00:00"
+    equal_times["end_time"] = "09:00:00"
+    assert request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers, json=equal_times).status_code == 422
+
+    inverted_times = _schedule_payload(LAB_A, "Inverted Window")
+    inverted_times["start_time"] = "14:00:00"
+    inverted_times["end_time"] = "12:00:00"
+    assert request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers, json=inverted_times).status_code == 422
+
+
+def test_schedule_weekday_and_date_validation():
+    """Reject out-of-range/boolean weekdays and simultaneous weekday + schedule_date."""
+    headers = {"Authorization": f"Bearer {_get_admin_token()}"}
+
+    for bad_weekday in (-1, 7, True):
+        bad = _schedule_payload(LAB_A, "Invalid Weekday")
+        bad["weekday"] = bad_weekday
+        assert request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers, json=bad).status_code == 422
+
+    conflicting = _schedule_payload(LAB_A, "Conflicting Target")
+    conflicting["weekday"] = 2
+    conflicting["schedule_date"] = "2026-09-02"
+    assert request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers, json=conflicting).status_code == 422
+
+    daily = _schedule_payload(LAB_A, "Daily Window")
+    daily["weekday"] = None
+    daily["schedule_date"] = None
+    daily_resp = request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers, json=daily)
+    assert daily_resp.status_code == 200, daily_resp.text
+    assert daily_resp.json()["weekday"] is None
+    assert daily_resp.json()["schedule_date"] is None
+
+    dated = _schedule_payload(LAB_A, "Exam Window")
+    dated["weekday"] = None
+    dated["schedule_date"] = date(2026, 9, 15).isoformat()
+    dated_resp = request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers, json=dated)
+    assert dated_resp.status_code == 200, dated_resp.text
+    assert dated_resp.json()["schedule_date"] == "2026-09-15"
+
+
+def test_inactive_lab_rejects_schedule_and_policy_mutations():
+    """Inactive laboratories must reject schedule and policy mutations with 400."""
+    inactive_lab_id = f"INACTIVE-LAB-{uuid.uuid4().hex[:6]}"
+    with SessionLocal() as db:
+        db.add(Lab(lab_id=inactive_lab_id, name="Decommissioned Lab", active=False))
+        db.commit()
+
+    headers = {"Authorization": f"Bearer {_get_super_token()}"}
+    resp = request("POST", f"/api/v1/labs/{inactive_lab_id}/schedules", headers=headers,
+                   json=_schedule_payload(inactive_lab_id, "Blocked Schedule"))
+    assert resp.status_code == 400
+    assert "inactive" in resp.json()["detail"].lower()
+
+    policy_resp = request("POST", "/api/v1/policies", headers=headers, json={
+        "lab_id": inactive_lab_id,
+        "policy_name": "Blocked Policy",
+        "effective_from": datetime.now(timezone.utc).isoformat(),
+        "idle_threshold_seconds": 1800,
+    })
+    assert policy_resp.status_code == 400
+    assert "inactive" in policy_resp.json()["detail"].lower()
+
+    # Existing schedule in a deactivated lab cannot be edited either.
+    active_create = request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers,
+                            json=_schedule_payload(LAB_A, "Before Deactivate"))
+    assert active_create.status_code == 200
+    sched_id = active_create.json()["schedule_id"]
+
+    with SessionLocal() as db:
+        lab = db.get(Lab, LAB_A)
+        lab.active = False
+        db.commit()
+
+    try:
+        edit_blocked = request("PUT", f"/api/v1/schedules/{sched_id}", headers=headers,
+                               json=_schedule_payload(LAB_A, "After Deactivate"))
+        assert edit_blocked.status_code == 400
+    finally:
+        with SessionLocal() as db:
+            lab = db.get(Lab, LAB_A)
+            lab.active = True
+            db.commit()
+
+
+def test_schedule_enable_disable_toggle_persists():
+    """Updating enabled=False via PUT persists and overrides enabled=True."""
+    headers = {"Authorization": f"Bearer {_get_admin_token()}"}
+    create_resp = request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers,
+                          json=_schedule_payload(LAB_A, "Toggle-Schedule"))
+    assert create_resp.status_code == 200
+    schedule_id = create_resp.json()["schedule_id"]
+    assert create_resp.json()["enabled"] is True
+
+    disabled_payload = _schedule_payload(LAB_A, "Toggle-Schedule")
+    disabled_payload["enabled"] = False
+    update_resp = request("PUT", f"/api/v1/schedules/{schedule_id}", headers=headers, json=disabled_payload)
+    assert update_resp.status_code == 200
+    assert update_resp.json()["enabled"] is False
+
+    from backend.app.models.models import LabSchedule
+    with SessionLocal() as db:
+        row = db.get(LabSchedule, schedule_id)
+        assert row is not None
+        assert row.enabled is False
+
+
+def test_schedule_and_policy_mutations_record_audit_events():
+    """Schedule create/update/delete and policy create emit ALLOWED audit events."""
+    headers = {"Authorization": f"Bearer {_get_admin_token()}"}
+    create_resp = request("POST", f"/api/v1/labs/{LAB_A}/schedules", headers=headers,
+                          json=_schedule_payload(LAB_A, "Audit-Target"))
+    assert create_resp.status_code == 200
+    schedule_id = create_resp.json()["schedule_id"]
+
+    upd_payload = _schedule_payload(LAB_A, "Audit-Target-Edited")
+    assert request("PUT", f"/api/v1/schedules/{schedule_id}", headers=headers, json=upd_payload).status_code == 200
+    assert request("DELETE", f"/api/v1/schedules/{schedule_id}", headers=headers).status_code == 200
+
+    with SessionLocal() as db:
+        events = db.query(AuthorizationAuditEvent).filter_by(
+            resource_type="SCHEDULE",
+            resource_id=schedule_id,
+            resource_lab_id=LAB_A,
+            result="ALLOWED",
+        ).all()
+        assert len(events) == 3
+
+    bad_policy = request("POST", "/api/v1/policies", headers=headers, json={
+        "lab_id": LAB_A,
+        "policy_name": "   ",
+        "effective_from": datetime.now(timezone.utc).isoformat(),
+        "idle_threshold_seconds": 1800,
+    })
+    assert bad_policy.status_code == 422
+
+    half_window_policy = request("POST", "/api/v1/policies", headers=headers, json={
+        "lab_id": LAB_A,
+        "policy_name": "Half Window Policy",
+        "effective_from": datetime.now(timezone.utc).isoformat(),
+        "idle_threshold_seconds": 1800,
+        "allowed_shutdown_start": "20:00:00",
+    })
+    assert half_window_policy.status_code == 422
+
+    good_policy = request("POST", "/api/v1/policies", headers=headers, json={
+        "lab_id": LAB_A,
+        "policy_name": "Audited Lab Policy",
+        "effective_from": datetime.now(timezone.utc).isoformat(),
+        "idle_threshold_seconds": 1800,
+        "warning_duration_seconds": 120,
+        "allowed_shutdown_start": "20:00:00",
+        "allowed_shutdown_end": "07:00:00",
+        "protected_workloads": ["python.exe"],
+    })
+    assert good_policy.status_code == 200, good_policy.text
+    policy_id = good_policy.json()["policy_id"]
+
+    with SessionLocal() as db:
+        policy_audits = db.query(AuthorizationAuditEvent).filter_by(
+            resource_type="POLICY",
+            resource_id=policy_id,
+            resource_lab_id=LAB_A,
+            result="ALLOWED",
+        ).all()
+        assert len(policy_audits) == 1

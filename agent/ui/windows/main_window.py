@@ -1,14 +1,17 @@
-import sys
+import webbrowser
+
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QMessageBox
 from PySide6.QtCore import Qt
 
+from agent.app.core.config import AgentConfig, validate_dashboard_login_url
 from agent.ui.windows.student_mode import StudentModeWindow
-from agent.ui.windows.admin_auth import AdminAuthWindow
 
 class MainWindow(QWidget):
     def __init__(self, ipc_client):
         super().__init__()
         self.ipc_client = ipc_client
+        self.dashboard_login_url = AgentConfig.from_environment().dashboard_login_url
+        self._handoff_in_progress = False
         self.setWindowTitle("SmartLab Guardian")
         self.setFixedSize(600, 400)
         
@@ -57,26 +60,27 @@ class MainWindow(QWidget):
             QMessageBox.critical(self, "Error", f"Service unavailable: {e}")
             
     def select_admin_mode(self):
+        if self._handoff_in_progress:
+            return
+        self._handoff_in_progress = True
+        self.btn_admin.setEnabled(False)
         try:
-            res = self.ipc_client.request_admin_mode()
-            if res.get("ok"):
-                event_id = res["data"].get("event_id", "")
-                self.admin_window = AdminAuthWindow(self.ipc_client, event_id)
-                self.admin_window.btn_cancel_warning.clicked.connect(self.cancel_admin_mode_warning)
-                self.admin_window.btn_cancel_login.clicked.connect(self.cancel_admin_mode_login)
-                self.admin_window.show()
-                self.hide()
-            else:
-                QMessageBox.warning(self, "Error", f"Failed to request admin mode: {res.get('error')}")
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Service unavailable: {e}")
-            
-    def cancel_admin_mode_warning(self):
-        self.ipc_client.cancel_admin_mode(self.admin_window.event_id)
-        self.admin_window.close()
-        self.show()
-        
-    def cancel_admin_mode_login(self):
-        self.ipc_client.cancel_admin_mode(self.admin_window.event_id)
-        self.admin_window.close()
-        self.show()
+            login_url = validate_dashboard_login_url(self.dashboard_login_url)
+            opened = webbrowser.open(login_url, new=2)
+        except (ValueError, webbrowser.Error, OSError) as exc:
+            self._show_handoff_error(f"Could not open administrator sign-in: {exc}")
+            return
+
+        if not opened:
+            self._show_handoff_error(
+                "Could not open the configured sign-in page. Check the default browser, "
+                "then retry or choose Student Mode."
+            )
+            return
+
+        self.close()
+
+    def _show_handoff_error(self, message: str) -> None:
+        self._handoff_in_progress = False
+        self.btn_admin.setEnabled(True)
+        QMessageBox.critical(self, "SmartLab Guardian", message)

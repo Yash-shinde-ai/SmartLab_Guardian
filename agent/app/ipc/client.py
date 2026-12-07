@@ -62,15 +62,11 @@ class IPCClient:
     def cancel_admin_mode(self, event_id: str) -> dict[str, Any]:
         return self._call(make_request(IPCCommand.CANCEL_ADMIN_MODE, event_id=event_id))
 
-    def submit_admin_login(self, event_id: str, username: str, password: str) -> dict[str, Any]:
-        """Transmit credentials to the service for backend validation.
-        The password is NOT stored or logged here — it passes through only
-        for the duration of this function call."""
+    def submit_workstation_enrollment_code(self, enrollment_code: str) -> dict[str, Any]:
+        """Submit an admin-issued, single-use enrollment code to the local service."""
         return self._call(make_request(
-            IPCCommand.SUBMIT_ADMIN_LOGIN,
-            event_id=event_id,
-            username=username,
-            password=password,
+            IPCCommand.SUBMIT_WORKSTATION_ENROLLMENT_CODE,
+            enrollment_code=enrollment_code,
         ))
 
     def logout_admin(self) -> dict[str, Any]:

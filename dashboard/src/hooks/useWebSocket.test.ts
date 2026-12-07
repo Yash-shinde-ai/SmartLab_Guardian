@@ -1,5 +1,6 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { ADMIN_SESSION_EXPIRED_EVENT } from '../services/api';
 import { useWebSocket } from './useWebSocket';
 import type { WSEvent } from '../types/events';
 
@@ -25,7 +26,7 @@ class MockWebSocket {
     this.onclose?.();
   }
 
-  send(data: string) {
+  send(_data: string) {
     // mock send implementation
   }
 
@@ -107,5 +108,52 @@ describe('useWebSocket hook', () => {
     unmount();
 
     expect(closeSpy).toHaveBeenCalled();
+  });
+
+  it('forwards onAuthError and dispatches session expiry event on policy close 1008', () => {
+    const onEvent = vi.fn();
+    const onAuthError = vi.fn();
+    const expiredListener = vi.fn();
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
+
+    try {
+      const { result } = renderHook(() => useWebSocket(onEvent, onAuthError));
+      const mockWs = MockWebSocket.instances[0];
+      act(() => {
+        mockWs.simulateOpen();
+      });
+      expect(result.current.connectionStatus).toBe('LIVE');
+
+      act(() => {
+        mockWs.readyState = WebSocket.CLOSED;
+        (mockWs.onclose as any)?.({ code: 1008 });
+      });
+
+      expect(result.current.connectionStatus).toBe('OFFLINE');
+      expect(localStorage.getItem('access_token')).toBeNull();
+      expect(onAuthError).toHaveBeenCalledTimes(1);
+      expect(expiredListener).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
+    }
+  });
+
+  it('invokes onAuthError cleanly when stored expires_at has elapsed on mount', () => {
+    localStorage.setItem('expires_at', new Date(Date.now() - 60_000).toISOString());
+    const onEvent = vi.fn();
+    const onAuthError = vi.fn();
+    const expiredListener = vi.fn();
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
+
+    try {
+      const { result } = renderHook(() => useWebSocket(onEvent, onAuthError));
+      expect(MockWebSocket.instances).toHaveLength(0);
+      expect(result.current.connectionStatus).toBe('OFFLINE');
+      expect(localStorage.getItem('access_token')).toBeNull();
+      expect(onAuthError).toHaveBeenCalledTimes(1);
+      expect(expiredListener).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, expiredListener);
+    }
   });
 });
