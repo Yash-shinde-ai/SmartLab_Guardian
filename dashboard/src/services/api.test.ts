@@ -945,4 +945,79 @@ describe('ApiClient operational reports', () => {
             expect.objectContaining({ headers: expect.any(Headers) }),
         );
     });
+
+    it('requests restricted application CRUD endpoints and security events with query parameters', async () => {
+        window.localStorage.setItem('access_token', 'admin-token');
+        window.localStorage.setItem('expires_at', new Date(Date.now() + 60_000).toISOString());
+
+        const fetchMock = vi.fn().mockImplementation(async () =>
+            new Response(JSON.stringify({ items: [], total: 0, limit: 50, offset: 0 }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        await ApiClient.getRestrictedApplications({ lab_id: 'lab-01', limit: 50, offset: 0 });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/security/restricted-applications?lab_id=lab-01&limit=50&offset=0',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+
+        await ApiClient.createRestrictedApplication({
+            lab_id: null,
+            process_name: 'steam.exe',
+            display_name: 'Steam',
+            category: 'Gaming',
+            enabled: true,
+        });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/security/restricted-applications',
+            expect.objectContaining({ method: 'POST' }),
+        );
+
+        await ApiClient.updateRestrictedApplication('ra-1', { enabled: false });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/security/restricted-applications/ra-1',
+            expect.objectContaining({ method: 'PATCH' }),
+        );
+
+        await ApiClient.deleteRestrictedApplication('ra-1');
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/security/restricted-applications/ra-1',
+            expect.objectContaining({ method: 'DELETE' }),
+        );
+
+        await ApiClient.getSecurityEvents({
+            lab_id: 'lab-01',
+            device_id: 'dev-01',
+            event_type: 'APP_VIOLATION',
+            start_time: '2026-12-01T00:00:00Z',
+            end_time: '2026-12-07T00:00:00Z',
+            limit: 25,
+            offset: 25,
+        });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/security/events?lab_id=lab-01&device_id=dev-01&event_type=APP_VIOLATION&start_time=2026-12-01T00%3A00%3A00Z&end_time=2026-12-07T00%3A00%3A00Z&limit=25&offset=25',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+
+        await ApiClient.getActivityReports({
+            lab_id: 'lab-01',
+            device_id: 'dev-01',
+            schedule_id: 'sched-1',
+            subject_ref: 'CS-301',
+            batch_ref: 'BATCH-A',
+            event_type: 'APP_VIOLATION',
+            scheduled: true,
+            start_time: '2026-12-01T00:00:00Z',
+            end_time: '2026-12-07T00:00:00Z',
+            limit: 25,
+            offset: 50,
+        });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/activity/reports?lab_id=lab-01&device_id=dev-01&schedule_id=sched-1&subject_ref=CS-301&batch_ref=BATCH-A&event_type=APP_VIOLATION&start_time=2026-12-01T00%3A00%3A00Z&end_time=2026-12-07T00%3A00%3A00Z&scheduled=true&limit=25&offset=50',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+    });
 });

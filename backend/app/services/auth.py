@@ -9,6 +9,16 @@ from sqlalchemy.orm import Session
 from ..models.models import AdminAccount, AdminSession
 
 
+SUPPORTED_ROLES = frozenset({
+    "SUPER_ADMIN",
+    "LAB_ADMIN",
+    "LAB_ASSISTANT",
+    "SUBJECT_TEACHER",
+    "FACULTY",
+    "STUDENT",
+})
+
+
 class AuthService:
     session_minutes = 30
     max_failures = 5
@@ -16,7 +26,7 @@ class AuthService:
     max_ip_failures = 20
 
     def create_account(self, db: Session, username: str, password: str, role: str) -> AdminAccount:
-        if role not in {"SUPER_ADMIN", "LAB_ADMIN", "FACULTY", "STUDENT"}:
+        if role not in SUPPORTED_ROLES:
             raise ValueError("unsupported administrator role")
         account = AdminAccount(admin_id=str(uuid.uuid4()), username=username, password_hash=self.hash_password(password), role=role, enabled=True)
         db.add(account)
@@ -88,7 +98,7 @@ class AuthService:
         if (
             account is None
             or not account.enabled
-            or account.role not in {"SUPER_ADMIN", "LAB_ADMIN", "FACULTY", "STUDENT"}
+            or account.role not in SUPPORTED_ROLES
             or account.role != session.role
         ):
             if session.status == "ACTIVE":

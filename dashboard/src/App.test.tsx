@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import AppRouter from './router';
 import { ApiClient } from './services/api';
 
@@ -422,5 +422,90 @@ describe('SmartLab Guardian dashboard', () => {
         } finally {
             globalThis.WebSocket = originalWebSocket;
         }
+    });
+
+    it('gates Restricted Applications sidebar link to SUPER_ADMIN/LAB_ADMIN while keeping Security & Activity visible to FACULTY', async () => {
+        window.localStorage.setItem('access_token', 'session-token');
+        window.localStorage.setItem('role', 'FACULTY');
+
+        const { unmount } = render(<AppRouter />);
+        await screen.findByRole('button', { name: 'Sign out' });
+        expect(screen.getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
+        expect(screen.queryByRole('link', { name: 'Restricted Applications' })).not.toBeInTheDocument();
+        unmount();
+
+        window.localStorage.setItem('role', 'SUPER_ADMIN');
+        render(<AppRouter />);
+        await screen.findByRole('button', { name: 'Sign out' });
+        expect(screen.getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
+        expect(screen.getByRole('link', { name: 'Lab Assistant' })).toHaveAttribute('href', '/lab-assistant');
+        expect(screen.getByRole('link', { name: 'Restricted Applications' })).toHaveAttribute('href', '/restricted-applications');
+    });
+
+    it('hides all monitoring and admin navigation links and blocks dashboard outlet for STUDENT role', async () => {
+        window.localStorage.setItem('access_token', 'student-token');
+        window.localStorage.setItem('role', 'STUDENT');
+
+        render(<AppRouter />);
+
+        await screen.findByRole('button', { name: 'Sign out' });
+        expect(screen.getByRole('alert')).toHaveTextContent('Student Role Has No Dashboard Access');
+        const sidebarNav = screen.getByRole('navigation', { name: 'Sidebar navigation' });
+        expect(sidebarNav.querySelectorAll('a')).toHaveLength(0);
+        expect(document.querySelector('.notification-button')).not.toBeInTheDocument();
+        expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/alerts'), expect.anything());
+        expect(fetchMock).not.toHaveBeenCalledWith('/api/v1/devices', expect.anything());
+    });
+
+    it('enforces access-denied screen when FACULTY navigates directly to /restricted-applications and permits LAB_ADMIN', async () => {
+        window.localStorage.setItem('access_token', 'faculty-token');
+        window.localStorage.setItem('role', 'FACULTY');
+        window.history.pushState({}, '', '/restricted-applications');
+
+        const { unmount } = render(<AppRouter />);
+        expect(await screen.findByRole('alert')).toHaveTextContent('Administrator Access Required');
+        expect(fetchMock).not.toHaveBeenCalledWith(
+            expect.stringContaining('/security/restricted-applications'),
+            expect.anything(),
+        );
+        unmount();
+
+        window.localStorage.setItem('role', 'LAB_ADMIN');
+        window.history.pushState({}, '', '/dashboard');
+        render(<AppRouter />);
+        await screen.findByRole('button', { name: 'Sign out' });
+        expect(screen.getByRole('link', { name: 'Restricted Applications' })).toHaveAttribute('href', '/restricted-applications');
+        expect(screen.getByRole('link', { name: 'Subjects & Batches' })).toHaveAttribute('href', '/subjects-batches');
+    });
+
+    it('restricts LAB_ASSISTANT and SUBJECT_TEACHER navigation and avoids alert polling 403s', async () => {
+        window.localStorage.setItem('access_token', 'assistant-token');
+        window.localStorage.setItem('role', 'LAB_ASSISTANT');
+        window.history.pushState({}, '', '/lab-assistant');
+
+        const { unmount } = render(<AppRouter />);
+        await screen.findByRole('button', { name: 'Sign out' });
+        const labAssistantNav = screen.getByRole('navigation', { name: 'Sidebar navigation' });
+        expect(within(labAssistantNav).getByRole('link', { name: 'Lab Assistant' })).toHaveAttribute('href', '/lab-assistant');
+        expect(within(labAssistantNav).getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
+        expect(within(labAssistantNav).queryByRole('link', { name: 'Schedules' })).not.toBeInTheDocument();
+        expect(within(labAssistantNav).queryByRole('link', { name: 'Restricted Applications' })).not.toBeInTheDocument();
+        expect(document.querySelector('.notification-button')).not.toBeInTheDocument();
+        expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/alerts'), expect.anything());
+        unmount();
+
+        fetchMock.mockClear();
+        window.localStorage.setItem('role', 'SUBJECT_TEACHER');
+        window.history.pushState({}, '', '/subjects-batches');
+
+        render(<AppRouter />);
+        await screen.findByRole('button', { name: 'Sign out' });
+        const teacherNav = screen.getByRole('navigation', { name: 'Sidebar navigation' });
+        expect(within(teacherNav).getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
+        expect(within(teacherNav).getByRole('link', { name: 'Schedules' })).toHaveAttribute('href', '/schedules');
+        expect(within(teacherNav).getByRole('link', { name: 'Subjects & Batches' })).toHaveAttribute('href', '/subjects-batches');
+        expect(within(teacherNav).queryByRole('link', { name: 'Lab Assistant' })).not.toBeInTheDocument();
+        expect(document.querySelector('.notification-button')).not.toBeInTheDocument();
+        expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/alerts'), expect.anything());
     });
 });

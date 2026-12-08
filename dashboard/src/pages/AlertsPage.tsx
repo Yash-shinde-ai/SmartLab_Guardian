@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { ApiClient } from '../services/api';
 import { useWebSocket } from '../hooks/useWebSocket';
+import { sanitizeAlertDescription } from '../utils/alertSanitizer';
 import type { Alert, AlertSummary, Lab } from '../types/models';
 import type { WSEvent } from '../types/events';
 
@@ -166,6 +167,24 @@ function adjustSummaryForTransition(
   return nextSummary;
 }
 
+function readInitialAlertQuery(): {
+  labId: string;
+  category: string | null;
+  deviceId: string | null;
+  alertId: string | null;
+} {
+  if (typeof window === 'undefined' || !window.location.search) {
+    return { labId: ALL_LABS, category: null, deviceId: null, alertId: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  return {
+    labId: params.get('lab_id')?.trim() || ALL_LABS,
+    category: params.get('category')?.trim() || null,
+    deviceId: params.get('device_id')?.trim() || null,
+    alertId: params.get('alert_id')?.trim() || null,
+  };
+}
+
 function matchesClientFilters(
   alert: Alert,
   filters: {
@@ -174,12 +193,21 @@ function matchesClientFilters(
     selectedSeverity: string;
     selectedStatus: string;
     activeTab: string;
+    scopedCategory?: string | null;
+    scopedDeviceId?: string | null;
   },
 ): boolean {
+  if (filters.scopedCategory && alert.category !== filters.scopedCategory) {
+    return false;
+  }
+  if (filters.scopedDeviceId && alert.device_id !== filters.scopedDeviceId) {
+    return false;
+  }
+  const safeDescription = sanitizeAlertDescription(alert);
   const searchTerm = filters.search.trim().toLowerCase();
   const matchesSearch =
     !searchTerm ||
-    `${alert.title} ${alert.description} ${alert.pc_number || ''} ${alert.device_id || ''} ${alert.lab_name || ''} ${alert.category} ${alert.source}`
+    `${alert.title} ${safeDescription} ${alert.pc_number || ''} ${alert.device_id || ''} ${alert.lab_name || ''} ${alert.category} ${alert.source}`
       .toLowerCase()
       .includes(searchTerm);
 
@@ -275,6 +303,7 @@ function AlertRow({
 }: AlertRowProps) {
   const isPending = actionInProgress === alert.alert_id;
   const severityClass = alert.severity.toLowerCase();
+  const displayDescription = sanitizeAlertDescription(alert);
   const icon = severityIcons[alert.severity.toUpperCase()] || <Info size={18} aria-hidden="true" />;
   const catIcon = categoryIcons[alert.category] || <SlidersHorizontal size={14} aria-hidden="true" />;
 
@@ -299,7 +328,7 @@ function AlertRow({
           <i />
           <span>{alert.lab_name || alert.lab_id || 'System Scope'}</span>
         </div>
-        <p>{alert.description}</p>
+        <p>{displayDescription}</p>
         <div className="alert-command-footer">
           <Badge className={`severity-${severityClass}`}>
             {icon}
@@ -368,6 +397,7 @@ function AlertDrawer({
 }: AlertDrawerProps) {
   const isPending = actionInProgress === alert.alert_id;
   const severityClass = alert.severity.toLowerCase();
+  const displayDescription = sanitizeAlertDescription(alert);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -396,7 +426,7 @@ function AlertDrawer({
         </button>
         <div className="policy-eyebrow">Alert Investigation</div>
         <h2 id="alert-drawer-title">{alert.title}</h2>
-        <p className="alert-drawer-description">{alert.description}</p>
+        <p className="alert-drawer-description">{displayDescription}</p>
         <div className="drawer-badge-row">
           <Badge className={`severity-${severityClass}`}>{alert.severity}</Badge>
           <Badge className={`status-${alert.status.toLowerCase()}`}>
@@ -495,6 +525,7 @@ function AlertDrawer({
 export default function AlertsPage() {
   const role = typeof ApiClient.getCurrentRole === 'function' ? ApiClient.getCurrentRole() : null;
   const canManage = canManageAlertsRole(role);
+  const [initialQuery] = useState(readInitialAlertQuery);
 
   const [feed, setFeed] = useState<AlertFeedState>({
     alerts: [],
@@ -509,13 +540,16 @@ export default function AlertsPage() {
   const [lastSync, setLastSync] = useState<Date | null>(null);
 
   // Filters
-  const [selectedLab, setSelectedLab] = useState(ALL_LABS);
+  const [selectedLab, setSelectedLab] = useState(initialQuery.labId);
+  const [scopedCategory, setScopedCategory] = useState<string | null>(initialQuery.category);
+  const [scopedDeviceId, setScopedDeviceId] = useState<string | null>(initialQuery.deviceId);
   const [selectedSeverity, setSelectedSeverity] = useState(ALL_SEVERITY);
   const [selectedStatus, setSelectedStatus] = useState(ALL_STATUS);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [activeTab, setActiveTab] = useState<(typeof TAB_OPTIONS)[number]>('All');
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
+  const pendingAlertIdRef = useRef<string | null>(initialQuery.alertId);
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
@@ -542,13 +576,24 @@ export default function AlertsPage() {
           : undefined;
     return {
       lab_id: selectedLab !== ALL_LABS ? selectedLab : undefined,
+      ...(scopedCategory ? { category: scopedCategory } : {}),
+      ...(scopedDeviceId ? { device_id: scopedDeviceId } : {}),
       severity: serverSeverity,
       status: serverStatus,
       search: debouncedSearch.trim() || undefined,
       limit: PAGE_SIZE,
       offset: (currentPage - 1) * PAGE_SIZE,
     };
-  }, [selectedLab, selectedSeverity, selectedStatus, activeTab, debouncedSearch, currentPage]);
+  }, [
+    selectedLab,
+    scopedCategory,
+    scopedDeviceId,
+    selectedSeverity,
+    selectedStatus,
+    activeTab,
+    debouncedSearch,
+    currentPage,
+  ]);
 
   const loadAlerts = useCallback(
     async (isBackground = false) => {
@@ -580,6 +625,13 @@ export default function AlertsPage() {
         });
         setError(null);
         setLastSync(new Date());
+        if (pendingAlertIdRef.current) {
+          const matchedAlert = sortedAlerts.find((a) => a.alert_id === pendingAlertIdRef.current);
+          if (matchedAlert) {
+            setSelectedAlert(matchedAlert);
+            pendingAlertIdRef.current = null;
+          }
+        }
 
         if (labsResult.status === 'fulfilled') {
           setLabs(labsResult.value);
@@ -618,8 +670,10 @@ export default function AlertsPage() {
       selectedSeverity,
       selectedStatus,
       activeTab,
+      scopedCategory,
+      scopedDeviceId,
     }),
-    [search, selectedLab, selectedSeverity, selectedStatus, activeTab],
+    [search, selectedLab, selectedSeverity, selectedStatus, activeTab, scopedCategory, scopedDeviceId],
   );
 
   // Handle incoming real-time WebSocket alert events cleanly and idempotently
@@ -814,6 +868,8 @@ export default function AlertsPage() {
 
   const hasActiveFilters =
     selectedLab !== ALL_LABS ||
+    scopedCategory !== null ||
+    scopedDeviceId !== null ||
     selectedSeverity !== ALL_SEVERITY ||
     selectedStatus !== ALL_STATUS ||
     search.trim() !== '' ||
@@ -821,6 +877,9 @@ export default function AlertsPage() {
 
   const clearFilters = () => {
     setSelectedLab(ALL_LABS);
+    setScopedCategory(null);
+    setScopedDeviceId(null);
+    pendingAlertIdRef.current = null;
     setSelectedSeverity(ALL_SEVERITY);
     setSelectedStatus(ALL_STATUS);
     setSearch('');

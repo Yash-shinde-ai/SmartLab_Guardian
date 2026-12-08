@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
   Bell,
+  BookOpen,
   Calendar,
   ChevronDown,
   FileCheck,
@@ -18,30 +19,67 @@ import {
   Monitor,
   Server,
   Settings,
+  Shield,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Zap,
 } from 'lucide-react';
 import { ADMIN_SESSION_EXPIRED_EVENT, ApiClient } from '../services/api';
+import {
+  ADMIN_ONLY_ROLES,
+  ALL_DASHBOARD_ROLES,
+  LAB_ASSISTANT_ROLES,
+  OPERATIONAL_ROLES,
+  SCHEDULE_READ_ROLES,
+  canAccessAlertsFeed,
+  isStudentRole as checkIsStudentRole,
+} from '../utils/roles';
 
-const navItems = [
-  { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} /> },
-  { name: 'SmartLab Intelligence', path: '/assistant', icon: <Sparkles size={17} /> },
-  { name: 'Lab View', path: '/lab-view', icon: <Server size={17} /> },
-  { name: 'Labs', path: '/labs', icon: <FlaskConical size={17} /> },
-  { name: 'Workstations', path: '/computers', icon: <Monitor size={17} /> },
-  { name: 'Activity', path: '/activity', icon: <Activity size={17} /> },
-  { name: 'Intelligence', path: '/intelligence', icon: <Gauge size={17} /> },
-  { name: 'Energy Analytics', path: '/energy-analytics', icon: <Zap size={17} /> },
-  { name: 'Alerts', path: '/alerts', icon: <Bell size={17} /> },
-  { name: 'Schedules', path: '/schedules', icon: <Calendar size={17} /> },
-  { name: 'Policies', path: '/policies', icon: <FileCheck size={17} /> },
-  { name: 'Reports', path: '/reports', icon: <FileText size={17} /> },
-  { name: 'Overrides', path: '/overrides', icon: <KeyRound size={17} /> },
-  { name: 'System Health', path: '/system-health', icon: <Gauge size={17} /> },
-  { name: 'Presence Diagnostics', path: '/presence-diagnostics', icon: <Eye size={17} /> },
-  { name: 'Settings', path: '/settings', icon: <Settings size={17} /> },
-  { name: 'Audit Logs', path: '/audit-logs', icon: <History size={17} /> },
+interface NavItem {
+  name: string;
+  path: string;
+  icon: ReactNode;
+  roles: readonly string[];
+}
+
+const navItems: NavItem[] = [
+  { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'SmartLab Intelligence', path: '/assistant', icon: <Sparkles size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Lab View', path: '/lab-view', icon: <Server size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Labs', path: '/labs', icon: <FlaskConical size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Workstations', path: '/computers', icon: <Monitor size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Activity', path: '/activity', icon: <Activity size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Intelligence', path: '/intelligence', icon: <Gauge size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Energy Analytics', path: '/energy-analytics', icon: <Zap size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Alerts', path: '/alerts', icon: <Bell size={17} />, roles: OPERATIONAL_ROLES },
+  {
+    name: 'Security & Activity',
+    path: '/security-activity',
+    icon: <Shield size={17} />,
+    roles: ALL_DASHBOARD_ROLES,
+  },
+  {
+    name: 'Lab Assistant',
+    path: '/lab-assistant',
+    icon: <ShieldCheck size={17} />,
+    roles: LAB_ASSISTANT_ROLES,
+  },
+  { name: 'Schedules', path: '/schedules', icon: <Calendar size={17} />, roles: SCHEDULE_READ_ROLES },
+  { name: 'Subjects & Batches', path: '/subjects-batches', icon: <BookOpen size={17} />, roles: SCHEDULE_READ_ROLES },
+  { name: 'Policies', path: '/policies', icon: <FileCheck size={17} />, roles: OPERATIONAL_ROLES },
+  {
+    name: 'Restricted Applications',
+    path: '/restricted-applications',
+    icon: <ShieldAlert size={17} />,
+    roles: ADMIN_ONLY_ROLES,
+  },
+  { name: 'Reports', path: '/reports', icon: <FileText size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Overrides', path: '/overrides', icon: <KeyRound size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'System Health', path: '/system-health', icon: <Gauge size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Presence Diagnostics', path: '/presence-diagnostics', icon: <Eye size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Settings', path: '/settings', icon: <Settings size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Audit Logs', path: '/audit-logs', icon: <History size={17} />, roles: OPERATIONAL_ROLES },
 ];
 
 export default function DashboardLayout() {
@@ -54,8 +92,17 @@ export default function DashboardLayout() {
   const location = useLocation();
   const navigate = useNavigate();
   const navigateRef = useRef(navigate);
-  const currentNav = navItems.find((item) => location.pathname.startsWith(item.path))?.name || 'Dashboard';
   const storedRole = ApiClient.getCurrentRole();
+  const isStudentRole = checkIsStudentRole(storedRole);
+  // Keep alert polling active only for roles authorized on GET /alerts (or tests without stored role)
+  const canAccessMonitoringAlerts =
+    storedRole === null || canAccessAlertsFeed(storedRole);
+  const currentNav = isStudentRole
+    ? 'Access Restricted'
+    : navItems.find((item) => location.pathname.startsWith(item.path))?.name || 'Dashboard';
+  const visibleNavItems = navItems.filter(
+    (item) => storedRole !== null && item.roles.includes(storedRole),
+  );
   const adminId = ApiClient.getAdminId();
   const roleLabel = storedRole
     ? storedRole.toLowerCase().split('_').map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ')
@@ -99,6 +146,8 @@ export default function DashboardLayout() {
   }, []);
 
   useEffect(() => {
+    if (!canAccessMonitoringAlerts) return;
+
     let active = true;
     const loadUnacknowledgedAlerts = async () => {
       try {
@@ -117,7 +166,7 @@ export default function DashboardLayout() {
       active = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [canAccessMonitoringAlerts]);
 
   useEffect(() => {
     navigateRef.current = navigate;
@@ -152,17 +201,25 @@ export default function DashboardLayout() {
         </div>
 
         <nav className="sidebar-nav" aria-label="Sidebar navigation">
-          {navItems.map((item) => (
-            <NavLink
-              key={item.name}
-              to={item.path}
-              onClick={() => setSidebarOpen(false)}
-              className={({ isActive }) => `nav-item ${isActive ? 'nav-item-active' : ''}`}
-            >
-              <span className="nav-icon">{item.icon}</span>
-              <span>{item.name}</span>
-            </NavLink>
-          ))}
+          {visibleNavItems.length === 0 ? (
+            <div style={{ padding: '12px 14px', color: '#8195a8', fontSize: 12 }}>
+              {isStudentRole
+                ? 'Student accounts cannot access administrative or monitoring views.'
+                : 'No navigation links available for this session role.'}
+            </div>
+          ) : (
+            visibleNavItems.map((item) => (
+              <NavLink
+                key={item.name}
+                to={item.path}
+                onClick={() => setSidebarOpen(false)}
+                className={({ isActive }) => `nav-item ${isActive ? 'nav-item-active' : ''}`}
+              >
+                <span className="nav-icon">{item.icon}</span>
+                <span>{item.name}</span>
+              </NavLink>
+            ))
+          )}
         </nav>
 
         <div className="sidebar-footer">
@@ -192,17 +249,19 @@ export default function DashboardLayout() {
               {timeString}
             </div>
             <div className="header-pill date-pill">{dateString}</div>
-            <NavLink
-              to="/alerts"
-              className="notification-button"
-              aria-label={unacknowledgedAlerts === null ? 'Alerts' : `Alerts, ${unacknowledgedAlerts} unacknowledged`}
-              title="Open alerts"
-            >
-              <Bell size={16} />
-              {unacknowledgedAlerts !== null && unacknowledgedAlerts > 0 && (
-                <span className="notification-badge">{unacknowledgedAlerts}</span>
-              )}
-            </NavLink>
+            {canAccessMonitoringAlerts && (
+              <NavLink
+                to="/alerts"
+                className="notification-button"
+                aria-label={unacknowledgedAlerts === null ? 'Alerts' : `Alerts, ${unacknowledgedAlerts} unacknowledged`}
+                title="Open alerts"
+              >
+                <Bell size={16} />
+                {unacknowledgedAlerts !== null && unacknowledgedAlerts > 0 && (
+                  <span className="notification-badge">{unacknowledgedAlerts}</span>
+                )}
+              </NavLink>
+            )}
             <div className="user-block">
               <div className="user-avatar">{(storedRole || adminId || '?').charAt(0).toUpperCase()}</div>
               <div className="user-copy">
@@ -251,7 +310,18 @@ export default function DashboardLayout() {
 
         <div className="content-shell">
           <div className="content-inner">
-            <Outlet />
+            {isStudentRole ? (
+              <div className="schedule-error-banner schedule-error-page" role="alert">
+                <ShieldAlert size={22} />
+                <strong>Student Role Has No Dashboard Access</strong>
+                <p>
+                  Student accounts are not permitted to access SmartLab Guardian administrative or
+                  laboratory monitoring pages.
+                </p>
+              </div>
+            ) : (
+              <Outlet />
+            )}
           </div>
         </div>
       </main>

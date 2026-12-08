@@ -16,7 +16,9 @@ import SchedulesPage from './SchedulesPage';
 const {
   getCurrentRole,
   getLabs,
+  getDevices,
   getSchedules,
+  getActivityReports,
   createSchedule,
   updateSchedule,
   deleteSchedule,
@@ -27,7 +29,9 @@ const {
 } = vi.hoisted(() => ({
   getCurrentRole: vi.fn(),
   getLabs: vi.fn(),
+  getDevices: vi.fn(),
   getSchedules: vi.fn(),
+  getActivityReports: vi.fn(),
   createSchedule: vi.fn(),
   updateSchedule: vi.fn(),
   deleteSchedule: vi.fn(),
@@ -41,7 +45,9 @@ vi.mock('../services/api', () => ({
   ApiClient: {
     getCurrentRole,
     getLabs,
+    getDevices,
     getSchedules,
+    getActivityReports,
     createSchedule,
     updateSchedule,
     deleteSchedule,
@@ -112,7 +118,9 @@ describe('SchedulesPage', () => {
   beforeEach(() => {
     getCurrentRole.mockReset().mockReturnValue('SUPER_ADMIN');
     getLabs.mockReset();
+    getDevices.mockReset().mockResolvedValue([]);
     getSchedules.mockReset();
+    getActivityReports.mockReset().mockResolvedValue({ items: [], total: 0, limit: 500, offset: 0 });
     createSchedule.mockReset();
     updateSchedule.mockReset();
     deleteSchedule.mockReset();
@@ -424,5 +432,154 @@ describe('SchedulesPage', () => {
     await waitFor(() => {
       expect(screen.getByText('v2 active')).toBeInTheDocument();
     });
+  });
+
+  it('filters Today and Live Now schedule windows and shows optional backend practical metadata when present', async () => {
+    const now = new Date();
+    const start = new Date(now.getTime() - 20 * 60_000);
+    const end = new Date(now.getTime() + 40 * 60_000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const wrapsMidnight = start.getDate() !== now.getDate() || end.getDate() !== now.getDate();
+    const todayStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+
+    getLabs.mockResolvedValue([LAB_A]);
+    getSchedules.mockResolvedValue([
+      {
+        ...SCHEDULE_1,
+        schedule_id: 'sched-live-now',
+        schedule_name: 'Live Practical Slot',
+        weekday: null,
+        schedule_date: todayStr,
+        start_time: wrapsMidnight ? '00:00:00' : `${pad(start.getHours())}:${pad(start.getMinutes())}:00`,
+        end_time: wrapsMidnight ? '23:59:00' : `${pad(end.getHours())}:${pad(end.getMinutes())}:00`,
+        subject_name: 'DBMS',
+        subject_ref: 'CS-401',
+        batch_name: 'Batch-B',
+        batch_ref: 'BATCH-B',
+        teacher_name: 'Prof. Rao',
+        workstation_ids: ['PC-01', 'PC-02'],
+      },
+      {
+        ...SCHEDULE_CREATED,
+        schedule_id: 'sched-other-day',
+        schedule_name: 'Past Specific Slot',
+        weekday: null,
+        schedule_date: '2020-01-01',
+      },
+    ]);
+
+    render(<SchedulesPage />);
+    expect(await screen.findByText('Live Practical Slot')).toBeInTheDocument();
+    expect(screen.getByText(/CS-401 — DBMS · BATCH-B — Batch-B · Prof. Rao/)).toBeInTheDocument();
+    expect(screen.getByText(/2 assigned workstations/)).toBeInTheDocument();
+    expect(within(screen.getByRole('table')).getByText('Live Now')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Filter by schedule window'), {
+      target: { value: 'Live Now' },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Live Practical Slot')).toBeInTheDocument();
+      expect(screen.queryByText('Past Specific Slot')).not.toBeInTheDocument();
+    });
+  });
+
+  it('creates a practical schedule with subject, batch, teacher, and workstation scope', async () => {
+    getLabs.mockResolvedValue([LAB_A]);
+    getDevices.mockResolvedValue([
+      {
+        device_id: 'dev-01',
+        pc_number: 'PC-01',
+        device_name: 'LabPC-01',
+        lab_id: 'LAB-A',
+        lab_name: 'Alpha Lab',
+        last_seen_at: '2026-12-07T10:00:00Z',
+        state: 'ACTIVE',
+        telemetry: null,
+        activity: null,
+      },
+    ]);
+    getSchedules.mockResolvedValue([]);
+    createSchedule.mockResolvedValue({
+      ...SCHEDULE_CREATED,
+      schedule_name: 'CN Practical',
+      subject_name: 'Computer Networks',
+      subject_ref: 'CS-305',
+      batch_name: 'Batch A',
+      batch_ref: 'CSE-A',
+      teacher_admin_id: 'teacher-7',
+      workstation_ids: ['dev-01'],
+    });
+
+    render(<SchedulesPage />);
+    await waitFor(() => expect(screen.getByText('No schedules yet')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: /create schedule/i }));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText('Schedule Name'), { target: { value: 'CN Practical' } });
+    fireEvent.change(within(dialog).getByLabelText('Subject Name (Optional)'), { target: { value: 'Computer Networks' } });
+    fireEvent.change(within(dialog).getByLabelText('Subject Code / Ref (Optional)'), { target: { value: 'CS-305' } });
+    fireEvent.change(within(dialog).getByLabelText('Batch Name (Optional)'), { target: { value: 'Batch A' } });
+    fireEvent.change(within(dialog).getByLabelText('Batch Code / Ref (Optional)'), { target: { value: 'CSE-A' } });
+    fireEvent.change(within(dialog).getByLabelText('Teacher Admin ID (Optional)'), { target: { value: 'teacher-7' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'PC-01' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /^create schedule$/i }));
+
+    await waitFor(() => {
+      expect(createSchedule).toHaveBeenCalledWith(
+        'LAB-A',
+        expect.objectContaining({
+          schedule_name: 'CN Practical',
+          subject_name: 'Computer Networks',
+          subject_ref: 'CS-305',
+          batch_name: 'Batch A',
+          batch_ref: 'CSE-A',
+          teacher_admin_id: 'teacher-7',
+          workstation_ids: ['dev-01'],
+        }),
+      );
+    });
+  });
+
+  it('allows SUBJECT_TEACHER read-only schedule view via activity-discovered labs without calling /labs', async () => {
+    getCurrentRole.mockReturnValue('SUBJECT_TEACHER');
+    getActivityReports.mockResolvedValue({
+      items: [
+        {
+          event_id: 'ev-st-1',
+          source_type: 'APPLICATION_SESSION',
+          device_id: 'dev-01',
+          lab_id: 'LAB-A',
+          event_type: 'APPLICATION_SESSION',
+          severity: null,
+          subject_username: null,
+          occurred_at: '2026-12-07T10:00:00Z',
+          received_at: '2026-12-07T10:00:05Z',
+          attribution_status: 'SCHEDULED',
+          schedule_id: SCHEDULE_1.schedule_id,
+          schedule_name: 'Morning Session',
+          subject_name: 'Operating Systems',
+          subject_ref: 'CS-301',
+          batch_name: 'CSE-A',
+          batch_ref: 'BATCH-A',
+          teacher_admin_id: 'teacher-1',
+          alert_id: null,
+          alert_title: null,
+          alert_severity: null,
+          details: {},
+        },
+      ],
+      total: 1,
+      limit: 500,
+      offset: 0,
+    });
+    getSchedules.mockResolvedValue([SCHEDULE_1]);
+
+    render(<SchedulesPage />);
+
+    expect(await screen.findByText('Morning Session')).toBeInTheDocument();
+    expect(getLabs).not.toHaveBeenCalled();
+    expect(getSchedules).toHaveBeenCalledWith('LAB-A');
+    expect(screen.queryByRole('button', { name: /create schedule/i })).not.toBeInTheDocument();
   });
 });

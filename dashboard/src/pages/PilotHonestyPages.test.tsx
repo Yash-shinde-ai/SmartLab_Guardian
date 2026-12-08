@@ -38,10 +38,14 @@ describe('pilot honesty pages', () => {
     expect(screen.queryByText('Administrator Access Attempt')).not.toBeInTheDocument();
   });
 
-  it('shows read-only pilot limitations without editable controls', () => {
+  it('shows read-only pilot limitations, security scope, privacy, and retention rules without editable controls', () => {
     render(<Settings />);
 
     expect(screen.getByText(/Pilot scope & limitations/i)).toBeInTheDocument();
+    expect(screen.getByText(/Application usage and restricted-application process-name detection are active/i)).toBeInTheDocument();
+    expect(screen.getByText(/Login-event monitoring and verified student-to-session-to-workstation identity mapping are not yet active/i)).toBeInTheDocument();
+    expect(screen.getByText(/visible only to Lab Administrators \(LAB_ADMIN\) and Super Administrators \(SUPER_ADMIN\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/retained for 30 days by default/i)).toBeInTheDocument();
     expect(screen.getByText('Website and application blocking are not available.')).toBeInTheDocument();
     expect(screen.getByText('Shutdown execution is disabled.')).toBeInTheDocument();
     expect(screen.getByText('Website-domain monitoring is not available.')).toBeInTheDocument();

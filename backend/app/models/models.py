@@ -196,6 +196,35 @@ class LabSchedule(Base):
     start_time: Mapped[time] = mapped_column(Time, nullable=False)
     end_time: Mapped[time] = mapped_column(Time, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    context: Mapped["LabScheduleContext | None"] = relationship(
+        back_populates="schedule",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
+
+
+class LabScheduleContext(Base):
+    __tablename__ = "lab_schedule_contexts"
+
+    schedule_id: Mapped[str] = mapped_column(
+        ForeignKey("lab_schedules.schedule_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    subject_name: Mapped[str | None] = mapped_column(String(255))
+    subject_ref: Mapped[str | None] = mapped_column(String(100))
+    batch_name: Mapped[str | None] = mapped_column(String(255))
+    batch_ref: Mapped[str | None] = mapped_column(String(100))
+    teacher_admin_id: Mapped[str | None] = mapped_column(
+        ForeignKey("admin_accounts.admin_id"),
+        index=True,
+    )
+    workstation_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    created_by: Mapped[str | None] = mapped_column(
+        ForeignKey("admin_accounts.admin_id"),
+        index=True,
+    )
+
+    schedule: Mapped[LabSchedule] = relationship(back_populates="context")
 
 
 class MonitoringPolicy(Base):
@@ -351,4 +380,32 @@ class SecurityEvent(Base):
     details: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False, default=dict)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True)
+
+
+class ActivityAttribution(Base):
+    __tablename__ = "activity_attributions"
+    __table_args__ = (
+        UniqueConstraint("source_type", "source_event_id", name="uq_activity_attribution_source_event"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    source_event_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), nullable=False, index=True)
+    lab_id: Mapped[str | None] = mapped_column(ForeignKey("labs.lab_id"), nullable=True, index=True)
+    schedule_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    schedule_name: Mapped[str | None] = mapped_column(String(255))
+    attribution_status: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    subject_name: Mapped[str | None] = mapped_column(String(255))
+    subject_ref: Mapped[str | None] = mapped_column(String(100))
+    batch_name: Mapped[str | None] = mapped_column(String(255))
+    batch_ref: Mapped[str | None] = mapped_column(String(100))
+    teacher_admin_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    subject_username: Mapped[str | None] = mapped_column(String(255))
+    details: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False, default=dict)
+    severity: Mapped[str | None] = mapped_column(String(20))
+    alert_id: Mapped[str | None] = mapped_column(ForeignKey("alerts.alert_id"), index=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

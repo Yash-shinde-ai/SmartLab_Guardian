@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from ..core.database import SessionLocal
-from ..models.models import SecurityEvent
+from ..models.models import ActivityAttribution, SecurityEvent
 
 logger = logging.getLogger("backend.security_retention")
 RETENTION_INTERVAL_SECONDS = 24 * 60 * 60
@@ -36,6 +36,10 @@ def delete_expired_security_events(
     if now_utc.tzinfo is None or now_utc.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     cutoff = now_utc.astimezone(timezone.utc) - timedelta(days=days)
+    db.query(ActivityAttribution).filter(
+        ActivityAttribution.source_type == "SECURITY_EVENT",
+        ActivityAttribution.received_at < cutoff,
+    ).delete(synchronize_session=False)
     deleted = (
         db.query(SecurityEvent)
         .filter(SecurityEvent.received_at < cutoff)

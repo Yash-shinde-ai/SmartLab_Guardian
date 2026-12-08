@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from .core.database import SessionLocal, commit_with_rollback, get_db as _core_get_db
 from .core.freshness import FUTURE_CLOCK_SKEW_SECONDS, TELEMETRY_FRESH_SECONDS
 from .services.device_sessions import resolve_device_session_id
+from .services.activity_attribution import attribute_activity
 from .models.models import (
     ApplicationUsage,
     AdminAccount,
@@ -76,6 +77,7 @@ from .api.presence_diagnostics import router as presence_diagnostics_router
 from .api.alerts import router as alerts_router
 from .api.workstation_enrollment import router as workstation_enrollment_router
 from .api.security import router as security_router
+from .api.activity import router as activity_router
 from .services.energy_analytics import EnergyAnalyticsService
 from .services.connection_manager import manager
 from .services.security_retention import configured_retention_days, run_security_event_retention
@@ -135,6 +137,7 @@ app.include_router(alerts_router)
 app.include_router(device_tokens_router)
 app.include_router(workstation_enrollment_router)
 app.include_router(security_router)
+app.include_router(activity_router)
 
 
 def get_db():
@@ -815,7 +818,22 @@ def receive_application_session(
     values["started_at"] = datetime.fromtimestamp(values["started_at"], timezone.utc)
     if values["ended_at"] is not None:
         values["ended_at"] = datetime.fromtimestamp(values["ended_at"], timezone.utc)
-    db.add(ApplicationUsage(**values))
+    application_record = ApplicationUsage(**values)
+    db.add(application_record)
+    attribute_activity(
+        db,
+        source_type="APPLICATION_SESSION",
+        source_event_id=application_record.event_id,
+        event_type="APPLICATION_SESSION",
+        device=device,
+        occurred_at=application_record.started_at,
+        received_at=now_utc,
+        details={
+            "process_name": application_record.process_name,
+            "application_name": application_record.application_name,
+            "duration_seconds": application_record.duration_seconds,
+        },
+    )
     commit_with_rollback(db)
     return {"status": "accepted"}
 

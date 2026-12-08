@@ -1217,7 +1217,7 @@ def test_workstation_state_history_is_fresh_false_protected_across_reload_and_re
 
 
 def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
-    """Verify full Alembic upgrade (7a4f3b2c1d90 -> head c2f6a8d91e40), idempotency, >2GB BIGINT inserts,
+    """Verify full Alembic upgrade (7a4f3b2c1d90 -> head d4a9c2e6f713), idempotency, >2GB BIGINT inserts,
     durable is_fresh=False persistence, historical row preservation, and downgrade on a disposable PostgreSQL DB.
     Never modifies the production database.
     """
@@ -1409,10 +1409,15 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
 
         command.upgrade(alembic_cfg, "head")
         with disp_engine.begin() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "c2f6a8d91e40"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d4a9c2e6f713"
             insp_head = inspect(conn)
             assert "workstation_enrollments" in insp_head.get_table_names()
-            assert {"restricted_applications", "security_events"}.issubset(insp_head.get_table_names())
+            assert {
+                "restricted_applications",
+                "security_events",
+                "lab_schedule_contexts",
+                "activity_attributions",
+            }.issubset(insp_head.get_table_names())
             head_device_cols = {col["name"] for col in insp_head.get_columns("devices")}
             assert {"hostname", "details", "decommissioned_at"}.issubset(head_device_cols)
 

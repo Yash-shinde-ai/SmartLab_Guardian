@@ -6,7 +6,9 @@ The activity monitor records only combined Windows last-user-interaction time an
 
 Web monitoring detects supported browser processes. Safe real-time URL extraction is not provided by the Windows process APIs used here; therefore the default adapter reports browser metadata with empty domain/path fields. No HTTPS interception, root certificate, cookie, token, form, password, or credential access is used. URL-capable browser adapters must remain separate and privacy-reviewed.
 
-Administrator mode remains a UI selection only until a later authentication phase. Monitoring data is correlated to a workstation device session, never to student identity.
+Application-session and workstation activity are not used to infer student identity. For a restricted-application security event, the Agent records the active Windows username. That username is visible through the API only to `LAB_ADMIN` and `SUPER_ADMIN`; it is redacted for Faculty, Lab Assistants, and Subject Teachers. Security events and their username-bearing activity attribution are retained for 30 days.
+
+Administrator mode remains a temporary authenticated session. Monitoring continues while an administrator session is active.
 
 ## Privacy Policy Matrix
 

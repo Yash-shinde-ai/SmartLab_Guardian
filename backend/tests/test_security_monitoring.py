@@ -11,6 +11,7 @@ from sqlalchemy import create_engine, inspect
 from backend.app.core.database import SessionLocal
 from backend.app.main import app
 from backend.app.models.models import (
+    ActivityAttribution,
     AdminLabAssignment,
     Alert,
     AuthorizationAuditEvent,
@@ -288,10 +289,12 @@ def test_device_event_rejects_policy_from_another_lab(security_env):
 def test_security_event_retention_deletes_only_expired_received_events(security_env):
     a = security_env
     now = datetime.now(timezone.utc)
+    expired_event_id = str(uuid.uuid4())
+    recent_event_id = str(uuid.uuid4())
     with SessionLocal() as db:
         for event_id, received_at in (
-            (str(uuid.uuid4()), now - timedelta(days=31)),
-            (str(uuid.uuid4()), now - timedelta(days=2)),
+            (expired_event_id, now - timedelta(days=31)),
+            (recent_event_id, now - timedelta(days=2)),
         ):
             db.add(
                 SecurityEvent(
@@ -306,9 +309,24 @@ def test_security_event_retention_deletes_only_expired_received_events(security_
                     received_at=received_at,
                 )
             )
+            db.add(
+                ActivityAttribution(
+                    source_type="SECURITY_EVENT",
+                    source_event_id=event_id,
+                    event_type="APP_VIOLATION",
+                    device_id=a["device_a_id"],
+                    lab_id=a["lab_a_id"],
+                    attribution_status="UNSCHEDULED_LAB_ACTIVITY",
+                    details={"process_name": "blocked.exe"},
+                    occurred_at=received_at,
+                    received_at=received_at,
+                )
+            )
         db.commit()
         assert delete_expired_security_events(db, now=now, retention_days=30) == 1
         assert db.query(SecurityEvent).filter_by(device_id=a["device_a_id"]).count() == 1
+        assert db.query(ActivityAttribution).filter_by(source_event_id=expired_event_id).count() == 0
+        assert db.query(ActivityAttribution).filter_by(source_event_id=recent_event_id).count() == 1
 
 
 def test_security_event_retention_configuration_defaults_to_30_days(monkeypatch):
@@ -337,12 +355,36 @@ def test_security_migration_upgrade_and_downgrade_on_disposable_sqlite(tmp_path,
         assert "restricted_applications" not in before.get_table_names()
         command.upgrade(config, "head")
         after = inspect(engine)
-        assert {"restricted_applications", "security_events"}.issubset(after.get_table_names())
+        assert {
+            "restricted_applications",
+            "security_events",
+            "lab_schedule_contexts",
+            "activity_attributions",
+        }.issubset(
+            after.get_table_names()
+        )
+        assert {
+            "subject_name",
+            "subject_ref",
+            "batch_name",
+            "batch_ref",
+            "teacher_admin_id",
+            "workstation_ids",
+            "created_by",
+        }.issubset({column["name"] for column in after.get_columns("lab_schedule_contexts")})
+        assert "ix_activity_attributions_lab_occurred_at" in {
+            index["name"] for index in after.get_indexes("activity_attributions")
+        }
         assert "ix_security_events_lab_occurred_at" in {
             index["name"] for index in after.get_indexes("security_events")
         }
         command.downgrade(config, "b7e34a9c1d20")
-        assert not {"restricted_applications", "security_events"}.intersection(
+        assert not {
+            "restricted_applications",
+            "security_events",
+            "lab_schedule_contexts",
+            "activity_attributions",
+        }.intersection(
             inspect(engine).get_table_names()
         )
     finally:

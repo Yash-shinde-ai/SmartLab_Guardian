@@ -135,7 +135,11 @@ def _target_engine(url: str | None = None) -> Engine:
 def _model_metadata() -> MetaData:
     from backend.app.models.models import Base
 
-    return Base.metadata
+    # This transfer tool intentionally targets the pre-security b7 schema.
+    metadata = MetaData()
+    for table_name in TABLE_ORDER:
+        Base.metadata.tables[table_name].to_metadata(metadata)
+    return metadata
 
 
 def _table_rows(connection: Connection, table: Table) -> list[dict[str, Any]]:

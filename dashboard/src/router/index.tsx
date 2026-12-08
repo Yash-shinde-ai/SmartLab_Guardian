@@ -18,10 +18,28 @@ import ReportsPage from '../pages/ReportsPage';
 import SystemHealthPage from '../pages/SystemHealthPage';
 import AssistantPage from '../pages/AssistantPage';
 import PresenceDiagnostics from '../pages/PresenceDiagnostics';
+import RestrictedApplicationsPage from '../pages/RestrictedApplicationsPage';
+import SecurityActivityPage from '../pages/SecurityActivityPage';
+import LabAssistantPage from '../pages/LabAssistantPage';
+import SubjectsBatchesPage from '../pages/SubjectsBatchesPage';
 import { ShutdownEvents, Notifications, AuditLog, Settings } from '../pages/ConfigPages';
+import { getDefaultHomeRoute } from '../utils/roles';
 
 function ProtectedLayout() {
   return ApiClient.hasValidSession() ? <DashboardLayout /> : <Navigate to="/login" replace />;
+}
+
+function DefaultRoleRedirect() {
+  return <Navigate to={getDefaultHomeRoute(ApiClient.getCurrentRole())} replace />;
+}
+
+function WildcardRedirect() {
+  return (
+    <Navigate
+      to={ApiClient.hasValidSession() ? getDefaultHomeRoute(ApiClient.getCurrentRole()) : '/login'}
+      replace
+    />
+  );
 }
 
 export default function AppRouter() {
@@ -32,7 +50,7 @@ export default function AppRouter() {
 
         {/* Protected Dashboard Routes */}
         <Route path="/" element={<ProtectedLayout />}>
-          <Route index element={<Navigate to="/dashboard" replace />} />
+          <Route index element={<DefaultRoleRedirect />} />
           <Route path="dashboard" element={<DashboardPage />} />
           <Route path="assistant" element={<AssistantPage />} />
           <Route path="lab-view" element={<LabViewPage />} />
@@ -43,7 +61,11 @@ export default function AppRouter() {
           <Route path="energy-analytics" element={<EnergyAnalytics />} />
           <Route path="alerts" element={<AlertsPage />} />
           <Route path="schedules" element={<SchedulesPage />} />
+          <Route path="subjects-batches" element={<SubjectsBatchesPage />} />
           <Route path="policies" element={<PoliciesPage />} />
+          <Route path="restricted-applications" element={<RestrictedApplicationsPage />} />
+          <Route path="security-activity" element={<SecurityActivityPage />} />
+          <Route path="lab-assistant" element={<LabAssistantPage />} />
           <Route path="reports" element={<ReportsPage />} />
           <Route path="overrides" element={<OverridesPage />} />
           <Route path="system-health" element={<SystemHealthPage />} />
@@ -55,7 +77,7 @@ export default function AppRouter() {
           <Route path="settings" element={<Settings />} />
         </Route>
 
-        <Route path="*" element={<Navigate to={ApiClient.hasValidSession() ? "/dashboard" : "/login"} replace />} />
+        <Route path="*" element={<WildcardRedirect />} />
       </Routes>
     </BrowserRouter>
   );

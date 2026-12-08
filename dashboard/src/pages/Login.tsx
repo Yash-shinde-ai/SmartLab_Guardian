@@ -15,6 +15,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { ApiClient } from '../services/api';
+import { getDefaultHomeRoute } from '../utils/roles';
 
 export default function Login() {
   const [username, setUsername] = useState('');
@@ -30,8 +31,8 @@ export default function Login() {
     setLoading(true);
 
     try {
-      await ApiClient.login({ username, password });
-      navigate('/dashboard');
+      const res = await ApiClient.login({ username, password });
+      navigate(getDefaultHomeRoute(res?.role ?? ApiClient.getCurrentRole()));
     } catch (err: any) {
       const msg = err.message || '';
       if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('404')) {

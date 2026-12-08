@@ -1,5 +1,7 @@
 import type {
   ActivityApplication,
+  ActivityReportQueryParams,
+  ActivityReportResponse,
   AuditLogItem,
   DashboardDevice,
   DashboardStats,
@@ -27,6 +29,13 @@ import type {
   PresenceDiagnosticsResponse,
   ReportQueryParams,
   ReportResponse,
+  RestrictedApplication,
+  RestrictedApplicationCreate,
+  RestrictedApplicationDeleteResponse,
+  RestrictedApplicationListResponse,
+  RestrictedApplicationUpdate,
+  SecurityEventListResponse,
+  SecurityEventQueryParams,
   WebActivity,
   WorkstationOverride,
   WorkstationOverrideCreate,
@@ -591,6 +600,100 @@ export class ApiClient {
     if (params?.search?.trim()) query.set('search', params.search.trim());
     const qs = query.toString();
     return this.request<ReportResponse>(`/analytics/reports${qs ? `?${qs}` : ''}`);
+  }
+
+  // Restricted Application Policies & Security Events
+  static async getRestrictedApplications(params?: {
+    lab_id?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<RestrictedApplicationListResponse> {
+    const query = new URLSearchParams();
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return this.request<RestrictedApplicationListResponse>(
+      `/security/restricted-applications${qs ? `?${qs}` : ''}`,
+    );
+  }
+
+  static async getRestrictedApplication(policyId: string): Promise<RestrictedApplication> {
+    return this.request<RestrictedApplication>(
+      `/security/restricted-applications/${encodeURIComponent(policyId)}`,
+    );
+  }
+
+  static async createRestrictedApplication(
+    payload: RestrictedApplicationCreate,
+  ): Promise<RestrictedApplication> {
+    return this.request<RestrictedApplication>('/security/restricted-applications', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  static async updateRestrictedApplication(
+    policyId: string,
+    payload: RestrictedApplicationUpdate,
+  ): Promise<RestrictedApplication> {
+    return this.request<RestrictedApplication>(
+      `/security/restricted-applications/${encodeURIComponent(policyId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  static async deleteRestrictedApplication(
+    policyId: string,
+  ): Promise<RestrictedApplicationDeleteResponse> {
+    return this.request<RestrictedApplicationDeleteResponse>(
+      `/security/restricted-applications/${encodeURIComponent(policyId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
+  }
+
+  static async getSecurityEvents(
+    params?: SecurityEventQueryParams,
+  ): Promise<SecurityEventListResponse> {
+    const query = new URLSearchParams();
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.device_id) query.set('device_id', params.device_id);
+    if (params?.event_type) query.set('event_type', params.event_type);
+    if (params?.schedule_id) query.set('schedule_id', params.schedule_id);
+    if (params?.subject_id) query.set('subject_id', params.subject_id);
+    if (params?.batch_id) query.set('batch_id', params.batch_id);
+    if (params?.monitoring_mode) query.set('monitoring_mode', params.monitoring_mode);
+    if (params?.start_time) query.set('start_time', params.start_time);
+    if (params?.end_time) query.set('end_time', params.end_time);
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return this.request<SecurityEventListResponse>(`/security/events${qs ? `?${qs}` : ''}`);
+  }
+
+  // Authoritative Practical & Lab Activity Reports
+  static async getActivityReports(
+    params?: ActivityReportQueryParams,
+  ): Promise<ActivityReportResponse> {
+    const query = new URLSearchParams();
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.device_id) query.set('device_id', params.device_id);
+    if (params?.schedule_id) query.set('schedule_id', params.schedule_id);
+    if (params?.subject_ref) query.set('subject_ref', params.subject_ref);
+    if (params?.batch_ref) query.set('batch_ref', params.batch_ref);
+    if (params?.event_type) query.set('event_type', params.event_type);
+    if (params?.start_time) query.set('start_time', params.start_time);
+    if (params?.end_time) query.set('end_time', params.end_time);
+    if (params?.scheduled !== undefined) query.set('scheduled', String(params.scheduled));
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return this.request<ActivityReportResponse>(`/activity/reports${qs ? `?${qs}` : ''}`);
   }
 }
 

@@ -5,7 +5,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..core.database import commit_with_rollback
-from ..models.models import AdminLabAssignment, AuthorizationAuditEvent, DecisionEvent, Device, Lab, LabSchedule, MonitoringPolicy, WorkstationOverride
+from ..models.models import (
+    AdminAccount,
+    AdminLabAssignment,
+    AuthorizationAuditEvent,
+    DecisionEvent,
+    Device,
+    Lab,
+    LabSchedule,
+    LabScheduleContext,
+    MonitoringPolicy,
+    WorkstationOverride,
+)
 from ..schemas.decision import (
     DecisionCreate,
     OverrideCreate,
@@ -94,6 +105,53 @@ def _is_policy_archived(policy: MonitoringPolicy, now_utc: datetime) -> bool:
     return _as_utc(policy.effective_until) <= now_utc
 
 
+def _validate_schedule_context(db: Session, lab_id: str, payload: ScheduleCreate) -> None:
+    if payload.teacher_admin_id is not None:
+        teacher = db.get(AdminAccount, payload.teacher_admin_id)
+        if teacher is None or teacher.role != "SUBJECT_TEACHER" or not teacher.enabled:
+            raise HTTPException(status_code=422, detail="teacher_admin_id must identify an enabled Subject Teacher")
+        assignment = (
+            db.query(AdminLabAssignment.assignment_id)
+            .filter_by(admin_id=teacher.admin_id, lab_id=lab_id, active=True)
+            .first()
+        )
+        if assignment is None:
+            raise HTTPException(status_code=422, detail="Subject Teacher must be assigned to the schedule laboratory")
+
+    for device_id in payload.workstation_ids:
+        device = db.get(Device, device_id)
+        if (
+            device is None
+            or device.decommissioned_at is not None
+            or _resolve_canonical_lab_id(db, device) != lab_id
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Every scheduled workstation must be active and belong to the schedule laboratory",
+            )
+
+
+def _schedule_response(schedule: LabSchedule, context: LabScheduleContext | None) -> ScheduleResponse:
+    return ScheduleResponse(
+        schedule_id=schedule.schedule_id,
+        lab_id=schedule.lab_id,
+        schedule_name=schedule.schedule_name,
+        description=schedule.description,
+        weekday=schedule.weekday,
+        schedule_date=schedule.schedule_date,
+        start_time=schedule.start_time,
+        end_time=schedule.end_time,
+        enabled=schedule.enabled,
+        subject_name=context.subject_name if context else None,
+        subject_ref=context.subject_ref if context else None,
+        batch_name=context.batch_name if context else None,
+        batch_ref=context.batch_ref if context else None,
+        teacher_admin_id=context.teacher_admin_id if context else None,
+        workstation_ids=context.workstation_ids if context else [],
+        created_by=context.created_by if context else None,
+    )
+
+
 @router.post("/labs/{lab_id}/schedules", response_model=ScheduleResponse)
 def create_schedule(lab_id: str, payload: ScheduleCreate, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN"))):
     if payload.lab_id != lab_id:
@@ -104,12 +162,37 @@ def create_schedule(lab_id: str, payload: ScheduleCreate, db: Session = Depends(
     _authorize_resource(db, _session, lab_id, "SCHEDULE", lab_id)
     if not lab.active:
         raise HTTPException(status_code=400, detail="Laboratory is inactive")
-    schedule = LabSchedule(schedule_id=str(uuid4()), **payload.model_dump())
-    db.add(schedule)
+    _validate_schedule_context(db, lab_id, payload)
+    schedule_values = payload.model_dump(
+        exclude={
+            "subject_name",
+            "subject_ref",
+            "batch_name",
+            "batch_ref",
+            "teacher_admin_id",
+            "workstation_ids",
+        }
+    )
+    schedule = LabSchedule(
+        schedule_id=str(uuid4()),
+        **schedule_values,
+    )
+    context = LabScheduleContext(
+        schedule_id=schedule.schedule_id,
+        subject_name=payload.subject_name,
+        subject_ref=payload.subject_ref,
+        batch_name=payload.batch_name,
+        batch_ref=payload.batch_ref,
+        teacher_admin_id=payload.teacher_admin_id,
+        workstation_ids=payload.workstation_ids,
+        created_by=_session.admin_id,
+    )
+    db.add_all([schedule, context])
     _record_audit_event(db, _session.admin_id, "SCHEDULE", schedule.schedule_id, schedule.lab_id)
     commit_with_rollback(db)
     db.refresh(schedule)
-    return schedule
+    db.refresh(context)
+    return _schedule_response(schedule, context)
 
 
 @router.get("/labs/{lab_id}/schedules", response_model=list[ScheduleResponse])
@@ -118,19 +201,30 @@ def list_schedules(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY", "SUBJECT_TEACHER")),
 ):
     if db.get(Lab, lab_id) is None:
         raise HTTPException(status_code=404, detail="Laboratory not found")
     _authorize_resource(db, _session, lab_id, "SCHEDULE", lab_id)
-    return (
-        db.query(LabSchedule)
-        .filter_by(lab_id=lab_id)
+    query = db.query(LabSchedule).filter_by(lab_id=lab_id)
+    if _session.role == "SUBJECT_TEACHER":
+        query = query.join(LabScheduleContext).filter(
+            LabScheduleContext.teacher_admin_id == _session.admin_id
+        )
+    schedules = (
+        query
         .order_by(LabSchedule.schedule_id.asc())
         .offset(offset)
         .limit(limit)
         .all()
     )
+    contexts = {
+        row.schedule_id: row
+        for row in db.query(LabScheduleContext)
+        .filter(LabScheduleContext.schedule_id.in_([row.schedule_id for row in schedules]))
+        .all()
+    } if schedules else {}
+    return [_schedule_response(row, contexts.get(row.schedule_id)) for row in schedules]
 
 
 @router.put("/schedules/{schedule_id}", response_model=ScheduleResponse)
@@ -144,12 +238,33 @@ def update_schedule(schedule_id: str, payload: ScheduleCreate, db: Session = Dep
     lab = db.get(Lab, schedule.lab_id)
     if lab is not None and not lab.active:
         raise HTTPException(status_code=400, detail="Laboratory is inactive")
-    for key, value in payload.model_dump().items():
+    _validate_schedule_context(db, schedule.lab_id, payload)
+    values = payload.model_dump()
+    context_values = {
+        key: values.pop(key)
+        for key in (
+            "subject_name",
+            "subject_ref",
+            "batch_name",
+            "batch_ref",
+            "teacher_admin_id",
+            "workstation_ids",
+        )
+    }
+    for key, value in values.items():
         setattr(schedule, key, value)
+    context = db.get(LabScheduleContext, schedule_id)
+    if context is None:
+        context = LabScheduleContext(schedule_id=schedule_id, **context_values)
+        db.add(context)
+    else:
+        for key, value in context_values.items():
+            setattr(context, key, value)
     _record_audit_event(db, _session.admin_id, "SCHEDULE", schedule.schedule_id, schedule.lab_id)
     commit_with_rollback(db)
     db.refresh(schedule)
-    return schedule
+    db.refresh(context)
+    return _schedule_response(schedule, context)
 
 
 @router.delete("/schedules/{schedule_id}")

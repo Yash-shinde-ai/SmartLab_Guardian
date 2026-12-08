@@ -26,8 +26,21 @@ import {
   Zap,
 } from 'lucide-react';
 import { ApiClient } from '../services/api';
+import {
+  canListLabsAndDevices,
+  canListSchedules,
+  canManageSchedules,
+} from '../utils/roles';
+import {
+  getScheduleBatchLabel,
+  getScheduleSubjectLabel,
+  getScheduleWorkstationIds,
+  isScheduleForDate,
+  isScheduleLiveAt,
+} from '../utils/scheduleAttribution';
 import type {
   AuditLogItem,
+  DashboardDevice,
   Lab,
   LabSchedule,
   LabScheduleCreate,
@@ -64,7 +77,9 @@ const WEEKDAY_FULL_OPTIONS = [
 
 const ALL_LABS = 'All Laboratories';
 const ALL_STATUS = 'All Status';
+const ALL_WINDOWS = 'All Windows';
 const STATUS_OPTIONS = [ALL_STATUS, 'ACTIVE', 'INACTIVE'] as const;
+const WINDOW_OPTIONS = [ALL_WINDOWS, 'Today', 'Live Now'] as const;
 
 // ---------------------------------------------------------------------------
 // Utility functions
@@ -100,10 +115,6 @@ function formatTimestamp(raw: string): string {
     hour: '2-digit',
     minute: '2-digit',
   });
-}
-
-function canManageSchedules(role: string | null): boolean {
-  return role === 'SUPER_ADMIN' || role === 'LAB_ADMIN';
 }
 
 function selectPreferredLabPolicy(
@@ -146,6 +157,9 @@ function exportSchedulesCsv(
     'Schedule ID',
     'Schedule Name',
     'Laboratory',
+    'Subject',
+    'Batch',
+    'Teacher ID',
     'Workstations Covered',
     'Schedule Scope',
     'Cadence',
@@ -158,12 +172,16 @@ function exportSchedulesCsv(
   const rows = schedules.map((schedule) => {
     const lab = labById[schedule.lab_id];
     const policy = policyByLab[schedule.lab_id];
+    const wsIds = getScheduleWorkstationIds(schedule);
     return [
       schedule.schedule_id,
       schedule.schedule_name,
       lab?.name ?? schedule.lab_id,
-      lab?.total_devices ?? 0,
-      'Laboratory-wide',
+      getScheduleSubjectLabel(schedule) ?? '',
+      getScheduleBatchLabel(schedule) ?? '',
+      schedule.teacher_admin_id ?? '',
+      wsIds.length > 0 ? wsIds.length : (lab?.total_devices ?? 0),
+      wsIds.length > 0 ? `Selected (${wsIds.join('; ')})` : 'Laboratory-wide',
       weekdayLabel(schedule),
       formatTime(schedule.start_time),
       formatTime(schedule.end_time),
@@ -325,12 +343,21 @@ function ScheduleStats({
 
 interface ScheduleFormProps {
   labs: Lab[];
+  devices: DashboardDevice[];
+  existingSchedules: LabSchedule[];
   initial?: LabSchedule;
   onSave: (payload: LabScheduleCreate, scheduleId?: string) => Promise<void>;
   onClose: () => void;
 }
 
-function ScheduleForm({ labs, initial, onSave, onClose }: ScheduleFormProps) {
+function ScheduleForm({
+  labs,
+  devices,
+  existingSchedules,
+  initial,
+  onSave,
+  onClose,
+}: ScheduleFormProps) {
   const initialRepeatMode: RepeatMode = initial?.schedule_date
     ? 'date'
     : initial?.weekday !== null && initial?.weekday !== undefined
@@ -340,6 +367,14 @@ function ScheduleForm({ labs, initial, onSave, onClose }: ScheduleFormProps) {
   const [name, setName] = useState(initial?.schedule_name ?? '');
   const [labId, setLabId] = useState(initial?.lab_id ?? (labs[0]?.lab_id ?? ''));
   const [description, setDescription] = useState(initial?.description ?? '');
+  const [subjectName, setSubjectName] = useState(initial?.subject_name ?? '');
+  const [subjectRef, setSubjectRef] = useState(initial?.subject_ref ?? '');
+  const [batchName, setBatchName] = useState(initial?.batch_name ?? '');
+  const [batchRef, setBatchRef] = useState(initial?.batch_ref ?? '');
+  const [teacherAdminId, setTeacherAdminId] = useState(initial?.teacher_admin_id ?? '');
+  const [workstationIds, setWorkstationIds] = useState<string[]>(
+    initial ? getScheduleWorkstationIds(initial) : [],
+  );
   const [repeatMode, setRepeatMode] = useState<RepeatMode>(initialRepeatMode);
   const [weekday, setWeekday] = useState<string>(
     initial?.weekday !== null && initial?.weekday !== undefined ? String(initial.weekday) : '0',
@@ -364,6 +399,44 @@ function ScheduleForm({ labs, initial, onSave, onClose }: ScheduleFormProps) {
   }, [onClose, saving]);
 
   const selectedLab = labs.find((l) => l.lab_id === labId);
+  const labDevices = useMemo(
+    () => devices.filter((d) => d.lab_id === labId || d.lab_name === selectedLab?.name),
+    [devices, labId, selectedLab?.name],
+  );
+
+  const knownSubjects = useMemo(() => {
+    const seen = new Map<string, { ref: string; name: string }>();
+    existingSchedules.forEach((s) => {
+      if (s.subject_name || s.subject_ref) {
+        const key = `${s.subject_ref ?? ''}::${s.subject_name ?? ''}`;
+        seen.set(key, { ref: s.subject_ref ?? '', name: s.subject_name ?? '' });
+      }
+    });
+    return Array.from(seen.values());
+  }, [existingSchedules]);
+
+  const knownBatches = useMemo(() => {
+    const seen = new Map<string, { ref: string; name: string }>();
+    existingSchedules.forEach((s) => {
+      if (s.batch_name || s.batch_ref) {
+        const key = `${s.batch_ref ?? ''}::${s.batch_name ?? ''}`;
+        seen.set(key, { ref: s.batch_ref ?? '', name: s.batch_name ?? '' });
+      }
+    });
+    return Array.from(seen.values());
+  }, [existingSchedules]);
+
+  const handleLabChange = (nextLabId: string) => {
+    setLabId(nextLabId);
+    const validIds = new Set(devices.filter((d) => d.lab_id === nextLabId).map((d) => d.device_id));
+    setWorkstationIds((prev) => prev.filter((id) => validIds.has(id)));
+  };
+
+  const toggleWorkstation = (deviceId: string) => {
+    setWorkstationIds((prev) =>
+      prev.includes(deviceId) ? prev.filter((id) => id !== deviceId) : [...prev, deviceId],
+    );
+  };
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -396,6 +469,31 @@ function ScheduleForm({ labs, initial, onSave, onClose }: ScheduleFormProps) {
       enabled,
     };
 
+    const trimmedSubjectName = subjectName.trim();
+    const trimmedSubjectRef = subjectRef.trim();
+    const trimmedBatchName = batchName.trim();
+    const trimmedBatchRef = batchRef.trim();
+    const trimmedTeacher = teacherAdminId.trim();
+
+    if (trimmedSubjectName || initial?.subject_name) {
+      payload.subject_name = trimmedSubjectName || null;
+    }
+    if (trimmedSubjectRef || initial?.subject_ref) {
+      payload.subject_ref = trimmedSubjectRef || null;
+    }
+    if (trimmedBatchName || initial?.batch_name) {
+      payload.batch_name = trimmedBatchName || null;
+    }
+    if (trimmedBatchRef || initial?.batch_ref) {
+      payload.batch_ref = trimmedBatchRef || null;
+    }
+    if (trimmedTeacher || initial?.teacher_admin_id) {
+      payload.teacher_admin_id = trimmedTeacher || null;
+    }
+    if (workstationIds.length > 0 || (initial && getScheduleWorkstationIds(initial).length > 0)) {
+      payload.workstation_ids = [...workstationIds].sort();
+    }
+
     setSaving(true);
     try {
       await onSave(payload, initial?.schedule_id);
@@ -426,7 +524,10 @@ function ScheduleForm({ labs, initial, onSave, onClose }: ScheduleFormProps) {
         </button>
         <div className="schedule-kicker">Schedule Builder</div>
         <h2 id="schedule-modal-title">{initial ? 'Edit Schedule' : 'Create Schedule'}</h2>
-        <p>Configure laboratory-wide operating hours applied to all enrolled workstations in the lab.</p>
+        <p>
+          Configure laboratory practical schedule hours, optional Subject/Batch/Teacher links, and
+          workstation scope.
+        </p>
 
         <div className="schedule-form-grid">
           <div className="schedule-field">
@@ -448,14 +549,107 @@ function ScheduleForm({ labs, initial, onSave, onClose }: ScheduleFormProps) {
               value={labId}
               options={labs.map((lab) => ({ value: lab.lab_id, label: lab.name }))}
               disabled={saving || !!initial}
-              onChange={setLabId}
+              onChange={handleLabChange}
             />
             {selectedLab && (
               <span className="schedule-field-hint">
-                Applies to all {selectedLab.total_devices} workstation
-                {selectedLab.total_devices === 1 ? '' : 's'} in {selectedLab.name}.
+                {workstationIds.length > 0
+                  ? `Scoped to ${workstationIds.length} selected workstation${workstationIds.length === 1 ? '' : 's'} in ${selectedLab.name}.`
+                  : `Applies to all ${selectedLab.total_devices} workstation${selectedLab.total_devices === 1 ? '' : 's'} in ${selectedLab.name}.`}
               </span>
             )}
+          </div>
+
+          <div className="schedule-field">
+            <label htmlFor="schedule-subject-name">Subject Name (Optional)</label>
+            <input
+              id="schedule-subject-name"
+              value={subjectName}
+              onChange={(e) => setSubjectName(e.target.value)}
+              placeholder="e.g. Operating Systems"
+              disabled={saving}
+            />
+          </div>
+
+          <div className="schedule-field">
+            <label htmlFor="schedule-subject-ref">Subject Code / Ref (Optional)</label>
+            <input
+              id="schedule-subject-ref"
+              value={subjectRef}
+              onChange={(e) => setSubjectRef(e.target.value)}
+              placeholder="e.g. CS-301"
+              disabled={saving}
+            />
+            {knownSubjects.length > 0 && (
+              <div className="policy-presets-row" style={{ marginTop: 4 }}>
+                {knownSubjects.slice(0, 4).map((subj) => (
+                  <button
+                    key={`${subj.ref}-${subj.name}`}
+                    type="button"
+                    className="policy-preset-btn"
+                    onClick={() => {
+                      if (subj.name) setSubjectName(subj.name);
+                      if (subj.ref) setSubjectRef(subj.ref);
+                    }}
+                  >
+                    {subj.ref || subj.name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="schedule-field">
+            <label htmlFor="schedule-batch-name">Batch Name (Optional)</label>
+            <input
+              id="schedule-batch-name"
+              value={batchName}
+              onChange={(e) => setBatchName(e.target.value)}
+              placeholder="e.g. CSE Batch A"
+              disabled={saving}
+            />
+          </div>
+
+          <div className="schedule-field">
+            <label htmlFor="schedule-batch-ref">Batch Code / Ref (Optional)</label>
+            <input
+              id="schedule-batch-ref"
+              value={batchRef}
+              onChange={(e) => setBatchRef(e.target.value)}
+              placeholder="e.g. BATCH-A"
+              disabled={saving}
+            />
+            {knownBatches.length > 0 && (
+              <div className="policy-presets-row" style={{ marginTop: 4 }}>
+                {knownBatches.slice(0, 4).map((batch) => (
+                  <button
+                    key={`${batch.ref}-${batch.name}`}
+                    type="button"
+                    className="policy-preset-btn"
+                    onClick={() => {
+                      if (batch.name) setBatchName(batch.name);
+                      if (batch.ref) setBatchRef(batch.ref);
+                    }}
+                  >
+                    {batch.ref || batch.name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="schedule-field">
+            <label htmlFor="schedule-teacher-id">Teacher Admin ID (Optional)</label>
+            <input
+              id="schedule-teacher-id"
+              value={teacherAdminId}
+              onChange={(e) => setTeacherAdminId(e.target.value)}
+              placeholder="SUBJECT_TEACHER admin ID"
+              disabled={saving}
+            />
+            <span className="schedule-field-hint">
+              Backend requires an enabled Subject Teacher assigned to this lab.
+            </span>
           </div>
 
           <div className="schedule-field">
@@ -540,6 +734,36 @@ function ScheduleForm({ labs, initial, onSave, onClose }: ScheduleFormProps) {
               disabled={saving}
             />
           </div>
+
+          {labDevices.length > 0 && (
+            <div className="schedule-field schedule-field--full">
+              <label>Optional Workstation Scope ({workstationIds.length === 0 ? 'All workstations in lab' : `${workstationIds.length} selected`})</label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+                <button
+                  type="button"
+                  className={`policy-preset-btn${workstationIds.length === 0 ? ' is-active' : ''}`}
+                  onClick={() => setWorkstationIds([])}
+                  disabled={saving}
+                >
+                  All Workstations (Lab-wide)
+                </button>
+                {labDevices.map((dev) => {
+                  const selected = workstationIds.includes(dev.device_id);
+                  return (
+                    <button
+                      key={dev.device_id}
+                      type="button"
+                      className={`policy-preset-btn${selected ? ' is-active' : ''}`}
+                      onClick={() => toggleWorkstation(dev.device_id)}
+                      disabled={saving}
+                    >
+                      {dev.pc_number}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="schedule-form-safety">
@@ -911,6 +1135,7 @@ function ScheduleRow({
   schedule,
   lab,
   policy,
+  nowDate,
   canManage,
   openUp,
   onEdit,
@@ -920,6 +1145,7 @@ function ScheduleRow({
   schedule: LabSchedule;
   lab?: Lab;
   policy?: MonitoringPolicy;
+  nowDate: Date;
   canManage: boolean;
   openUp: boolean;
   onEdit: () => void;
@@ -930,6 +1156,22 @@ function ScheduleRow({
   const cellRef = useRef<HTMLTableCellElement>(null);
   const status = scheduleStatus(schedule);
   const labName = lab?.name ?? schedule.lab_id;
+  const liveNow = isScheduleLiveAt(schedule, nowDate);
+  const scheduledToday = isScheduleForDate(schedule, nowDate);
+  const practicalMeta = [
+    getScheduleSubjectLabel(schedule),
+    getScheduleBatchLabel(schedule),
+    schedule.teacher_name ?? (schedule.teacher_admin_id ? `Teacher ${schedule.teacher_admin_id}` : null),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const scopedWorkstations = getScheduleWorkstationIds(schedule);
+  const deviceScopeLabel =
+    scopedWorkstations.length > 0
+      ? `${scopedWorkstations.length} assigned workstation${scopedWorkstations.length === 1 ? '' : 's'} (${scopedWorkstations.join(', ')})`
+      : lab
+        ? `Lab-wide (${lab.total_devices} workstation${lab.total_devices === 1 ? '' : 's'})`
+        : 'Lab-wide scope';
 
   useEffect(() => {
     if (!open) return;
@@ -959,14 +1201,15 @@ function ScheduleRow({
     <tr>
       <td>
         <strong>{schedule.schedule_name}</strong>
-        <small>{schedule.schedule_id.slice(0, 8)}&hellip;</small>
+        <small>
+          {schedule.schedule_id.slice(0, 8)}&hellip;
+          {practicalMeta ? ` · ${practicalMeta}` : ''}
+        </small>
       </td>
       <td>
         <span className="schedule-lab">{labName}</span>
         <small>
-          {lab
-            ? `Lab-wide (${lab.total_devices} workstation${lab.total_devices === 1 ? '' : 's'})`
-            : 'Lab-wide scope'}
+          {deviceScopeLabel}
           {schedule.description ? ` · ${schedule.description}` : ''}
         </small>
       </td>
@@ -986,6 +1229,11 @@ function ScheduleRow({
       <td>{weekdayLabel(schedule)}</td>
       <td>
         <StatusBadge status={status} />
+        {liveNow ? (
+          <small style={{ display: 'block', color: '#4ade80', marginTop: 4 }}>Live Now</small>
+        ) : scheduledToday && schedule.enabled ? (
+          <small style={{ display: 'block', color: '#7dd3fc', marginTop: 4 }}>Today</small>
+        ) : null}
       </td>
       <td className="schedule-actions-cell" ref={cellRef}>
         {canManage && (
@@ -1031,13 +1279,16 @@ function ScheduleRow({
 
 export default function SchedulesPage() {
   const role = typeof ApiClient.getCurrentRole === 'function' ? ApiClient.getCurrentRole() : null;
+  const canView = canListSchedules(role);
   const canManage = canManageSchedules(role);
+  const canFetchLabs = canListLabsAndDevices(role);
 
   const [labs, setLabs] = useState<Lab[]>([]);
+  const [devices, setDevices] = useState<DashboardDevice[]>([]);
   const [schedules, setSchedules] = useState<LabSchedule[]>([]);
   const [policies, setPolicies] = useState<MonitoringPolicy[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(canView);
   const [pageError, setPageError] = useState<string | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
@@ -1045,6 +1296,8 @@ export default function SchedulesPage() {
   const [search, setSearch] = useState('');
   const [labFilter, setLabFilter] = useState(ALL_LABS);
   const [statusFilter, setStatusFilter] = useState(ALL_STATUS);
+  const [windowFilter, setWindowFilter] = useState(ALL_WINDOWS);
+  const [manualLabQuery, setManualLabQuery] = useState('');
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState<LabSchedule | undefined>();
   const [policyModalTarget, setPolicyModalTarget] = useState<{
@@ -1055,17 +1308,48 @@ export default function SchedulesPage() {
   const [deleting, setDeleting] = useState(false);
 
   const loadData = useCallback(async () => {
+    if (!canView) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setPageError(null);
     setOpError(null);
     setAuditError(null);
 
     try {
-      const labList = await ApiClient.getLabs();
+      let labList: Lab[] = [];
+      let labIdsToQuery: string[] = [];
+
+      if (canFetchLabs) {
+        labList = await ApiClient.getLabs();
+        labIdsToQuery = labList.map((lab) => lab.lab_id);
+      } else if (typeof ApiClient.getActivityReports === 'function') {
+        const reports = await ApiClient.getActivityReports({ limit: 500 });
+        const reportItems = Array.isArray(reports?.items) ? reports.items : [];
+        const uniqueLabIds = Array.from(
+          new Set(
+            reportItems
+              .map((item) => item.lab_id)
+              .filter((id): id is string => Boolean(id)),
+          ),
+        );
+        if (manualLabQuery.trim() && !uniqueLabIds.includes(manualLabQuery.trim())) {
+          uniqueLabIds.push(manualLabQuery.trim());
+        }
+        labIdsToQuery = uniqueLabIds;
+        labList = uniqueLabIds.map((id) => ({
+          lab_id: id,
+          name: id,
+          description: null,
+          total_devices: 0,
+          online_devices: 0,
+        }));
+      }
       setLabs(labList);
 
       const scheduleResults = await Promise.allSettled(
-        labList.map((lab) => ApiClient.getSchedules(lab.lab_id)),
+        labIdsToQuery.map((id) => ApiClient.getSchedules(id)),
       );
       const mergedSchedules: LabSchedule[] = [];
       const failedScheduleLabs: string[] = [];
@@ -1074,7 +1358,7 @@ export default function SchedulesPage() {
         if (result.status === 'fulfilled') {
           mergedSchedules.push(...result.value);
         } else {
-          failedScheduleLabs.push(labList[idx]?.name ?? labList[idx]?.lab_id ?? 'Unknown lab');
+          failedScheduleLabs.push(labList[idx]?.name ?? labIdsToQuery[idx] ?? 'Unknown lab');
         }
       });
       setSchedules(mergedSchedules);
@@ -1084,7 +1368,16 @@ export default function SchedulesPage() {
         partialIssues.push(`schedules for ${failedScheduleLabs.join(', ')}`);
       }
 
-      if (typeof ApiClient.getPolicies === 'function') {
+      if (canFetchLabs && typeof ApiClient.getDevices === 'function') {
+        try {
+          const devList = await ApiClient.getDevices();
+          setDevices(devList.filter((d) => d.device_id !== 'WEB_DASHBOARD'));
+        } catch {
+          setDevices([]);
+        }
+      }
+
+      if (canFetchLabs && typeof ApiClient.getPolicies === 'function') {
         try {
           const policyList = await ApiClient.getPolicies();
           setPolicies(policyList);
@@ -1095,7 +1388,7 @@ export default function SchedulesPage() {
         }
       }
 
-      if (typeof ApiClient.getAuditLogs === 'function') {
+      if (canFetchLabs && typeof ApiClient.getAuditLogs === 'function') {
         try {
           const logs = await ApiClient.getAuditLogs({ limit: 8, resource_type: 'SCHEDULE' });
           setAuditLogs(logs);
@@ -1114,7 +1407,7 @@ export default function SchedulesPage() {
       );
       setLoading(false);
     }
-  }, []);
+  }, [canFetchLabs, canView, manualLabQuery]);
 
   useEffect(() => {
     void loadData();
@@ -1161,22 +1454,33 @@ export default function SchedulesPage() {
   const policyByLab = useMemo(() => selectPreferredLabPolicy(policies), [policies]);
   const labOptions = useMemo(() => [ALL_LABS, ...labs.map((l) => l.name)], [labs]);
 
+  const nowDate = useMemo(() => new Date(), [schedules, windowFilter]);
+
   const filtered = useMemo(
     () =>
       schedules.filter((s) => {
         const labName = labMap[s.lab_id] ?? s.lab_id;
-        const matchSearch = `${s.schedule_name} ${s.description ?? ''} ${labName}`
-          .toLowerCase()
-          .includes(search.toLowerCase());
+        const matchSearch =
+          `${s.schedule_name} ${s.description ?? ''} ${s.subject_name ?? ''} ${s.subject_ref ?? ''} ${s.batch_name ?? ''} ${s.batch_ref ?? ''} ${s.teacher_name ?? ''} ${s.teacher_admin_id ?? ''} ${labName}`
+            .toLowerCase()
+            .includes(search.toLowerCase());
         const matchLab = labFilter === ALL_LABS || labName === labFilter;
         const matchStatus =
           statusFilter === ALL_STATUS || (statusFilter === 'ACTIVE' ? s.enabled : !s.enabled);
-        return matchSearch && matchLab && matchStatus;
+        const matchWindow =
+          windowFilter === ALL_WINDOWS ||
+          (windowFilter === 'Today' && isScheduleForDate(s, nowDate)) ||
+          (windowFilter === 'Live Now' && isScheduleLiveAt(s, nowDate));
+        return matchSearch && matchLab && matchStatus && matchWindow;
       }),
-    [schedules, search, labFilter, statusFilter, labMap],
+    [schedules, search, labFilter, statusFilter, windowFilter, nowDate, labMap],
   );
 
-  const hasActiveFilters = search !== '' || labFilter !== ALL_LABS || statusFilter !== ALL_STATUS;
+  const hasActiveFilters =
+    search !== '' ||
+    labFilter !== ALL_LABS ||
+    statusFilter !== ALL_STATUS ||
+    windowFilter !== ALL_WINDOWS;
 
   // ---- CRUD handlers -------------------------------------------------------
 
@@ -1205,6 +1509,14 @@ export default function SchedulesPage() {
       start_time: schedule.start_time,
       end_time: schedule.end_time,
       enabled: !schedule.enabled,
+      ...(schedule.subject_name != null ? { subject_name: schedule.subject_name } : {}),
+      ...(schedule.subject_ref != null ? { subject_ref: schedule.subject_ref } : {}),
+      ...(schedule.batch_name != null ? { batch_name: schedule.batch_name } : {}),
+      ...(schedule.batch_ref != null ? { batch_ref: schedule.batch_ref } : {}),
+      ...(schedule.teacher_admin_id != null ? { teacher_admin_id: schedule.teacher_admin_id } : {}),
+      ...(getScheduleWorkstationIds(schedule).length > 0
+        ? { workstation_ids: getScheduleWorkstationIds(schedule) }
+        : {}),
     };
     try {
       const updated = await ApiClient.updateSchedule(schedule.schedule_id, payload);
@@ -1297,9 +1609,34 @@ export default function SchedulesPage() {
         <div className="schedule-readonly-banner" role="status">
           <ShieldCheck size={16} />
           <span>
-            Read-only view ({role ?? 'unprivileged role'}): creating, editing, enabling/disabling,
-            deleting schedules, and modifying monitoring policies require LAB_ADMIN or SUPER_ADMIN.
+            Read-only view ({role ?? 'unprivileged role'}):{' '}
+            {role === 'SUBJECT_TEACHER'
+              ? 'showing your assigned practical schedules. '
+              : ''}
+            creating, editing, enabling/disabling, deleting schedules, and modifying monitoring
+            policies require LAB_ADMIN or SUPER_ADMIN.
           </span>
+        </div>
+      )}
+
+      {!canFetchLabs && canView && !loading && (
+        <div className="schedule-toolbar" style={{ marginBottom: 14 }}>
+          <div className="schedule-search">
+            <Search size={15} />
+            <input
+              aria-label="Lookup schedules by laboratory ID"
+              value={manualLabQuery}
+              onChange={(e) => setManualLabQuery(e.target.value)}
+              placeholder="Optional lab ID (if no activity events yet)…"
+            />
+          </div>
+          <button
+            type="button"
+            className="schedule-toolbar-reset"
+            onClick={() => void loadData()}
+          >
+            Load Lab Schedules
+          </button>
         </div>
       )}
 
@@ -1343,7 +1680,7 @@ export default function SchedulesPage() {
               <Building2 size={15} />
               <span>
                 Schedules apply at laboratory level to all enrolled workstations in the selected lab
-                (not individual workstation overrides).
+                (subject, batch, teacher, and workstation-subset fields require backend schema support).
               </span>
             </div>
 
@@ -1369,6 +1706,12 @@ export default function SchedulesPage() {
                 options={[...STATUS_OPTIONS]}
                 onChange={setStatusFilter}
               />
+              <SelectControl
+                ariaLabel="Filter by schedule window"
+                value={windowFilter}
+                options={[...WINDOW_OPTIONS]}
+                onChange={setWindowFilter}
+              />
               {hasActiveFilters && (
                 <button
                   type="button"
@@ -1377,6 +1720,7 @@ export default function SchedulesPage() {
                     setSearch('');
                     setLabFilter(ALL_LABS);
                     setStatusFilter(ALL_STATUS);
+                    setWindowFilter(ALL_WINDOWS);
                   }}
                 >
                   <X size={13} /> Clear Filters
@@ -1404,6 +1748,7 @@ export default function SchedulesPage() {
                       schedule={schedule}
                       lab={labById[schedule.lab_id]}
                       policy={policyByLab[schedule.lab_id]}
+                      nowDate={nowDate}
                       canManage={canManage}
                       openUp={index === filtered.length - 1 && filtered.length > 1}
                       onEdit={() => {
@@ -1610,6 +1955,8 @@ export default function SchedulesPage() {
       {modal && canManage && (
         <ScheduleForm
           labs={labs}
+          devices={devices}
+          existingSchedules={schedules}
           initial={editing}
           onSave={handleSaveSchedule}
           onClose={() => {

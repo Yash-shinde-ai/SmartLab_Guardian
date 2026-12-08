@@ -426,4 +426,53 @@ describe('AlertsPage component', () => {
       expect(row).toHaveTextContent('RESOLVED');
     });
   });
+
+  it('redacts attempted login identifiers from failed-login alert descriptions and client search', async () => {
+    getCurrentRoleMock.mockReturnValue('FACULTY');
+    getAlertsMock.mockResolvedValue({
+      ...mockAlertsList,
+      alerts: [
+        {
+          alert_id: 'alt-login-1',
+          device_id: 'PC-07',
+          pc_number: 'PC-07',
+          lab_id: 'lab-01',
+          lab_name: 'AI Laboratory',
+          title: 'Unauthorized Access Attempt',
+          description:
+            "Unauthorized administrator login attempt with username 'secret_probe_user' on workstation PC-07.",
+          severity: 'CRITICAL',
+          category: 'Security',
+          status: 'OPEN',
+          source: 'Security Agent',
+          system_decision: 'ACCESS BLOCKED',
+          created_at: '2026-11-02T11:30:00Z',
+        },
+      ],
+      summary: {
+        critical_count: 1,
+        warning_count: 0,
+        info_count: 0,
+        unresolved_count: 1,
+        total_count: 1,
+      },
+      filtered_count: 1,
+    });
+
+    render(<AlertsPage />);
+
+    const row = await screen.findByTestId('alert-row-alt-login-1');
+    expect(row).toHaveTextContent(
+      'Unauthorized administrator login attempt on workstation PC-07.',
+    );
+    expect(row).not.toHaveTextContent('secret_probe_user');
+
+    // Open drawer and confirm redacted description there as well
+    fireEvent.click(screen.getByRole('button', { name: /View details for Unauthorized Access Attempt/i }));
+    const drawer = screen.getByRole('dialog');
+    expect(drawer).toHaveTextContent(
+      'Unauthorized administrator login attempt on workstation PC-07.',
+    );
+    expect(drawer).not.toHaveTextContent('secret_probe_user');
+  });
 });

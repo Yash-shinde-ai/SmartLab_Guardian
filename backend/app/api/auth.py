@@ -85,7 +85,7 @@ def require_lab_access(session: AdminSession, lab_id: str, db: Session, resource
         raise HTTPException(status_code=401, detail="Authentication required")
     if account.role == "SUPER_ADMIN":
         return session
-    if account.role not in {"LAB_ADMIN", "FACULTY"}:
+    if account.role not in {"LAB_ADMIN", "LAB_ASSISTANT", "SUBJECT_TEACHER", "FACULTY"}:
         raise HTTPException(status_code=403, detail="Insufficient role")
     resolved_lab = db.get(Lab, lab_id) or db.query(Lab).filter_by(name=lab_id).first()
     resolved_lab_id = resolved_lab.lab_id if resolved_lab is not None else lab_id
@@ -365,8 +365,11 @@ def assign_admin_to_lab(admin_id: str, lab_id: str, db: Session = Depends(get_db
     lab = db.get(Lab, lab_id)
     if account is None or lab is None:
         raise HTTPException(status_code=404, detail="Administrator or laboratory not found")
-    if account.role not in {"LAB_ADMIN", "FACULTY"}:
-        raise HTTPException(status_code=400, detail="Only LAB_ADMIN or FACULTY accounts can be assigned to laboratories")
+    if account.role not in {"LAB_ADMIN", "LAB_ASSISTANT", "SUBJECT_TEACHER", "FACULTY"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Only lab-scoped administrator, assistant, teacher, or faculty accounts can be assigned to laboratories",
+        )
     assignment = db.query(AdminLabAssignment).filter_by(admin_id=admin_id, lab_id=lab_id).first()
     if assignment is not None:
         if assignment.active:

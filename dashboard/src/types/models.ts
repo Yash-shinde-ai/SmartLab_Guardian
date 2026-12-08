@@ -192,6 +192,17 @@ export interface LabSchedule {
   start_time: string;
   end_time: string;
   enabled: boolean;
+  subject_name?: string | null;
+  subject_ref?: string | null;
+  subject_code?: string | null;
+  batch_name?: string | null;
+  batch_ref?: string | null;
+  batch_id?: string | null;
+  teacher_admin_id?: string | null;
+  teacher_name?: string | null;
+  workstation_ids?: string[];
+  device_ids?: string[] | null;
+  created_by?: string | null;
 }
 
 export interface LabScheduleCreate {
@@ -203,6 +214,12 @@ export interface LabScheduleCreate {
   start_time: string;
   end_time: string;
   enabled: boolean;
+  subject_name?: string | null;
+  subject_ref?: string | null;
+  batch_name?: string | null;
+  batch_ref?: string | null;
+  teacher_admin_id?: string | null;
+  workstation_ids?: string[];
 }
 
 export interface MonitoringPolicy {
@@ -777,6 +794,157 @@ export interface ReportQueryParams {
   status_filter?: string;
   severity_filter?: string;
   search?: string;
+}
+
+export interface RestrictedApplication {
+  id: string;
+  lab_id: string | null;
+  process_name: string;
+  display_name: string;
+  category: string;
+  enabled: boolean;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RestrictedApplicationCreate {
+  lab_id?: string | null;
+  process_name: string;
+  display_name: string;
+  category: string;
+  enabled?: boolean;
+}
+
+export interface RestrictedApplicationUpdate {
+  lab_id?: string | null;
+  process_name?: string;
+  display_name?: string;
+  category?: string;
+  enabled?: boolean;
+}
+
+export interface RestrictedApplicationListResponse {
+  items: RestrictedApplication[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface RestrictedApplicationDeleteResponse {
+  status: string;
+  id: string;
+}
+
+export interface SecurityEventDetails {
+  process_name?: string | null;
+  policy_id?: string | null;
+  [key: string]: unknown;
+}
+
+export interface SecurityEvent {
+  id: string;
+  device_id: string;
+  lab_id: string | null;
+  event_type: string;
+  severity: string;
+  subject_username: string | null;
+  details: SecurityEventDetails;
+  occurred_at: string;
+  received_at: string;
+  schedule_id?: string | null;
+  schedule_name?: string | null;
+  scheduled?: boolean | null;
+  is_scheduled?: boolean | null;
+  monitoring_mode?: string | null;
+  attribution_source?: string | null;
+  device_session_id?: string | null;
+  subject_id?: string | null;
+  batch_id?: string | null;
+  batch_name?: string | null;
+  subject_name?: string | null;
+  teacher_id?: string | null;
+  teacher_name?: string | null;
+  alert_id?: string | null;
+  alert_status?: string | null;
+  student_id?: string | null;
+  student_name?: string | null;
+  student_mapping_verified?: boolean;
+}
+
+export interface SecurityEventListResponse {
+  items: SecurityEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface SecurityEventQueryParams {
+  lab_id?: string;
+  device_id?: string;
+  event_type?: string;
+  schedule_id?: string;
+  subject_id?: string;
+  batch_id?: string;
+  monitoring_mode?: string;
+  start_time?: string;
+  end_time?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ActivityReportDetails {
+  process_name?: string | null;
+  application_name?: string | null;
+  duration_seconds?: number | null;
+  policy_id?: string | null;
+  attribution_issue?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ActivityReportItem {
+  event_id: string;
+  source_type: string;
+  event_type: string;
+  occurred_at: string;
+  received_at: string;
+  device_id: string;
+  lab_id: string | null;
+  schedule_id: string | null;
+  schedule_name: string | null;
+  subject_name: string | null;
+  subject_ref: string | null;
+  batch_name: string | null;
+  batch_ref: string | null;
+  teacher_admin_id: string | null;
+  attribution_status: string;
+  subject_username: string | null;
+  details: ActivityReportDetails;
+  severity: string | null;
+  alert_id: string | null;
+  alert_title: string | null;
+  alert_severity: string | null;
+}
+
+export interface ActivityReportResponse {
+  items: ActivityReportItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ActivityReportQueryParams {
+  lab_id?: string;
+  device_id?: string;
+  schedule_id?: string;
+  subject_ref?: string;
+  batch_ref?: string;
+  event_type?: string;
+  start_time?: string;
+  end_time?: string;
+  scheduled?: boolean;
+  limit?: number;
+  offset?: number;
 }
 
 

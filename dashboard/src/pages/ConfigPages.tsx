@@ -69,15 +69,55 @@ export function Settings() {
     <main className="space-y-6" aria-labelledby="pilot-scope-heading">
       <header>
         <h1 id="pilot-scope-heading" className="text-2xl font-bold text-slate-800">Pilot scope &amp; limitations</h1>
-        <p className="mt-1 text-sm text-slate-600">Read-only summary of capabilities not provided by this pilot.</p>
+        <p className="mt-1 text-sm text-slate-600">
+          Read-only summary of active monitoring capabilities, privacy rules, retention defaults, and
+          capabilities not provided by this pilot.
+        </p>
       </header>
-      <ul className="list-disc space-y-3 rounded-xl border border-slate-200 bg-white p-6 pl-11 text-slate-700 shadow-sm">
-        <li>Website and application blocking are not available.</li>
-        <li>Shutdown execution is disabled.</li>
-        <li>Website-domain monitoring is not available.</li>
-        <li>Energy figures are modeled estimates, not measured electricity consumption.</li>
-        <li>Monitoring covers only enrolled workstations.</li>
-      </ul>
+
+      <section
+        aria-labelledby="pilot-security-scope-heading"
+        className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm"
+      >
+        <h2 id="pilot-security-scope-heading" className="text-base font-semibold text-slate-800">
+          Active Security &amp; Activity Monitoring Scope
+        </h2>
+        <ul className="mt-3 list-disc space-y-2.5 pl-6 text-slate-700">
+          <li>
+            Application usage and restricted-application process-name detection are active on
+            enrolled workstations in both general Student Mode and scheduled lab sessions (matching
+            is process-name only and can be bypassed by renaming an executable).
+          </li>
+          <li>
+            Login-event monitoring and verified student-to-session-to-workstation identity mapping
+            are not yet active.
+          </li>
+          <li>
+            Workstation OS usernames recorded on security events are visible only to Lab
+            Administrators (LAB_ADMIN) and Super Administrators (SUPER_ADMIN); usernames are hidden
+            for FACULTY accounts.
+          </li>
+          <li>
+            Security events are retained for 30 days by default before automated cleanup.
+          </li>
+        </ul>
+      </section>
+
+      <section
+        aria-labelledby="pilot-disabled-scope-heading"
+        className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm"
+      >
+        <h2 id="pilot-disabled-scope-heading" className="text-base font-semibold text-slate-800">
+          Pilot Limitations &amp; Disabled Controls
+        </h2>
+        <ul className="mt-3 list-disc space-y-2.5 pl-6 text-slate-700">
+          <li>Website and application blocking are not available.</li>
+          <li>Shutdown execution is disabled.</li>
+          <li>Website-domain monitoring is not available.</li>
+          <li>Energy figures are modeled estimates, not measured electricity consumption.</li>
+          <li>Monitoring covers only enrolled workstations.</li>
+        </ul>
+      </section>
     </main>
   );
 }

@@ -20,6 +20,12 @@ class ScheduleCreate(BaseModel):
     start_time: time
     end_time: time
     enabled: bool = True
+    subject_name: str | None = Field(default=None, max_length=255)
+    subject_ref: str | None = Field(default=None, max_length=100)
+    batch_name: str | None = Field(default=None, max_length=255)
+    batch_ref: str | None = Field(default=None, max_length=100)
+    teacher_admin_id: str | None = Field(default=None, max_length=36)
+    workstation_ids: list[str] = Field(default_factory=list)
 
     @field_validator("lab_id", "schedule_name")
     @classmethod
@@ -29,6 +35,14 @@ class ScheduleCreate(BaseModel):
             raise ValueError("Value must not be empty")
         return cleaned
 
+    @field_validator("subject_name", "subject_ref", "batch_name", "batch_ref", "teacher_admin_id")
+    @classmethod
+    def normalize_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
     @field_validator("description")
     @classmethod
     def normalize_description(cls, value: str | None) -> str | None:
@@ -36,6 +50,12 @@ class ScheduleCreate(BaseModel):
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @field_validator("workstation_ids")
+    @classmethod
+    def normalize_workstation_ids(cls, value: list[str]) -> list[str]:
+        cleaned = {item.strip() for item in value if isinstance(item, str) and item.strip()}
+        return sorted(cleaned)
 
     @field_validator("weekday", mode="before")
     @classmethod
@@ -56,6 +76,7 @@ class ScheduleCreate(BaseModel):
 class ScheduleResponse(ScheduleCreate):
     model_config = ConfigDict(from_attributes=True)
     schedule_id: str
+    created_by: str | None = None
 
 
 class PolicyCreate(BaseModel):

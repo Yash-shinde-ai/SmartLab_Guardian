@@ -31,6 +31,7 @@ from ..schemas.security import (
     SecurityEventResponse,
 )
 from ..services.alert_service import AlertDeviceNotFound, AlertLabMismatch, AlertLabNotFound, AlertService
+from ..services.activity_attribution import attribute_activity
 from ..services.device_auth import require_device
 from .auth import require_lab_access, require_roles
 
@@ -372,6 +373,18 @@ async def receive_security_event(
         received_at=now,
     )
     db.add(event)
+    activity_attribution = attribute_activity(
+        db,
+        source_type="SECURITY_EVENT",
+        source_event_id=event.id,
+        event_type=event.event_type,
+        device=device,
+        occurred_at=event.occurred_at,
+        received_at=now,
+        details=event.details,
+        subject_username=event.subject_username,
+        severity=event.severity,
+    )
     alert_payload = AlertCreate(
         device_id=device.device_id,
         lab_id=lab.lab_id,
@@ -389,6 +402,7 @@ async def receive_security_event(
             deduplicate_minutes=10,
             recipient_roles={"LAB_ADMIN", "SUPER_ADMIN"},
         )
+        activity_attribution.alert_id = alert.alert_id
         commit_with_rollback(db)
     except (AlertDeviceNotFound, AlertLabMismatch, AlertLabNotFound) as exc:
         db.rollback()
