@@ -8,7 +8,7 @@ from backend.app.core.database import Base
 from backend.app.models import models
 
 config = context.config
-database_url = os.getenv("SMARTLAB_DATABASE_URL") or config.get_main_option("sqlalchemy.url")
+database_url = config.attributes.get("database_url") or os.getenv("SMARTLAB_DATABASE_URL") or config.get_main_option("sqlalchemy.url")
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 if config.config_file_name:
     fileConfig(config.config_file_name)

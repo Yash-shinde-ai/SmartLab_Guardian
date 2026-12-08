@@ -29,8 +29,9 @@ class MockClient:
     def __init__(self):
         self.events = []
     
-    def post(self, path, json):
-        self.events.append(json)
+    def send_shutdown_event(self, payload):
+        self.events.append(payload)
+        return True
 
 
 def test_shutdown_state_machine_simulated():

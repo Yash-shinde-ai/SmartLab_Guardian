@@ -44,6 +44,7 @@ class WorkstationContext:
     override: str | None = None
     policy_id: str | None = None
     policy_version: int | None = None
+    online: bool = True
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -66,6 +67,8 @@ class DecisionEngine:
 
     def evaluate(self, context: WorkstationContext) -> DecisionResult:
         reasons: list[str] = []
+        if not context.online:
+            return self._result(context, WorkstationState.OFFLINE, Decision.KEEP_ON, ("CONTROL_UNAVAILABLE",))
         if context.override == "KEEP_ON":
             return self._result(context, WorkstationState.ACTIVE, Decision.KEEP_ON, ("ADMIN_OVERRIDE",))
         if not context.policy_known:
@@ -91,8 +94,7 @@ class DecisionEngine:
             return self._result(context, WorkstationState.UNKNOWN, Decision.KEEP_ON, ("SCHEDULE_UNKNOWN",))
         if context.schedule in {ScheduleState.NO_SCHEDULE, ScheduleState.POST_SCHEDULE}:
             low_cpu = context.cpu_percent is not None and context.cpu_percent < self.low_resource_percent
-            low_disk = context.disk_percent is None or context.disk_percent < self.low_resource_percent
-            if low_cpu and low_disk:
+            if low_cpu:
                 reasons.extend(("ABSENT", "LONG_IDLE", "LOW_RESOURCE", context.schedule.value))
                 return self._result(context, WorkstationState.LIKELY_UNUSED, Decision.SHUTDOWN_CANDIDATE, tuple(reasons))
         return self._result(context, WorkstationState.UNKNOWN, Decision.KEEP_ON, ("INSUFFICIENT_EVIDENCE",))

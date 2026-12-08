@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 from urllib.parse import urlparse
@@ -29,6 +29,14 @@ class AgentConfig:
     voice_enabled: bool = False
     voice_repeat_interval: int = 15
     shutdown_execution_enabled: bool = False
+    enforcement_enabled: bool = False
+    session_monitor_enabled: bool = True
+    vision_enabled: bool = False
+    vision_interval: float = 5.0
+    vision_detector: str = ""
+    vision_camera_index: int = 0
+    ca_bundle: str = ""
+    agent_token: str = field(default="", repr=False)
 
     @classmethod
     def from_environment(cls, env_file: str | Path | None = None) -> "AgentConfig":
@@ -62,6 +70,14 @@ class AgentConfig:
             voice_enabled=read_bool("SMARTLAB_VOICE_ENABLED", False),
             voice_repeat_interval=max(1, int(os.getenv("SMARTLAB_VOICE_REPEAT_INTERVAL", "15"))),
             shutdown_execution_enabled=read_bool("SMARTLAB_SHUTDOWN_EXECUTION_ENABLED", False),
+            enforcement_enabled=read_bool("SMARTLAB_ENFORCEMENT_ENABLED", False),
+            session_monitor_enabled=read_bool("SMARTLAB_SESSION_MONITOR_ENABLED", True),
+            vision_enabled=read_bool("SMARTLAB_VISION_ENABLED", False),
+            vision_interval=max(1.0, float(os.getenv("SMARTLAB_VISION_INTERVAL", "5"))),
+            vision_detector=os.getenv("SMARTLAB_VISION_DETECTOR", "").strip(),
+            vision_camera_index=max(0, int(os.getenv("SMARTLAB_VISION_CAMERA_INDEX", "0"))),
+            ca_bundle=os.getenv("SMARTLAB_CA_BUNDLE", "").strip(),
+            agent_token=os.getenv("SMARTLAB_AGENT_TOKEN", "").strip(),
         )
         config.validate()
         return config
@@ -73,8 +89,12 @@ class AgentConfig:
         parsed = urlparse(self.backend_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("backend_url must be an http or https URL")
+        if self.agent_token and parsed.scheme != "https" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("workstation credentials require HTTPS outside loopback")
         if self.telemetry_interval <= 0 or self.buffer_max_events <= 0 or self.mode_selection_timeout <= 0:
             raise ValueError("intervals, timeout, and buffer maximum must be positive")
+        if self.ca_bundle and not Path(self.ca_bundle).is_file():
+            raise ValueError("SMARTLAB_CA_BUNDLE must point to a certificate file")
         if not self.buffer_path.name:
             raise ValueError("buffer_path must name a file")
         if self.file_monitor_enabled and not self.file_monitor_paths:

@@ -1,4 +1,4 @@
-"""IPC server — runs inside the Windows Service (Process A).
+r"""IPC server — runs inside the Windows Service (Process A).
 
 Transport preference:
   1. Windows Named Pipe r"\\.\pipe\SmartLabGuardian" with a DACL that allows
@@ -11,7 +11,7 @@ The server runs in a daemon thread.  Each accepted connection is handled in
 its own thread so a slow UI does not block the monitoring loop.
 
 Security rules enforced here:
-  • Only the 8 whitelisted IPCCommand values are accepted.
+  • Only whitelisted IPCCommand values are accepted.
   • SUBMIT_ADMIN_LOGIN requires a previously issued event_id from this server.
   • No client-supplied trust claims (is_admin, role, mode) are honoured.
   • Rate-limit: max 5 SUBMIT_ADMIN_LOGIN per 60 s per connection.
@@ -49,13 +49,19 @@ _LOGIN_RATE_WINDOW = 60.0
 _LOGIN_RATE_MAX = 5
 
 try:
+    import win32api
     import win32pipe      # type: ignore[import]
     import win32file      # type: ignore[import]
     import win32security  # type: ignore[import]
     import ntsecuritycon  # type: ignore[import]
+    PIPE_CLIENT_ACCESS = (
+        ntsecuritycon.FILE_READ_DATA | ntsecuritycon.FILE_WRITE_DATA
+        | ntsecuritycon.FILE_WRITE_ATTRIBUTES | ntsecuritycon.SYNCHRONIZE
+    )
     _HAS_WIN32 = True
 except ImportError:
     _HAS_WIN32 = False
+    PIPE_CLIENT_ACCESS = 0
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +126,13 @@ class IPCServer:
     def stop(self) -> None:
         self._stop_event.set()
         # Unblock the accept loop with a dummy connection
-        if not _HAS_WIN32:
+        if _HAS_WIN32:
+            try:
+                handle = win32file.CreateFile(PIPE_NAME, PIPE_CLIENT_ACCESS, 0, None, win32file.OPEN_EXISTING, 0, None)
+                handle.Close()
+            except OSError:
+                pass
+        else:
             try:
                 port = _read_socket_port()
                 if port:
@@ -165,7 +177,7 @@ class IPCServer:
 
     def _handle_pipe_connection(self, handle: Any, conn_id: int) -> None:
         try:
-            data, _ = win32file.ReadFile(handle, 64 * 1024)
+            _, data = win32file.ReadFile(handle, 64 * 1024)
             response = self._process(data.decode("utf-8", errors="replace"), conn_id)
             win32file.WriteFile(handle, (json.dumps(response) + "\n").encode())
         except Exception as exc:
@@ -259,6 +271,8 @@ class IPCServer:
 
         try:
             data = handler(request)
+            if data.get("ok") is False:
+                return data
             return ok_response(data)
         except Exception as exc:
             logger.exception("IPC handler error for %s", cmd)
@@ -288,18 +302,19 @@ def _build_pipe_dacl() -> Any:
     denying NETWORK SID so the pipe is only reachable locally."""
     if not _HAS_WIN32:
         return None
-    sd = win32security.CreateSecurityDescriptor()
+    sd = win32security.SECURITY_DESCRIPTOR()
     dacl = win32security.ACL()
-    # BUILTIN\Users — interactive sessions
-    users_sid = win32security.CreateWellKnownSid(ntsecuritycon.WinBuiltinUsersSid, None)
-    dacl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, users_sid)
-    # NT AUTHORITY\SYSTEM — service account
-    system_sid = win32security.CreateWellKnownSid(ntsecuritycon.WinLocalSystemSid, None)
-    dacl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, system_sid)
-    # NETWORK — deny remote access
-    network_sid = win32security.CreateWellKnownSid(ntsecuritycon.WinNetworkSid, None)
+    network_sid = win32security.CreateWellKnownSid(win32security.WinNetworkSid, None)
     dacl.AddAccessDeniedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, network_sid)
-    win32security.SetSecurityDescriptorDacl(sd, True, dacl, False)
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), ntsecuritycon.TOKEN_QUERY)
+    try:
+        owner_sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
+    finally:
+        token.Close()
+    dacl.AddAccessAllowedAce(win32security.ACL_REVISION, ntsecuritycon.FILE_ALL_ACCESS, owner_sid)
+    interactive_sid = win32security.CreateWellKnownSid(win32security.WinInteractiveSid, None)
+    dacl.AddAccessAllowedAce(win32security.ACL_REVISION, PIPE_CLIENT_ACCESS, interactive_sid)
+    sd.SetSecurityDescriptorDacl(True, dacl, False)
     return sd
 
 

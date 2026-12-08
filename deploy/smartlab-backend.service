@@ -1,0 +1,22 @@
+# systemd unit for Linux servers (task 34). Install:
+#   sudo cp deploy/smartlab-backend.service /etc/systemd/system/ && sudo systemctl enable --now smartlab-backend
+[Unit]
+Description=SmartLab Guardian API and dashboard
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=smartlab
+WorkingDirectory=/opt/smartlab-guardian
+EnvironmentFile=/opt/smartlab-guardian/deploy/backend.env
+ExecStartPre=/opt/smartlab-guardian/.venv/bin/python -m alembic upgrade head
+ExecStart=/opt/smartlab-guardian/.venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --proxy-headers
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/smartlab-guardian
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

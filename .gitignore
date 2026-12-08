@@ -16,3 +16,9 @@ backend/data/
 *.sqlite
 *.sqlite3
 *.db
+
+# Deployment secrets and runtime data
+deploy/*.env
+backups/
+logs/
+*.sgbak

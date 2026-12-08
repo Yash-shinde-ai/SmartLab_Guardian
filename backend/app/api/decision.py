@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
-from ..models.models import AdminLabAssignment, DecisionEvent, Device, Lab, LabSchedule, MonitoringPolicy, WorkstationOverride
+from ..models.models import AdminLabAssignment, DecisionEvent, Device, Lab, LabSchedule, MonitoringPolicy, RosterEntry, WorkstationOverride
 from ..schemas.decision import DecisionCreate, OverrideCreate, OverrideResponse, PolicyCreate, ScheduleCreate, ScheduleResponse
+from ..core.agent_auth import check_agent_token
 from .auth import get_db, require_lab_access, require_roles, require_session
 
 router = APIRouter(prefix="/api/v1")
@@ -67,6 +68,8 @@ def delete_schedule(schedule_id: str, db: Session = Depends(get_db), _session=De
     if schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found")
     _authorize_resource(db, _session, schedule.lab_id, "SCHEDULE", schedule_id)
+    # SQLite does not enforce ON DELETE CASCADE, so remove the class roster explicitly.
+    db.query(RosterEntry).filter(RosterEntry.schedule_id == schedule_id).delete(synchronize_session=False)
     db.delete(schedule)
     db.commit()
     return {"status": "deleted"}
@@ -87,8 +90,10 @@ def create_policy(payload: PolicyCreate, db: Session = Depends(get_db), session=
         version=(latest.version + 1) if latest else 1,
         created_by=session.admin_id,
         protected_workloads=",".join(sorted(set(payload.protected_workloads))),
+        restricted_applications=",".join(payload.restricted_applications),
+        restricted_domains=",".join(payload.restricted_domains),
         lab_id=lab_id,
-        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "lab_id"}},
+        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "restricted_applications", "restricted_domains", "lab_id"}},
     )
     db.add(policy)
     db.commit()
@@ -112,8 +117,10 @@ def revise_policy(policy_id: str, payload: PolicyCreate, db: Session = Depends(g
         version=(latest.version + 1) if latest else previous.version + 1,
         created_by=session.admin_id,
         protected_workloads=",".join(sorted(set(payload.protected_workloads))),
+        restricted_applications=",".join(payload.restricted_applications),
+        restricted_domains=",".join(payload.restricted_domains),
         lab_id=previous.lab_id,
-        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "lab_id"}},
+        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "restricted_applications", "restricted_domains", "lab_id"}},
     )
     db.add(policy)
     db.commit()
@@ -150,7 +157,10 @@ def list_overrides(device_id: str, db: Session = Depends(get_db), _session=Depen
     overrides = db.query(WorkstationOverride).filter_by(device_id=device_id).all()
     now = datetime.now(timezone.utc)
     for override in overrides:
-        if override.status == "ACTIVE" and override.expires_at <= now:
+        expires_at = override.expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if override.status == "ACTIVE" and expires_at <= now:
             override.status = "EXPIRED"
     db.commit()
     return overrides
@@ -169,7 +179,8 @@ def cancel_override(override_id: str, db: Session = Depends(get_db), _session=De
 
 
 @router.post("/decisions", status_code=202)
-def record_decision(payload: DecisionCreate, db: Session = Depends(get_db)):
+def record_decision(payload: DecisionCreate, db: Session = Depends(get_db), x_smartlab_agent_token: str | None = Header(default=None)):
+    check_agent_token(payload.device_id, x_smartlab_agent_token, db)
     _device(db, payload.device_id)
     if db.get(DecisionEvent, payload.event_id) is not None:
         return {"status": "already_accepted"}
@@ -180,7 +191,8 @@ def record_decision(payload: DecisionCreate, db: Session = Depends(get_db)):
 
 @router.get("/devices/{device_id}/state")
 def current_state(device_id: str, db: Session = Depends(get_db), _session=Depends(require_session)):
-    _device(db, device_id)
+    device = _device(db, device_id)
+    _authorize_resource(db, _session, _device_lab(device), "DEVICE", device_id)
     event = db.query(DecisionEvent).filter_by(device_id=device_id).order_by(DecisionEvent.recorded_at.desc()).first()
     if event is None:
         return {"state": "UNKNOWN", "decision": "KEEP_ON"}
@@ -189,5 +201,6 @@ def current_state(device_id: str, db: Session = Depends(get_db), _session=Depend
 
 @router.get("/devices/{device_id}/decisions")
 def list_decisions(device_id: str, db: Session = Depends(get_db), _session=Depends(require_session)):
-    _device(db, device_id)
-    return db.query(DecisionEvent).filter_by(device_id=device_id).order_by(DecisionEvent.recorded_at.desc()).all()
+    device = _device(db, device_id)
+    _authorize_resource(db, _session, _device_lab(device), "DEVICE", device_id)
+    return db.query(DecisionEvent).filter_by(device_id=device_id).order_by(DecisionEvent.recorded_at.desc()).limit(100).all()

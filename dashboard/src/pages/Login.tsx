@@ -1,231 +1,82 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import {
-  Activity,
-  ArrowRight,
-  BarChart3,
-  Eye,
-  EyeOff,
-  Gauge,
-  Leaf,
-  LockKeyhole,
-  Loader2,
-  Monitor,
-  ShieldCheck,
-  Sparkles,
-} from 'lucide-react';
-import { ApiClient } from '../services/api';
+import { useState } from 'react';
+import type { FormEvent } from 'react';
+import { BellRing, Eye, EyeOff, LockKeyhole, Monitor, ShieldCheck, Sparkles } from 'lucide-react';
+import { Navigate, useNavigate } from 'react-router-dom';
+import { ApiClient, ApiError } from '../services/api';
+import { useToken } from '../services/session';
+
+const features = [
+  { icon: Monitor, title: 'Live workstation telemetry', text: 'CPU, memory, disk and check-ins streamed every few seconds.' },
+  { icon: BellRing, title: 'Security alerts', text: 'Second-user sign-ins, restricted apps and blocked websites.' },
+  { icon: Sparkles, title: 'Lab Copilot', text: 'Ask about your labs and act with one confirmed click.' },
+];
 
 export default function Login() {
+  const token = useToken();
+  const navigate = useNavigate();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const navigate = useNavigate();
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  if (token) return <Navigate to="/dashboard" replace />;
+
+  async function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
     setError('');
     setLoading(true);
-
     try {
-      await ApiClient.login({ username, password });
-      navigate('/dashboard');
-    } catch (err: any) {
-      const msg = err.message || '';
-      if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('404')) {
-        setError('Unable to reach authentication service.');
-      } else {
-        setError(msg || 'Authentication failed. Please verify your credentials.');
-      }
+      await ApiClient.login({ username: username.trim(), password });
+      navigate('/dashboard', { replace: true });
+    } catch (cause) {
+      setError(cause instanceof ApiError ? cause.message : 'Unable to reach the authentication service.');
     } finally {
       setLoading(false);
     }
-  };
-
-  const featureTiles = [
-    { icon: <Monitor size={20} />, title: 'Real-time Monitoring', text: 'Track workstation activity, performance and availability.', tone: 'cyan' },
-    { icon: <Leaf size={20} />, title: 'Energy Optimization', text: 'Reduce unnecessary power consumption and operational costs.', tone: 'green' },
-    { icon: <ShieldCheck size={20} />, title: 'Privacy First', text: 'Your data and systems remain secure and private.', tone: 'purple' },
-    { icon: <BarChart3 size={20} />, title: 'Intelligent Analytics', text: 'AI-powered insights for smarter lab management.', tone: 'blue' },
-  ];
+  }
 
   return (
-    <div className="auth-shell">
-      <div className="auth-layout">
-        <aside className="auth-visual-panel">
-          <div className="lab-visual-grid" aria-hidden="true" />
-
-          <div className="brand-header">
-            <div className="brand-mark">
-              <ShieldCheck size={18} />
-            </div>
-            <div className="brand-copy">
-              <span className="brand-smart">SmartLab</span>
-              <span className="brand-guardian">Guardian</span>
-            </div>
-          </div>
-
-          <div className="auth-eyebrow">Privacy-Preserving AI • IoT Laboratory Management</div>
-
-          <div className="hero-copy">
-            <h1>
-              Smarter Labs. <span>Safer Tomorrow.</span>
-            </h1>
-            <p>
-              SmartLab Guardian intelligently monitors laboratory computers using AI and IoT sensors to ensure energy efficiency,
-              privacy, and responsible usage. Our system helps institutions build secure, sustainable and smart laboratory environments.
-            </p>
-          </div>
-
-          <div className="feature-grid">
-            {featureTiles.map((feature) => (
-              <div key={feature.title} className={`feature-tile ${feature.tone}`}>
-                <div className="feature-icon">{feature.icon}</div>
-                <div>
-                  <div className="feature-title">{feature.title}</div>
-                  <div className="feature-text">{feature.text}</div>
-                </div>
+    <div className="sg-login">
+      <aside className="sg-login-art">
+        <div className="sg-brand" style={{ border: 0, padding: 0 }}>
+          <div className="sg-brand-mark"><ShieldCheck size={20} /></div>
+          <div><div className="sg-brand-name">SmartLab Guardian</div><div className="sg-brand-sub">LAB CONTROL</div></div>
+        </div>
+        <div>
+          <h1>Every lab workstation, in one calm view.</h1>
+          <p>Monitor your computer labs in real time, catch misuse the moment it happens, and save energy safely.</p>
+        </div>
+        <div className="sg-login-feats">
+          {features.map(({ icon: Icon, title, text }) => (
+            <div key={title} className="sg-login-feat"><div><Icon size={20} /></div><div><strong>{title}</strong><small>{text}</small></div></div>
+          ))}
+        </div>
+      </aside>
+      <main className="sg-login-panel">
+        <div className="sg-login-card">
+          <div className="sg-brand-mark"><ShieldCheck size={20} /></div>
+          <h2>Sign in</h2>
+          <p className="sg-muted">Use your SmartLab Guardian administrator account.</p>
+          <form onSubmit={signIn}>
+            <label htmlFor="username">Username
+              <input id="username" required autoComplete="username" disabled={loading} value={username} onChange={event => setUsername(event.target.value)} />
+            </label>
+            <label htmlFor="password">Password
+              <div className="sg-password">
+                <input id="password" required type={showPassword ? 'text' : 'password'} autoComplete="current-password" disabled={loading} value={password} onChange={event => setPassword(event.target.value)} />
+                <button type="button" className="sg-btn ghost icon" onClick={() => setShowPassword(value => !value)} aria-label={showPassword ? 'Hide password' : 'Show password'}>
+                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
               </div>
-            ))}
-          </div>
-
-          <div className="mini-dashboard">
-            <div className="mini-card mini-card--wide">
-              <div className="mini-card__label">Laboratory Status</div>
-              <div className="mini-card__title">Computer Lab 1</div>
-              <div className="mini-card__status"><span className="status-bullet" /> Active</div>
-              <div className="mini-card__meta">24 Workstations Online</div>
-            </div>
-            <div className="mini-card mini-card--stack">
-              <div className="mini-card__label">System Health</div>
-              <div className="mini-card__value">99.2%</div>
-              <div className="mini-card__meta">Uptime</div>
-            </div>
-          </div>
-
-          <div className="trust-bar">
-            <div className="trust-item">
-              <div className="trust-icon"><ShieldCheck size={16} /></div>
-              <div>
-                <strong>Secure</strong>
-                <span>End-to-end encryption</span>
-              </div>
-            </div>
-            <div className="trust-item">
-              <div className="trust-icon"><Gauge size={16} /></div>
-              <div>
-                <strong>Reliable</strong>
-                <span>99.9% system uptime</span>
-              </div>
-            </div>
-            <div className="trust-item">
-              <div className="trust-icon"><Sparkles size={16} /></div>
-              <div>
-                <strong>Smart</strong>
-                <span>AI-driven decisions</span>
-              </div>
-            </div>
-          </div>
-        </aside>
-
-        <main className="auth-login-panel">
-          <div className="login-card">
-            <div className="login-brand-row">
-              <div className="login-mark">
-                <ShieldCheck size={22} />
-              </div>
-            </div>
-
-            <div className="login-heading">Welcome Back!</div>
-            <div className="login-subheading">Sign in to your SmartLab Guardian account</div>
-
-            <form onSubmit={handleLogin} className="login-form">
-              <div className="field-block">
-                <label htmlFor="username">Username</label>
-                <div className="input-wrap">
-                  <span className="input-icon"><Activity size={16} /></span>
-                  <input
-                    id="username"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="Enter your username"
-                    autoComplete="username"
-                    disabled={loading}
-                  />
-                </div>
-              </div>
-
-              <div className="field-block">
-                <label htmlFor="password">Password</label>
-                <div className="input-wrap">
-                  <span className="input-icon"><LockKeyhole size={16} /></span>
-                  <input
-                    id="password"
-                    type={showPassword ? 'text' : 'password'}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Enter your password"
-                    autoComplete="current-password"
-                    disabled={loading}
-                  />
-                  <button
-                    type="button"
-                    className="password-toggle"
-                    onClick={() => setShowPassword((value) => !value)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                  >
-                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="form-options">
-                <label className="remember-row">
-                  <input type="checkbox" />
-                  <span>Remember me</span>
-                </label>
-                <button type="button" className="text-button">Forgot Password?</button>
-              </div>
-
-              {error && <div className="login-error">{error}</div>}
-
-              <button type="submit" className="primary-button" disabled={loading || !username || !password}>
-                {loading ? (
-                  <>
-                    <Loader2 size={16} className="spinner" />
-                    Authenticating...
-                  </>
-                ) : (
-                  <>
-                    <LockKeyhole size={16} />
-                    Sign In
-                    <ArrowRight size={16} />
-                  </>
-                )}
-              </button>
-
-              <div className="auth-divider"><span>OR</span></div>
-
-              <button type="button" className="google-button" disabled>
-                <span className="google-icon">G</span>
-                Sign in with Google
-              </button>
-            </form>
-
-            <div className="contact-row">
-              <span>Don&apos;t have an account?</span>
-              <button type="button" className="text-button text-button--inline">Contact Administrator</button>
-            </div>
-
-            <div className="footer-copy">
-              <span>SmartLab Guardian v1.0.0</span>
-              <span>© 2026 All rights reserved.</span>
-            </div>
-          </div>
-        </main>
-      </div>
+            </label>
+            {error && <p role="alert" className="sg-notice error">{error}</p>}
+            <button className="sg-btn primary" disabled={loading || !username.trim() || !password}>
+              <LockKeyhole size={16} /> {loading ? 'Signing in…' : 'Sign in'}
+            </button>
+          </form>
+        </div>
+      </main>
     </div>
   );
 }

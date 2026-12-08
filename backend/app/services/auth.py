@@ -57,10 +57,12 @@ class AuthService:
             return None
         now = datetime.now(timezone.utc)
         expires_at = session.expires_at.replace(tzinfo=timezone.utc) if session.expires_at.tzinfo is None else session.expires_at
-        if session.status != "ACTIVE" or expires_at <= now:
-            if session.status == "ACTIVE":
-                session.status = "EXPIRED"
-                session.ended_at = now
-                db.commit()
+        if session.status != "ACTIVE":
+            return None
+        account = db.get(AdminAccount, session.admin_id)
+        if expires_at <= now or account is None or not account.enabled or account.role != session.role:
+            session.status = "EXPIRED" if expires_at <= now else "REVOKED"
+            session.ended_at = now
+            db.commit()
             return None
         return session

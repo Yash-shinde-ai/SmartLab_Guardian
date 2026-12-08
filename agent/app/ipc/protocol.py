@@ -30,6 +30,17 @@ class IPCCommand(StrEnum):
     SUBMIT_ADMIN_LOGIN  = "SUBMIT_ADMIN_LOGIN"
     LOGOUT_ADMIN        = "LOGOUT_ADMIN"
     GET_ADMIN_SESSION   = "GET_ADMIN_SESSION"
+    GET_SHUTDOWN_WARNING = "GET_SHUTDOWN_WARNING"
+    ACK_SHUTDOWN_WARNING = "ACK_SHUTDOWN_WARNING"
+    CANCEL_SHUTDOWN = "CANCEL_SHUTDOWN"
+    # Student features (no privileges: they only ask for help, read notices and report camera signals)
+    RAISE_HAND = "RAISE_HAND"
+    CANCEL_HAND = "CANCEL_HAND"
+    GET_HAND_STATUS = "GET_HAND_STATUS"
+    GET_NOTIFICATIONS = "GET_NOTIFICATIONS"
+    COMMAND_DONE = "COMMAND_DONE"
+    GET_VISION_CONFIG = "GET_VISION_CONFIG"
+    VISION_REPORT = "VISION_REPORT"
 
 
 # Commands that carry credentials or change privileged state.

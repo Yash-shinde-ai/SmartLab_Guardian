@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from datetime import datetime
 from typing import Optional
 
@@ -13,7 +13,7 @@ class ShutdownStatusResponse(BaseModel):
 
 
 class ShutdownCancelRequest(BaseModel):
-    reason: str
+    reason: str = Field(min_length=1, max_length=100)
 
 
 class ShutdownEventCreate(BaseModel):

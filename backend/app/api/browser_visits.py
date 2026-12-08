@@ -53,7 +53,7 @@ class BrowserVisitCreate(BaseModel):
     url: str = Field(min_length=1, max_length=2048)
 
 
-def scheduled_device(db: Session, device_id: str, token: str, now: datetime) -> tuple[Device, LabSchedule]:
+def browser_device(db: Session, device_id: str, token: str) -> Device:
     try:
         tokens = json.loads(os.getenv("SMARTLAB_BROWSER_TOKENS", "{}"))
         expected = tokens.get(device_id, "")
@@ -66,15 +66,69 @@ def scheduled_device(db: Session, device_id: str, token: str, now: datetime) -> 
         or not hmac.compare_digest(expected, token)
     ):
         raise HTTPException(401, "Invalid browser capture credential.")
-
     device = db.get(Device, device_id)
     if device is None or device.device_id == "WEB_DASHBOARD":
         raise HTTPException(404, "Workstation not registered.")
+    return device
+
+
+def scheduled_device(db: Session, device_id: str, token: str, now: datetime) -> tuple[Device, LabSchedule]:
+    device = browser_device(db, device_id, token)
     lab_id = device.lab_id or device.lab_name
     schedules = db.scalars(active_schedules(now).where(LabSchedule.lab_id == lab_id).limit(2)).all()
     if len(schedules) != 1:
         raise HTTPException(409, "Exactly one active schedule is required for this lab.")
     return device, schedules[0]
+
+
+@router.get("/policy")
+def browser_policy(
+    device_id: str, response: Response,
+    x_smartlab_browser_token: str = Header(default=""), db: Session = Depends(get_db),
+) -> dict:
+    """Restricted websites for this workstation's lab. Applies whether or not a class is scheduled."""
+    from .agent_control import current_policy, device_lab, restrictions
+
+    device = browser_device(db, device_id, x_smartlab_browser_token)
+    policy = current_policy(db, device.lab_id or device.lab_name, datetime.now(timezone.utc))
+    rules = restrictions(policy, device_lab(db, device))
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "restricted_domains": rules["domains"],
+        "enforce": rules["enforce"],
+        "exam_mode": rules["exam_mode"],
+        "policy_version": policy.version if policy else None,
+    }
+
+
+class ViolationCreate(BaseModel):
+    event_id: str = Field(min_length=36, max_length=36)
+    device_id: str = Field(min_length=1, max_length=100)
+    domain: str = Field(min_length=3, max_length=253)
+    blocked: bool = False
+
+
+@router.post("/violations", status_code=202)
+def record_violation(
+    payload: ViolationCreate, x_smartlab_browser_token: str = Header(default=""), db: Session = Depends(get_db),
+) -> dict:
+    from .agent_control import current_policy, device_lab, domain_restricted, record_security_event, restrictions
+
+    device = browser_device(db, payload.device_id, x_smartlab_browser_token)
+    now = datetime.now(timezone.utc)
+    policy = current_policy(db, device.lab_id or device.lab_name, now)
+    domain = payload.domain.casefold().strip(".")
+    rules = restrictions(policy, device_lab(db, device))
+    if not domain_restricted(domain, rules["domains"]):
+        raise HTTPException(409, "The website does not match the current restrictions.")
+    action = "BLOCKED" if payload.blocked else "NONE"
+    status = record_security_event(
+        db, device, event_id=payload.event_id, kind="RESTRICTED_WEBSITE", recorded_at=now,
+        detail=("During exam - " if rules["exam_mode"] else "") + f"Restricted website: {domain}"
+        + (" (blocked)" if payload.blocked else ""),
+        subject=domain, action_taken=action, severity="HIGH" if rules["exam_mode"] else None,
+    )
+    return {"status": status}
 
 
 @router.get("/status", status_code=204)

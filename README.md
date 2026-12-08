@@ -1,13 +1,24 @@
 ﻿# SmartLab Guardian
 
-SmartLab Guardian includes a Windows workstation agent, a FastAPI backend, and a React dashboard. The agent reports workstation telemetry. Smart Lab Intelligence uses Gemini for lab health summaries and shows approved browser pages by scheduled batch.
+SmartLab Guardian manages a real computer lab from one dashboard. A Windows agent on every lab PC reports live
+telemetry and sign-ins. A FastAPI backend applies lab policy. A React dashboard shows every seat in real time and
+lets instructors act on them. There is no demo data: everything on screen comes from enrolled PCs.
+
+## What it does
+
+| Area | Features |
+| --- | --- |
+| Monitoring | Live dashboard (2-second WebSocket updates), lab seat map, workstation table, student activity, Gemini lab summaries |
+| Classroom | **Command Center** (message or lock any seats or a whole lab, with delivery confirmation), **Exam Mode** (blocks shutdown, enforces exam app/site lists, escalates violations), **Raise Hand help queue**, **Smart Attendance** from real Windows sign-ins, **Webcam Vision** (privacy-safe seat presence, model plug-in) |
+| Security | Windows sign-in/out, second-user and lock detection, restricted apps and websites (report or enforce), security event history, alert banner, notifications, audit log |
+| Control | Class timetables, versioned lab policies, safe idle shutdown with warning and countdown (off by default), keep-on overrides |
+| Administration | Role-based access (Super Admin, Lab Admin, Faculty) scoped per lab, per-PC enrollment with hashed credentials, AI Lab Copilot (Ctrl+J), command palette (Ctrl+K) |
+| Operations | Encrypted backups and restore, retention roll-up, rotating logs, webhook alerts, production configuration checks, HTTPS, Docker/systemd/Windows auto-start |
 
 ## Run locally on Windows
 
-Use Python 3.11 or later and Node.js 24. Clone the repository and run these commands in PowerShell from the repository root:
+Use Python 3.11 or later and Node.js 22 or later. From the repository root in PowerShell:
 
-    git clone https://github.com/Yash-shinde-ai/SmartLab_Guardian.git
-    cd SmartLab_Guardian
     py -3 -m venv .venv
     .\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt -r agent/requirements.txt
     npm.cmd --prefix dashboard ci
@@ -15,38 +26,39 @@ Use Python 3.11 or later and Node.js 24. Clone the repository and run these comm
     .\.venv\Scripts\python.exe -m alembic upgrade head
     .\.venv\Scripts\python.exe -m scripts.create_local_admin
 
-The administrator command prompts for a username and password. Run it once per new local database. The default SQLite database is created locally. To use a different database, set SMARTLAB_DATABASE_URL in the backend PowerShell environment before running Alembic and starting the backend.
-
-Start each component in its own PowerShell window from the project root:
-
-**Backend**
+Start each part in its own window:
 
     .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --env-file .env
-
-**Dashboard**
-
     npm.cmd --prefix dashboard run dev -- --host 127.0.0.1 --port 5173 --strictPort
 
-**Workstation agent**
+If port 8000 is taken, run the backend on another port and start the dashboard with
+`$env:SMARTLAB_API_URL = 'http://127.0.0.1:8010'` first.
 
-    $env:SMARTLAB_BACKEND_URL = 'http://127.0.0.1:8000'
-    $env:SMARTLAB_DEVICE_ID = $env:COMPUTERNAME
-    $env:SMARTLAB_PC_NUMBER = $env:COMPUTERNAME
-    $env:SMARTLAB_SHUTDOWN_ENABLED = 'false'
+Open http://127.0.0.1:5173 and sign in. To add a PC, open **Enroll Workstations**, enroll it, and save the shown
+configuration as `agent.env`. Then either install the agent with `scripts\install-agent.ps1` (see
+[deployment](docs/deployment.md)), or try it in the foreground:
+
+    Get-Content agent.env | ForEach-Object { $k, $v = $_ -split '=', 2; Set-Item "env:$k" $v }
     .\.venv\Scripts\python.exe -m agent.app.main --dev
 
-Open [the dashboard](http://127.0.0.1:5173) and sign in with the administrator account you created. The interactive API documentation is available at [localhost port 8000](http://127.0.0.1:8000/docs).
+Shutdown execution and app enforcement stay disabled unless you explicitly switch them on.
+
+## Documentation
+
+- [Deployment (tasks 34-43)](docs/deployment.md): server, HTTPS, agent installer, secrets, backups, monitoring
+- [Operations runbook](docs/runbook.md): daily checks, restore, credential rotation, incidents
+- [Classroom features](docs/classroom.md): Command Center, Exam Mode, Raise Hand, Smart Attendance
+- [Webcam vision](docs/vision.md): privacy model and how to plug in a deep-learning model
+- [Architecture](docs/architecture.md), [security](docs/security.md), [safe shutdown](docs/safe-shutdown.md), [RBAC](docs/admin-rbac.md)
 
 ## Smart Lab Intelligence
 
-Put your own Gemini API key in GEMINI_API_KEY in the local .env file and restart the backend. GEMINI_MODEL can override the default model, gemini-3.1-flash-lite. In the dashboard, open **Smart Lab Intelligence** and select **Generate summary** while workstations are reporting. Gemini receives aggregate CPU, memory, and disk figures from recent samples in the labs the signed-in account can access.
-
-For the optional Chrome extension, approved website settings, and batch attribution, see [scheduled browser activity](docs/scheduling.md#scheduled-browser-activity). The current demo Schedules screen does not persist edits. Browser activity uses schedules saved through the backend API.
+Put a Gemini API key in `GEMINI_API_KEY` in `.env` and restart the backend (`GEMINI_MODEL` overrides the default).
+Gemini receives only aggregate CPU, memory and disk figures for the labs the signed-in account can access. Without a
+key, Lab Copilot still answers with its built-in assistant.
 
 ## Tests
 
     .\.venv\Scripts\python.exe -m pytest backend/tests agent/tests
     npm.cmd --prefix dashboard test
     npm.cmd --prefix dashboard run build
-
-Windows Service tests use the additional dependencies in agent/requirements-windows.txt.

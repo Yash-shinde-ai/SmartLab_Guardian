@@ -21,7 +21,8 @@ class UserActivityMonitor:
                 _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
             info = LastInputInfo(ctypes.sizeof(LastInputInfo), 0)
             if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
-                last = now - (ctypes.windll.kernel32.GetTickCount() - info.dwTime) / 1000
+                elapsed = (ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF
+                last = now - elapsed / 1000
                 return ActivityState(last, last, max(0.0, now - last))
         except (AttributeError, OSError):
             pass

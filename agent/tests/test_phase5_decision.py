@@ -79,6 +79,7 @@ def test_admin_override_has_priority():
 def test_agent_core_owns_provider_and_state_engine():
     config = AgentConfig("PC-01", "PC-01", "PC", "LAB", "http://localhost", 5, 15, 100, "INFO", Path("events"))
     core = AgentCore(config)
-    assert core.presence_provider.read_presence().provider_name == "SIMULATED"
+    # Without a real sensor, presence is UNKNOWN so it can never authorize a shutdown.
+    assert core.presence_provider.read_presence().state is PresenceState.UNKNOWN
     assert core.evaluate_workstation(context()).decision is Decision.KEEP_ON
     core.client.close()

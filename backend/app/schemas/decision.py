@@ -1,6 +1,6 @@
 from datetime import date, datetime, time, timezone
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -38,8 +38,42 @@ class PolicyCreate(BaseModel):
     allowed_shutdown_start: time | None = None
     allowed_shutdown_end: time | None = None
     protected_workloads: list[str] = []
+    restricted_applications: list[str] = Field(default_factory=list, max_length=100)
+    restricted_domains: list[str] = Field(default_factory=list, max_length=200)
+    enforce_restrictions: bool = False
     presence_required: bool = True
     enabled: bool = True
+
+    @field_validator("restricted_applications", mode="after")
+    @classmethod
+    def normalize_applications(cls, value: list[str]) -> list[str]:
+        names = {item.strip().casefold() for item in value if item and item.strip()}
+        for name in names:
+            if len(name) > 100 or "/" in name or "\\" in name:
+                raise ValueError("Restricted applications must be process names such as game.exe")
+        return sorted(names)
+
+    @field_validator("restricted_domains", mode="after")
+    @classmethod
+    def normalize_domains(cls, value: list[str]) -> list[str]:
+        domains = set()
+        for item in value:
+            domain = (item or "").strip().casefold().removeprefix("https://").removeprefix("http://").split("/")[0]
+            domain = domain.removeprefix("*.").removeprefix("www.")
+            if not domain:
+                continue
+            if len(domain) > 253 or "." not in domain or any(c.isspace() for c in domain):
+                raise ValueError(f"Invalid restricted domain: {item}")
+            domains.add(domain)
+        return sorted(domains)
+
+    @model_validator(mode="after")
+    def window_has_two_ends(self):
+        if (self.allowed_shutdown_start is None) != (self.allowed_shutdown_end is None):
+            raise ValueError("A shutdown window needs both a start and an end time")
+        if self.effective_until is not None and self.effective_until <= self.effective_from:
+            raise ValueError("A policy must end after it starts")
+        return self
 
     @field_validator("effective_from", "effective_until", mode="before")
     @classmethod

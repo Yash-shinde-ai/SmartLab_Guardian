@@ -39,5 +39,16 @@ class BasePresenceProvider:
         )
 
 
+class UnavailablePresenceProvider(BasePresenceProvider):
+    def get_state(self) -> PresenceState:
+        return PresenceState.UNKNOWN
+
+    def get_confidence(self) -> float | None:
+        return None
+
+    def get_timestamp(self) -> datetime:
+        return now_utc()
+
+
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)

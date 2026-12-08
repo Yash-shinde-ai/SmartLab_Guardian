@@ -1,15 +1,16 @@
-from datetime import datetime, timezone
+﻿from datetime import datetime, timezone
 import logging
 import threading
-import uuid
-from typing import Callable, Optional
+from time import monotonic
+from typing import Callable
+from uuid import uuid4
 
 from .config import AgentConfig
-from .shutdown_provider import ShutdownProvider, MockShutdownProvider, WindowsShutdownProvider
-from .decision import DecisionResult
+from .decision import Decision, DecisionResult
+from .shutdown_provider import MockShutdownProvider, ShutdownProvider, WindowsShutdownProvider
 
 
-logger = logging.getLogger("shutdown_controller")
+logger = logging.getLogger(__name__)
 
 
 class ShutdownState:
@@ -24,138 +25,115 @@ class ShutdownState:
 
 
 class ShutdownController:
-    def __init__(self, config: AgentConfig, client=None, provider: Optional[ShutdownProvider] = None):
+    def __init__(
+        self, config: AgentConfig, client=None, provider: ShutdownProvider | None = None, *,
+        device_session_id: str | None = None, clock: Callable[[], float] = monotonic,
+    ) -> None:
         self.config = config
         self.client = client
-        self.state = ShutdownState.NOT_ELIGIBLE
-        self.event_id: Optional[str] = None
-        self.candidate_at: Optional[datetime] = None
-        self.warning_started_at: Optional[datetime] = None
-        self.countdown_started_at: Optional[datetime] = None
-        self.cancelled_at: Optional[datetime] = None
-        self.executed_at: Optional[datetime] = None
-        self.completed_at: Optional[datetime] = None
-        self.reason: str = ""
-        self.policy_id: Optional[str] = None
-        self.policy_version: Optional[int] = None
-        
-        if provider:
-            self.provider = provider
-        else:
-            self.provider = WindowsShutdownProvider() if config.shutdown_execution_enabled else MockShutdownProvider()
-            
+        self.device_session_id = device_session_id
+        self.provider = provider or (WindowsShutdownProvider() if config.shutdown_execution_enabled else MockShutdownProvider())
+        self._clock = clock
         self._lock = threading.RLock()
-        self._voice_thread = None
+        self._reset()
 
-    def _post_event(self) -> None:
-        if not self.client or not self.event_id:
-            return
-        
-        event = {
-            "event_id": self.event_id,
-            "device_id": self.config.device_id,
-            "candidate_at": self.candidate_at.isoformat() if self.candidate_at else None,
-            "warning_started_at": self.warning_started_at.isoformat() if self.warning_started_at else None,
-            "countdown_started_at": self.countdown_started_at.isoformat() if self.countdown_started_at else None,
-            "cancelled_at": self.cancelled_at.isoformat() if self.cancelled_at else None,
-            "executed_at": self.executed_at.isoformat() if self.executed_at else None,
-            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
-            "status": self.state,
-            "reason": self.reason,
-            "policy_id": self.policy_id,
-            "policy_version": self.policy_version,
-            "cancellation_reason": getattr(self, "cancellation_reason", None)
-        }
-        
-        try:
-            self.client.post("/api/v1/shutdown-events", json=event)
-        except Exception as e:
-            logger.error(f"Failed to post shutdown event: {e}")
+    def _reset(self) -> None:
+        self.state = ShutdownState.NOT_ELIGIBLE
+        self.event_id: str | None = None
+        self.candidate_at: datetime | None = None
+        self._deadline = 0.0
+        self._warning_visible = False
+        self.reason = ""
+        self.policy_id: str | None = None
+        self.policy_version: int | None = None
 
-    def _say_voice(self, message: str):
-        if not self.config.voice_enabled:
-            return
-        # Fire-and-forget voice message using powershell
-        import subprocess
-        def speak():
-            try:
-                cmd = f"Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{message}')"
-                subprocess.run(["powershell", "-Command", cmd], creationflags=subprocess.CREATE_NO_WINDOW)
-            except Exception as e:
-                logger.error(f"Voice playback failed: {e}")
-                
-        threading.Thread(target=speak, daemon=True).start()
+    def _report(self, state: str, cancellation_reason: str | None = None) -> bool:
+        if self.client is None or self.event_id is None or self.candidate_at is None:
+            return False
+        return self.client.send_shutdown_event({
+            "event_id": self.event_id, "device_id": self.config.device_id,
+            "device_session_id": self.device_session_id, "candidate_at": self.candidate_at.isoformat(),
+            "status": state, "reason": self.reason, "policy_id": self.policy_id,
+            "policy_version": self.policy_version, "cancellation_reason": cancellation_reason,
+        })
 
-    def update(self, decision: DecisionResult) -> None:
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "status": self.state,
+                "event_id": self.event_id,
+                "remaining_seconds": max(0, int(self._deadline - self._clock() + 0.999)),
+                "simulated": not self.config.shutdown_execution_enabled,
+            }
+
+    def warning_visible(self, event_id: str) -> None:
+        with self._lock:
+            if self.state == ShutdownState.COUNTDOWN and self.event_id == event_id:
+                self._warning_visible = True
+
+    def update(
+        self, decision: DecisionResult, *, warning_seconds: int | None = None,
+        final_check: Callable[[], bool] | None = None,
+    ) -> None:
         with self._lock:
             if not self.config.shutdown_enabled:
                 return
-
-            if self.state in (ShutdownState.EXECUTING, ShutdownState.COMPLETED, ShutdownState.FAILED):
+            eligible = decision.decision == Decision.SHUTDOWN_CANDIDATE
+            if self.state in {ShutdownState.COMPLETED, ShutdownState.FAILED}:
+                if not eligible:
+                    self._reset()
                 return
-
-            is_eligible = (decision.decision == "SHUTDOWN_CANDIDATE")
-            
-            if not is_eligible:
-                if self.state in (ShutdownState.CANDIDATE, ShutdownState.WARNING, ShutdownState.COUNTDOWN):
-                    self.cancel(reason="SAFETY_CHECK_FAILED" if decision.decision == "KEEP_ON" else "CONDITIONS_CHANGED")
+            if not eligible:
+                self.cancel("SAFETY_CHECK_FAILED")
                 return
-
             if self.state == ShutdownState.NOT_ELIGIBLE:
-                self.state = ShutdownState.CANDIDATE
-                self.event_id = str(uuid.uuid4())
+                self.event_id = str(uuid4())
                 self.candidate_at = datetime.now(timezone.utc)
-                self.reason = ",".join(decision.reasons) if decision.reasons else "UNKNOWN"
-                self.policy_id = decision.policy_id
-                self.policy_version = decision.policy_version
-                self._post_event()
-                
-            elif self.state == ShutdownState.CANDIDATE:
-                self.state = ShutdownState.WARNING
-                self.warning_started_at = datetime.now(timezone.utc)
-                self.state = ShutdownState.COUNTDOWN
-                self.countdown_started_at = datetime.now(timezone.utc)
-                self._say_voice(f"This computer appears to be inactive. It will shut down in {self.config.shutdown_warning_seconds} seconds. Please interact with the computer to cancel shutdown.")
-                self._post_event()
-                
-            elif self.state == ShutdownState.COUNTDOWN:
-                elapsed = (datetime.now(timezone.utc) - self.countdown_started_at).total_seconds()
-                remaining = int(self.config.shutdown_warning_seconds - elapsed)
-                
-                if remaining <= 0:
-                    # Final recheck happens naturally since we just evaluated `decision`
-                    self.state = ShutdownState.EXECUTING
-                    self.executed_at = datetime.now(timezone.utc)
-                    self._post_event()
-                    success = self.provider.request_shutdown()
-                    if success:
-                        self.state = ShutdownState.COMPLETED
-                        self.completed_at = datetime.now(timezone.utc)
-                    else:
-                        self.state = ShutdownState.FAILED
-                    self._post_event()
+                self.reason = ",".join(decision.reasons) or "UNKNOWN"
+                self.policy_id, self.policy_version = decision.policy_id, decision.policy_version
+                if self._report(ShutdownState.CANDIDATE):
+                    self.state = ShutdownState.CANDIDATE
                 else:
-                    # Optional voice reminders
-                    if remaining in [30, 10, 5, 4, 3, 2, 1]:
-                        if self.config.voice_enabled:
-                            self._say_voice(f"{remaining}")
-                            
+                    self._reset()
+                return
+            if (decision.policy_id, decision.policy_version) != (self.policy_id, self.policy_version):
+                self.cancel("POLICY_CHANGED")
+                return
+            if self.state == ShutdownState.CANDIDATE:
+                if not self._report(ShutdownState.COUNTDOWN):
+                    self.cancel("BACKEND_CONFIRMATION_FAILED")
+                    return
+                duration = max(self.config.shutdown_warning_seconds, warning_seconds or 0)
+                self._deadline = self._clock() + duration
+                self.state = ShutdownState.COUNTDOWN
+                return
+            if self.state != ShutdownState.COUNTDOWN or self._clock() < self._deadline:
+                return
+            if self.config.shutdown_execution_enabled and (not self._warning_visible or final_check is None):
+                self.cancel("VISIBLE_WARNING_REQUIRED")
+                return
+            if final_check is not None and not final_check():
+                self.cancel("FINAL_SAFETY_CHECK_FAILED")
+                return
+            if not self._report(ShutdownState.EXECUTING):
+                self.cancel("BACKEND_CONFIRMATION_FAILED")
+                return
+            self.state = ShutdownState.EXECUTING
+            success = False
+            if final_check is None or final_check():
+                try:
+                    success = self.provider.request_shutdown()
+                except Exception:
+                    logger.exception("Shutdown provider failed")
+            self.state = ShutdownState.COMPLETED if success else ShutdownState.FAILED
+            self._report(self.state)
 
-    def cancel(self, reason: str = "SYSTEM_ERROR"):
+    def cancel(self, reason: str = "SYSTEM_ERROR", event_id: str | None = None) -> bool:
         with self._lock:
-            if self.state in (ShutdownState.CANDIDATE, ShutdownState.WARNING, ShutdownState.COUNTDOWN):
-                self.state = ShutdownState.CANCELLED
-                self.cancelled_at = datetime.now(timezone.utc)
-                self.cancellation_reason = reason
-                self._post_event()
-                
-                # Reset state so it can be re-evaluated freshly next time
-                self.state = ShutdownState.NOT_ELIGIBLE
-                self.event_id = None
-                self.candidate_at = None
-                self.warning_started_at = None
-                self.countdown_started_at = None
-                self.cancelled_at = None
-                self.executed_at = None
-                self.completed_at = None
-                self.cancellation_reason = None
+            if event_id is not None and event_id != self.event_id:
+                return False
+            if self.state not in {ShutdownState.CANDIDATE, ShutdownState.WARNING, ShutdownState.COUNTDOWN}:
+                return False
+            self._report(ShutdownState.CANCELLED, reason)
+            self._reset()
+            return True

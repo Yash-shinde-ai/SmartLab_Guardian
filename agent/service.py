@@ -26,6 +26,17 @@ except ImportError:  # Allows tests and development mode on non-Windows hosts.
     win32serviceutil = None  # type: ignore[assignment]
 
 from .app.core.agent_core import AgentCore
+import os
+from pathlib import Path
+
+# Written by scripts/install-agent.ps1; readable only by SYSTEM and Administrators because it holds the credential.
+DEFAULT_CONFIG = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "SmartLabGuardian" / "agent.env"
+
+
+def service_config_file() -> Path | None:
+    path = Path(os.environ.get("SMARTLAB_AGENT_CONFIG", DEFAULT_CONFIG))
+    return path if path.is_file() else None
+
 from .app.core.config import AgentConfig
 
 
@@ -43,7 +54,7 @@ if win32serviceutil:
             self.stop_handle = win32event.CreateEvent(None, 0, 0, None)
             # AgentCore is always headless when used as a service.
             # The interactive UI runs as a separate process in the user session.
-            self.core = AgentCore(AgentConfig.from_environment())
+            self.core = AgentCore(AgentConfig.from_environment(service_config_file()), interactive_session=False)
 
         def SvcStop(self) -> None:
             self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
@@ -52,6 +63,11 @@ if win32serviceutil:
 
         def SvcDoRun(self) -> None:
             self.core.run()
+else:
+    class SmartLabGuardianService:  # type: ignore[no-redef]
+        """Placeholder so command mapping can be inspected without pywin32."""
+
+        _svc_name_ = "SmartLabGuardian"
 
 
 SERVICE_COMMANDS = ("install", "uninstall", "start", "stop", "status")

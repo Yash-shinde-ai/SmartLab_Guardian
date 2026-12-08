@@ -2,17 +2,20 @@ from datetime import datetime, timezone
 import secrets
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..core.agent_auth import check_agent_token
 from ..core.database import SessionLocal
 from ..models.models import AdminAccessEvent, AdminAccount, AdminLabAssignment, AdminSession, AuthorizationAuditEvent, Device
-from ..schemas.auth import AdminAccessAttemptCreate, AdminLoginCreate
+from ..schemas.auth import AdminAccessAttemptCreate, AdminLoginCreate, BrowserLoginCreate
 from ..services.auth import AuthService
 
 router = APIRouter(prefix="/api/v1")
 auth_service = AuthService()
 failures: dict[str, list[float]] = {}
+BROWSER_DEVICE_ID = "WEB_DASHBOARD"
 
 
 def get_db():
@@ -70,7 +73,11 @@ def device_or_404(db: Session, device_id: str) -> Device:
 
 
 @router.post("/admin/access-attempt")
-def create_access_attempt(payload: AdminAccessAttemptCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+def create_access_attempt(
+    payload: AdminAccessAttemptCreate, db: Session = Depends(get_db),
+    x_smartlab_agent_token: str | None = Header(default=None),
+) -> dict[str, str]:
+    check_agent_token(payload.device_id, x_smartlab_agent_token, db)
     device = device_or_404(db, payload.device_id)
     if db.get(AdminAccessEvent, payload.event_id) is not None:
         return {"status": "PENDING"}
@@ -80,18 +87,21 @@ def create_access_attempt(payload: AdminAccessAttemptCreate, db: Session = Depen
 
 
 @router.post("/admin/access-attempt/{event_id}/cancel")
-def cancel_access_attempt(event_id: str, db: Session = Depends(get_db)) -> dict[str, str]:
+def cancel_access_attempt(
+    event_id: str, db: Session = Depends(get_db), x_smartlab_agent_token: str | None = Header(default=None),
+) -> dict[str, str]:
     event = db.get(AdminAccessEvent, event_id)
     if event is None:
         raise HTTPException(status_code=404, detail="Access event not found")
+    check_agent_token(event.device_id, x_smartlab_agent_token, db)
+    if event.status != "PENDING":
+        raise HTTPException(status_code=409, detail="Access attempt is no longer pending")
     event.status = "CANCELLED"
     db.commit()
     return {"status": "CANCELLED"}
 
 
-@router.post("/auth/admin/login")
-def admin_login(payload: AdminLoginCreate, db: Session = Depends(get_db)) -> dict[str, str | int]:
-    event = db.get(AdminAccessEvent, payload.event_id)
+def authorize_login(payload: BrowserLoginCreate, db: Session, event: AdminAccessEvent | None) -> AdminAccount:
     account = db.query(AdminAccount).filter_by(username=payload.username).first()
     now = datetime.now(timezone.utc).timestamp()
     attempts = [stamp for stamp in failures.get(payload.username, []) if stamp > now - auth_service.lock_minutes * 60]
@@ -99,19 +109,61 @@ def admin_login(payload: AdminLoginCreate, db: Session = Depends(get_db)) -> dic
     valid = account is not None and account.enabled and auth_service.verify_password(payload.password, account.password_hash) and len(attempts) < auth_service.max_failures
     if not valid:
         failures[payload.username].append(now)
-        if event:
+        if event and event.status == "PENDING":
             event.status = "FAILED"
             db.commit()
         raise HTTPException(status_code=401, detail="Invalid administrator credentials")
-    if event is None or event.device_id != payload.device_id:
-        raise HTTPException(status_code=400, detail="Invalid access event")
-    session, token = auth_service.create_session(db, account, payload.device_id)
+    return account
+
+
+def complete_login(db: Session, account: AdminAccount, event: AdminAccessEvent, response: Response) -> dict[str, str]:
+    session, token = auth_service.create_session(db, account, event.device_id)
     event.status = "AUTHORIZED"
     event.authorization_completed_at = datetime.now(timezone.utc)
     event.admin_id = account.admin_id
     event.role = account.role
     db.commit()
-    return {"admin_session_id": session.admin_session_id, "access_token": token, "role": account.role, "expires_at": session.expires_at.isoformat()}
+    failures.pop(account.username, None)
+    response.headers["Cache-Control"] = "no-store"
+    return {"admin_session_id": session.admin_session_id, "access_token": token, "admin_id": account.admin_id, "role": account.role, "expires_at": session.expires_at.isoformat()}
+
+
+@router.post("/auth/admin/login")
+def admin_login(payload: AdminLoginCreate, response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
+    event = db.get(AdminAccessEvent, payload.event_id)
+    if event is None or event.status != "PENDING" or event.device_id != payload.device_id:
+        raise HTTPException(status_code=400, detail="Invalid access event")
+    account = authorize_login(payload, db, event)
+    return complete_login(db, account, event, response)
+
+
+@router.post("/auth/browser/login")
+def browser_login(payload: BrowserLoginCreate, response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
+    account = authorize_login(payload, db, None)
+    if db.get(Device, BROWSER_DEVICE_ID) is None:
+        # Sessions require a device id. Use a single server-owned browser identity.
+        try:
+            with db.begin_nested():
+                db.add(Device(device_id=BROWSER_DEVICE_ID, pc_number="DASHBOARD", device_name="Browser dashboard", lab_name="Administration"))
+        except IntegrityError:
+            if db.get(Device, BROWSER_DEVICE_ID) is None:
+                raise
+    event = AdminAccessEvent(
+        event_id=str(uuid.uuid4()), device_id=BROWSER_DEVICE_ID, pc_number="DASHBOARD",
+        lab_name="Administration", attempted_at=datetime.now(timezone.utc), status="PENDING",
+    )
+    db.add(event)
+    return complete_login(db, account, event, response)
+
+
+@router.get("/auth/admin/session")
+def browser_session(response: Response, session: AdminSession = Depends(require_session), db: Session = Depends(get_db)) -> dict[str, str]:
+    account = db.get(AdminAccount, session.admin_id)
+    expires_at = session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    response.headers["Cache-Control"] = "no-store"
+    return {"admin_id": account.admin_id, "username": account.username, "role": account.role, "expires_at": expires_at.isoformat()}
 
 
 @router.post("/auth/admin/logout")

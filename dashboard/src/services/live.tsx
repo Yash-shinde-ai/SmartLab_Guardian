@@ -1,0 +1,125 @@
+import { createContext, useContext, useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
+import type { Overview } from '../types/live';
+import { ApiClient } from './api';
+import { useToken } from './session';
+
+type OverviewState = {
+  snapshot: Overview | null;
+  transport: 'connecting' | 'live' | 'polling' | 'stale';
+  error: string;
+};
+
+const OverviewContext = createContext<OverviewState | null>(null);
+
+export function useOverview() {
+  const state = useContext(OverviewContext);
+  if (!state) throw new Error('Workstation overview provider is missing.');
+  return state;
+}
+
+function isOverview(value: unknown): value is Overview {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<Overview>;
+  return typeof candidate.generated_at === 'string' && Array.isArray(candidate.devices)
+    && Array.isArray(candidate.labs) && Boolean(candidate.counts && candidate.health);
+}
+
+export function OverviewProvider({ children }: { children: ReactNode }) {
+  const token = useToken();
+  const [state, setState] = useState<OverviewState>({ snapshot: null, transport: 'connecting', error: '' });
+
+  useEffect(() => {
+    if (!token) return;
+    const requests = new AbortController();
+    let socket: WebSocket | undefined;
+    let initialRequest = false;
+    let lastSocketMessage = 0;
+    let receivedSnapshotAt = 0;
+    let retryAt = 0;
+
+    function update(snapshot: Overview, transport: 'live' | 'polling') {
+      if (requests.signal.aborted) return;
+      receivedSnapshotAt = Date.now();
+      setState(current => ({
+        snapshot: !current.snapshot || snapshot.generated_at >= current.snapshot.generated_at ? snapshot : current.snapshot,
+        transport,
+        error: '',
+      }));
+    }
+
+    async function poll() {
+      if (initialRequest) return;
+      initialRequest = true;
+      try {
+        const snapshot = await ApiClient.overview(requests.signal);
+        if (!lastSocketMessage) update(snapshot, 'polling');
+      } catch (cause) {
+        if (!requests.signal.aborted && !lastSocketMessage) {
+          setState(current => ({
+            ...current, transport: 'stale',
+            error: cause instanceof Error ? cause.message : 'Could not load the workstation overview.',
+          }));
+        }
+      } finally {
+        initialRequest = false;
+      }
+    }
+
+    function connect() {
+      if (requests.signal.aborted || socket || !token) return;
+      let connection: WebSocket;
+      try {
+        connection = ApiClient.overviewSocket();
+      } catch {
+        retryAt = Date.now() + 10000;
+        return;
+      }
+      socket = connection;
+      const timer = window.setTimeout(() => connection.close(), 20000);
+      connection.onopen = () => connection.send(JSON.stringify({ token }));
+      connection.onmessage = (event: MessageEvent<string>) => {
+        if (requests.signal.aborted) return;
+        try {
+          const overview: unknown = JSON.parse(event.data);
+          if (!isOverview(overview)) return;
+          window.clearTimeout(timer);
+          lastSocketMessage = Date.now();
+          update(overview, 'live');
+        } catch {
+          connection.close();
+        }
+      };
+      connection.onclose = (event) => {
+        window.clearTimeout(timer);
+        socket = undefined;
+        lastSocketMessage = 0;
+        if (requests.signal.aborted) return;
+        if (event.code === 4401 || event.code === 4403) {
+          ApiClient.expireToken(token);
+          return;
+        }
+        retryAt = Date.now() + 10000;
+        void poll();
+      };
+    }
+
+    void poll();
+    connect();
+    const interval = window.setInterval(() => {
+      if (lastSocketMessage && Date.now() - lastSocketMessage > 20000) socket?.close();
+      if (receivedSnapshotAt && Date.now() - receivedSnapshotAt > 20000) {
+        setState(current => current.transport === 'stale' ? current : { ...current, transport: 'stale' });
+      }
+      if (!lastSocketMessage) void poll();
+      if (!socket && Date.now() >= retryAt) connect();
+    }, 5000);
+    return () => {
+      requests.abort();
+      window.clearInterval(interval);
+      socket?.close();
+    };
+  }, [token]);
+
+  return <OverviewContext.Provider value={state}>{children}</OverviewContext.Provider>;
+}

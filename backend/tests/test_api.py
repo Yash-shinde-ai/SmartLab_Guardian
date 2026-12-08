@@ -1,9 +1,9 @@
 import asyncio
-import os
+import uuid
 from uuid import uuid4
 
 import httpx
-import uuid
+import pytest
 
 # IMPORTANT: set the test database URL before importing the app so each pytest run
 # gets a unique SQLite database and does not share a fixed temporary file.
@@ -29,6 +29,13 @@ def request(method: str, url: str, **kwargs) -> httpx.Response:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             return await client.request(method, url, **kwargs)
     return asyncio.run(send())
+
+
+@pytest.fixture(autouse=True)
+def registered_test_device():
+    assert request("POST", "/api/v1/devices/register", json={
+        "device_id": "TEST-PC", "pc_number": "TEST-PC", "device_name": "Test PC", "lab_name": "TEST-LAB",
+    }).status_code == 200
 
 
 def test_health():
@@ -127,6 +134,9 @@ def test_web_and_file_activity_are_correlated_and_idempotent():
     assert request("POST", "/api/v1/web-activity", json=web).status_code == 202
     assert request("POST", "/api/v1/web-activity", json=web).json() == {"status": "already_accepted"}
     assert request("POST", "/api/v1/file-activity", json=file_event).status_code == 202
-    assert request("GET", "/api/v1/devices/TEST-PC/web-activity").json()[0]["device_session_id"] == session["session_id"]
-    assert request("GET", "/api/v1/devices/TEST-PC/file-activity").json()[0]["file_name"] == "report.txt"
+    assert request("GET", "/api/v1/devices/TEST-PC/web-activity").status_code == 401
+    login = request("POST", "/api/v1/auth/browser/login", json={"username": "phase3-super", "password": "correct horse battery staple super"})
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    assert request("GET", "/api/v1/devices/TEST-PC/web-activity", headers=headers).json()[0]["device_session_id"] == session["session_id"]
+    assert request("GET", "/api/v1/devices/TEST-PC/file-activity", headers=headers).json()[0]["file_name"] == "report.txt"
     assert request("POST", "/api/v1/web-activity", json={**web, "device_session_id": str(uuid4())}).status_code == 404

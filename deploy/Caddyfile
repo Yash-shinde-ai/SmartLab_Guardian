@@ -1,0 +1,13 @@
+# HTTPS in front of the SmartLab Guardian API + dashboard (task 38).
+# Public domain: Caddy gets a Let's Encrypt certificate automatically.
+# Campus-only name (e.g. smartlab.local): use "tls internal" and install Caddy's root CA
+# (caddy trust / the file in caddydata) on lab PCs, or pass it to the agent with SMARTLAB_CA_BUNDLE.
+{$SMARTLAB_DOMAIN:smartlab.local} {
+	encode zstd gzip
+	# tls internal
+	reverse_proxy {$SMARTLAB_UPSTREAM:127.0.0.1:8000}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}
