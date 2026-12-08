@@ -9,6 +9,7 @@ class DeviceRegister(BaseModel):
     pc_number: str = Field(min_length=1, max_length=100)
     device_name: str = Field(min_length=1, max_length=255)
     lab_name: str = Field(min_length=1, max_length=255)
+    agent_version: str | None = Field(default=None, max_length=40)
 
 
 class DeviceResponse(DeviceRegister):

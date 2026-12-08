@@ -10,6 +10,7 @@ import uuid
 from fastapi import Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
+from ..core.agent_auth import configured_tokens
 from ..core.database import commit_with_rollback, get_db
 from ..models.models import (
     AdminAccount,
@@ -229,17 +230,37 @@ def revoke_device_token(
     return was_enrolled
 
 
+def _lookup_device_by_presented_token(presented_token: str, db: Session) -> Device | None:
+    token_hash = _hash_device_token(presented_token)
+    device = db.query(Device).filter_by(device_token_hash=token_hash).first()
+    if device is not None and device.device_token_hash is not None and hmac.compare_digest(device.device_token_hash, token_hash):
+        return device
+    device = db.query(Device).filter_by(credential_hash=token_hash).first()
+    if device is not None and device.credential_hash is not None and hmac.compare_digest(device.credential_hash, token_hash):
+        return device
+    try:
+        configured = configured_tokens()
+    except HTTPException:
+        configured = {}
+    for candidate_id, expected_token in configured.items():
+        if expected_token and hmac.compare_digest(expected_token.encode("utf-8"), presented_token.encode("utf-8")):
+            return db.get(Device, candidate_id)
+    return None
+
+
 def require_device(
     x_device_token: Annotated[str | None, Header(alias="X-Device-Token")] = None,
+    x_smartlab_agent_token: Annotated[str | None, Header(alias="X-SmartLab-Agent-Token")] = None,
     db: Session = Depends(get_db),
 ) -> Device:
-    """Authenticate a PC Agent using only the supplied device token."""
-    if not x_device_token:
+    """Authenticate a PC Agent using either X-Device-Token or X-SmartLab-Agent-Token."""
+    presented = (x_device_token or x_smartlab_agent_token or "").strip()
+    if not presented:
         raise HTTPException(status_code=401, detail="Device authentication required")
 
-    token_hash = _hash_device_token(x_device_token)
-    device = db.query(Device).filter_by(device_token_hash=token_hash).first()
-    if device is None or device.device_token_hash is None or not hmac.compare_digest(device.device_token_hash, token_hash):
+    token_hash = _hash_device_token(presented)
+    device = _lookup_device_by_presented_token(presented, db)
+    if device is None:
         raise HTTPException(status_code=401, detail="Invalid device token")
     if device.decommissioned_at is not None:
         raise HTTPException(status_code=401, detail="Invalid device token")
@@ -261,11 +282,11 @@ def require_device_for_id(device: Device, device_id: str) -> Device:
 
 def authenticate_device_token(raw_token: str | None, db: Session, expected_device_id: str) -> Device:
     """Authenticate a raw token and enforce the requested device identity."""
-    if not raw_token:
+    presented = (raw_token or "").strip()
+    if not presented:
         raise HTTPException(status_code=401, detail="Device authentication required")
-    token_hash = _hash_device_token(raw_token)
-    device = db.query(Device).filter_by(device_token_hash=token_hash).first()
-    if device is None or device.device_token_hash is None or not hmac.compare_digest(device.device_token_hash, token_hash):
+    device = _lookup_device_by_presented_token(presented, db)
+    if device is None or device.decommissioned_at is not None:
         raise HTTPException(status_code=401, detail="Invalid device token")
     if device.device_id != expected_device_id:
         raise HTTPException(status_code=403, detail="Device token does not match device")

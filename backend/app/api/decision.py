@@ -4,7 +4,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from ..core.database import commit_with_rollback
+from ..core.database import commit_with_rollback, get_db
 from ..models.models import (
     AdminAccount,
     AdminLabAssignment,
@@ -15,6 +15,7 @@ from ..models.models import (
     LabSchedule,
     LabScheduleContext,
     MonitoringPolicy,
+    RosterEntry,
     WorkstationOverride,
 )
 from ..schemas.decision import (
@@ -32,7 +33,6 @@ from ..schemas.decision import (
 from ..services.device_sessions import resolve_device_session_id
 from ..services.device_auth import require_device, require_device_for_id
 from ..services.intelligence import is_policy_in_window, select_active_monitoring_policy
-from ..core.database import get_db
 from .auth import require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1")
@@ -273,6 +273,8 @@ def delete_schedule(schedule_id: str, db: Session = Depends(get_db), _session=De
     if schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found")
     _authorize_resource(db, _session, schedule.lab_id, "SCHEDULE", schedule_id)
+    # SQLite does not enforce ON DELETE CASCADE, so remove the class roster explicitly.
+    db.query(RosterEntry).filter(RosterEntry.schedule_id == schedule_id).delete(synchronize_session=False)
     lab_id = schedule.lab_id
     db.delete(schedule)
     _record_audit_event(db, _session.admin_id, "SCHEDULE", schedule_id, lab_id)
@@ -300,8 +302,10 @@ def create_policy(payload: PolicyCreate, db: Session = Depends(get_db), session=
         version=(latest.version + 1) if latest else 1,
         created_by=session.admin_id,
         protected_workloads=",".join(sorted(set(payload.protected_workloads))),
+        restricted_applications=",".join(payload.restricted_applications),
+        restricted_domains=",".join(payload.restricted_domains),
         lab_id=lab_id,
-        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "lab_id"}},
+        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "restricted_applications", "restricted_domains", "lab_id"}},
     )
     db.add(policy)
     _record_audit_event(db, session.admin_id, "POLICY", policy.policy_id, lab_id)
@@ -335,8 +339,10 @@ def revise_policy(policy_id: str, payload: PolicyCreate, db: Session = Depends(g
         version=(latest.version + 1) if latest else previous.version + 1,
         created_by=session.admin_id,
         protected_workloads=",".join(sorted(set(payload.protected_workloads))),
+        restricted_applications=",".join(payload.restricted_applications),
+        restricted_domains=",".join(payload.restricted_domains),
         lab_id=previous.lab_id,
-        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "lab_id"}},
+        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "restricted_applications", "restricted_domains", "lab_id"}},
     )
     db.add(policy)
     _record_audit_event(db, session.admin_id, "POLICY", policy.policy_id, previous.lab_id)
@@ -389,6 +395,9 @@ def update_policy_status(
         allowed_shutdown_start=target.allowed_shutdown_start,
         allowed_shutdown_end=target.allowed_shutdown_end,
         protected_workloads=target.protected_workloads,
+        restricted_applications=target.restricted_applications,
+        restricted_domains=target.restricted_domains,
+        enforce_restrictions=target.enforce_restrictions,
         presence_required=target.presence_required,
         enabled=payload.enabled,
         created_by=session.admin_id,
@@ -778,7 +787,6 @@ def current_state(device_id: str, db: Session = Depends(get_db), _session=Depend
             "policy_version": None,
             "timestamp": last_seen,
         }
-
     event = db.query(DecisionEvent).filter_by(device_id=device_id).order_by(DecisionEvent.recorded_at.desc()).first()
     if event is not None:
         return {

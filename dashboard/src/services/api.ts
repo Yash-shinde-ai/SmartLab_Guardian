@@ -2,9 +2,11 @@ import type {
   ActivityApplication,
   ActivityReportQueryParams,
   ActivityReportResponse,
+  ApplicationUsage,
   AuditLogItem,
   DashboardDevice,
   DashboardStats,
+  DecisionEvent,
   Device,
   EnergyAnalyticsResponse,
   EnergyEstimationRequest,
@@ -36,11 +38,35 @@ import type {
   RestrictedApplicationUpdate,
   SecurityEventListResponse,
   SecurityEventQueryParams,
+  ShutdownEvent,
   WebActivity,
   WorkstationOverride,
   WorkstationOverrideCreate,
   WorkstationOverrideExtend,
 } from '../types/models';
+import type {
+  Account,
+  AccountRole,
+  AttendanceReport,
+  AuditPage,
+  BrowserSession,
+  CommandBatch,
+  CommandKind,
+  ExamState,
+  HelpRequest,
+  IssuedCredential,
+  ManagedDevice,
+  Notification,
+  Overview,
+  Override,
+  Policy,
+  PolicyInput,
+  RosterEntry,
+  Schedule,
+  ScheduleInput,
+  SecurityPage,
+  VisionOverview,
+} from '../types/live';
 
 const API_ORIGIN = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 const API_BASE = `${API_ORIGIN}/api/v1`;
@@ -50,12 +76,79 @@ const ADMIN_ID_KEY = 'admin_id';
 const EXPIRES_AT_KEY = 'expires_at';
 const DASHBOARD_DEVICE_ID_KEY = 'dashboard_device_id';
 const DEFAULT_DASHBOARD_IDENTITY = 'WEB_DASHBOARD';
+const SESSION_EVENT = 'smartlab-session';
 export const ADMIN_SESSION_EXPIRED_EVENT = 'smartlab:admin-session-expired';
 
 type LogoutResult = 'logged-out' | 'already-expired';
 
+export type ActivityCount = { name: string; workstations: number };
+type ActiveSession = { schedule_id: string; lab: string; batch: string };
+
+export type ScheduledActivity = {
+  sessions: ActiveSession[];
+  pages: (ActiveSession & { url: string; workstations: number })[];
+};
+
+export type IntelligenceSummary = {
+  summary: string;
+  model: string;
+  sampled_workstations: number;
+  applications: ActivityCount[];
+  browsers: ActivityCount[];
+};
+
+export type CopilotAction = {
+  type: 'navigate' | 'create_override' | 'cancel_shutdown';
+  label: string;
+  path?: string | null;
+  device_id?: string | null;
+  minutes?: number | null;
+  reason?: string | null;
+};
+
+export type CopilotReply = { reply: string; actions: CopilotAction[]; source: 'gemini' | 'built-in' };
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function segment(value: string) {
+  return encodeURIComponent(value);
+}
+
+function body(method: 'POST' | 'PATCH' | 'PUT', data: unknown): RequestInit {
+  return { method, body: JSON.stringify(data) };
+}
+
+function errorMessage(detail: unknown, fallback: string) {
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) return detail.map((item) => item?.msg).filter(Boolean).join(' ') || fallback;
+  return fallback;
+}
+
 export class ApiClient {
   private static logoutInFlight: Promise<LogoutResult> | null = null;
+
+  static subscribe = (callback: () => void) => {
+    window.addEventListener(SESSION_EVENT, callback);
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, callback);
+    window.addEventListener('storage', callback);
+    return () => {
+      window.removeEventListener(SESSION_EVENT, callback);
+      window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, callback);
+      window.removeEventListener('storage', callback);
+    };
+  };
+
+  static expireToken(expectedToken: string) {
+    if (ApiClient.getToken() !== expectedToken) return;
+    ApiClient.clearSession();
+  }
 
   static clearSession(): void {
     if (typeof localStorage === 'undefined') return;
@@ -63,9 +156,12 @@ export class ApiClient {
     localStorage.removeItem(ROLE_KEY);
     localStorage.removeItem(ADMIN_ID_KEY);
     localStorage.removeItem(EXPIRES_AT_KEY);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(SESSION_EVENT));
+    }
   }
 
-  static hasValidSession(): boolean {
+  static hasValidSession = (): boolean => {
     if (typeof localStorage === 'undefined') return false;
     const token = localStorage.getItem(ACCESS_TOKEN_KEY);
     if (!token) return false;
@@ -73,16 +169,16 @@ export class ApiClient {
     if (expiresAt) {
       const expiresMs = Date.parse(expiresAt);
       if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
-        this.clearSession();
+        ApiClient.clearSession();
         return false;
       }
     }
     return true;
-  }
+  };
 
-  static getToken(): string | null {
-    return this.hasValidSession() ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
-  }
+  static getToken = (): string | null => {
+    return ApiClient.hasValidSession() ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
+  };
 
   static getCurrentRole(): string | null {
     return typeof localStorage === 'undefined' ? null : localStorage.getItem(ROLE_KEY);
@@ -93,14 +189,14 @@ export class ApiClient {
   }
 
   private static handleUnauthorized(): void {
-    this.clearSession();
+    ApiClient.clearSession();
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new Event(ADMIN_SESSION_EXPIRED_EVENT));
     }
   }
 
   static expireSession(): void {
-    this.handleUnauthorized();
+    ApiClient.handleUnauthorized();
   }
 
   private static resolveLoginDeviceId(explicitDeviceId?: string): string {
@@ -122,19 +218,24 @@ export class ApiClient {
     return `WEB-LOGIN-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   }
 
-  private static async request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  private static async request<T>(
+    path: string,
+    options: RequestInit = {},
+    authenticated = true,
+  ): Promise<T> {
     const isAuthAttemptOrLogin =
       path.startsWith('/auth/admin/login') ||
+      path.startsWith('/auth/browser/login') ||
       path.startsWith('/admin/access-attempt') ||
       path.startsWith('/auth/admin/logout');
 
     const rawToken = typeof localStorage !== 'undefined' ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
-    if (rawToken && !isAuthAttemptOrLogin && !this.hasValidSession()) {
-      this.handleUnauthorized();
-      throw new Error('Session expired');
+    if (rawToken && authenticated && !isAuthAttemptOrLogin && !ApiClient.hasValidSession()) {
+      ApiClient.handleUnauthorized();
+      throw new ApiError('Session expired', 401);
     }
 
-    const token = this.getToken();
+    const token = authenticated ? ApiClient.getToken() : null;
     const headers = new Headers(options.headers);
 
     if (token) {
@@ -148,15 +249,16 @@ export class ApiClient {
     const response = await fetch(`${API_BASE}${path}`, {
       ...options,
       headers,
+      cache: 'no-store',
     });
 
-    if (response.status === 401 && !path.startsWith('/auth/admin/login')) {
-      this.handleUnauthorized();
+    if (response.status === 401 && !path.startsWith('/auth/admin/login') && !path.startsWith('/auth/browser/login')) {
+      ApiClient.handleUnauthorized();
     }
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
-      throw new Error(error.detail || `HTTP Error ${response.status}`);
+      throw new ApiError(errorMessage(error?.detail, `HTTP ${response.status}`), response.status);
     }
 
     if (response.status === 204) return {} as T;
@@ -166,10 +268,10 @@ export class ApiClient {
 
   // Auth
   static async login(payload: { username: string; password: string; device_id?: string }) {
-    const event_id = this.createEventId();
-    const device_id = this.resolveLoginDeviceId(payload?.device_id);
+    const event_id = ApiClient.createEventId();
+    const device_id = ApiClient.resolveLoginDeviceId(payload?.device_id);
 
-    await this.request<any>('/admin/access-attempt', {
+    await ApiClient.request<any>('/admin/access-attempt', {
       method: 'POST',
       body: JSON.stringify({
         event_id,
@@ -177,7 +279,7 @@ export class ApiClient {
       }),
     });
 
-    const res = await this.request<any>('/auth/admin/login', {
+    const res = await ApiClient.request<any>('/auth/admin/login', {
       method: 'POST',
       body: JSON.stringify({
         username: payload.username,
@@ -191,17 +293,24 @@ export class ApiClient {
       if (res.role) localStorage.setItem(ROLE_KEY, res.role);
       if (res.admin_id) localStorage.setItem(ADMIN_ID_KEY, res.admin_id);
       if (res.expires_at) localStorage.setItem(EXPIRES_AT_KEY, res.expires_at);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event(SESSION_EVENT));
+      }
     }
     return res;
   }
 
-  static logout(): Promise<LogoutResult> {
-    if (this.logoutInFlight) return this.logoutInFlight;
+  static session(signal?: AbortSignal) {
+    return ApiClient.request<BrowserSession>('/auth/admin/session', { signal });
+  }
 
-    const request = this.performLogout();
-    this.logoutInFlight = request;
+  static logout(): Promise<LogoutResult> {
+    if (ApiClient.logoutInFlight) return ApiClient.logoutInFlight;
+
+    const request = ApiClient.performLogout();
+    ApiClient.logoutInFlight = request;
     const clearInFlight = () => {
-      if (this.logoutInFlight === request) this.logoutInFlight = null;
+      if (ApiClient.logoutInFlight === request) ApiClient.logoutInFlight = null;
     };
     void request.then(clearInFlight, clearInFlight);
     return request;
@@ -210,7 +319,7 @@ export class ApiClient {
   private static async performLogout(): Promise<LogoutResult> {
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
     if (!token) {
-      this.clearSession();
+      ApiClient.clearSession();
       return 'already-expired';
     }
 
@@ -227,28 +336,32 @@ export class ApiClient {
     }
 
     if (response.status === 401 || response.status === 403) {
-      this.clearSession();
+      ApiClient.clearSession();
       return 'already-expired';
     }
 
     if (response.status === 200 || response.status === 204) {
-      this.clearSession();
+      ApiClient.clearSession();
       return 'logged-out';
     }
 
     throw new Error(`The server could not confirm logout (HTTP ${response.status}).`);
   }
 
-  // Assistant / RAG
+  // Assistant / RAG & Lab Copilot
   static async getAssistantStatus() {
-    return this.request<any>('/assistant/status');
+    return ApiClient.request<any>('/assistant/status');
   }
 
   static async askAssistant(message: string) {
-    return this.request<any>('/assistant/chat', {
+    return ApiClient.request<any>('/assistant/chat', {
       method: 'POST',
       body: JSON.stringify({ message }),
     });
+  }
+
+  static assistantChat(messages: { role: 'user' | 'assistant'; content: string }[], page: string) {
+    return ApiClient.request<CopilotReply>('/assistant/chat', body('POST', { messages, page }));
   }
 
   // Devices & Monitoring
@@ -261,31 +374,30 @@ export class ApiClient {
   }
 
   static async getDeviceState(deviceId: string) {
-    return this.request<any>(`/devices/${deviceId}/state`);
+    return ApiClient.request<any>(`/devices/${deviceId}/state`);
   }
 
   static async getShutdownStatus(deviceId: string) {
-    return this.request<any>(`/devices/${deviceId}/shutdown-status`);
+    return ApiClient.request<any>(`/devices/${deviceId}/shutdown-status`);
   }
 
   static async cancelShutdown(deviceId: string, reason: string) {
-    return this.request<any>(`/devices/${deviceId}/shutdown/cancel`, {
+    return ApiClient.request<any>(`/devices/${deviceId}/shutdown/cancel`, {
       method: 'POST',
-      body: JSON.stringify({ reason })
+      body: JSON.stringify({ reason }),
     });
   }
 
-  // Dashboard Overviews (Gaps in backend, returning mocks or failing gracefully)
   static async getLabs(): Promise<Lab[]> {
-    return this.request<Lab[]>('/labs');
+    return ApiClient.request<Lab[]>('/labs');
   }
 
   static async getDevices(): Promise<DashboardDevice[]> {
-    return this.request<DashboardDevice[]>('/devices');
+    return ApiClient.request<DashboardDevice[]>('/devices');
   }
 
   static async getWorkstationEnrollments(): Promise<WorkstationEnrollment[]> {
-    return this.request<WorkstationEnrollment[]>('/workstation-enrollments');
+    return ApiClient.request<WorkstationEnrollment[]>('/workstation-enrollments');
   }
 
   static async createWorkstation(payload: {
@@ -295,34 +407,217 @@ export class ApiClient {
     details?: string | null;
     lab_id: string;
   }): Promise<WorkstationEnrollmentIssue> {
-    return this.request<WorkstationEnrollmentIssue>('/workstation-enrollments', {
+    return ApiClient.request<WorkstationEnrollmentIssue>('/workstation-enrollments', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   }
 
   static async updateWorkstation(deviceId: string, payload: WorkstationUpdate): Promise<Device> {
-    return this.request<Device>(`/workstation-enrollments/${encodeURIComponent(deviceId)}`, {
+    return ApiClient.request<Device>(`/workstation-enrollments/${encodeURIComponent(deviceId)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
   }
 
+  // Live overview & Classroom controls
+  static overview(signal: AbortSignal) {
+    return ApiClient.request<Overview>('/admin/overview', { signal });
+  }
+
+  static overviewSocket() {
+    const url = new URL(`${API_BASE}/admin/overview/ws`, window.location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    return new WebSocket(url);
+  }
+
+  static getIntelligenceSummary() {
+    return ApiClient.request<IntelligenceSummary>('/intelligence/summary', { method: 'POST' });
+  }
+
+  static getScheduledActivity(signal?: AbortSignal) {
+    return ApiClient.request<ScheduledActivity>('/intelligence/scheduled-activity', { signal });
+  }
+
+  static users(signal: AbortSignal) {
+    return ApiClient.request<Account[]>('/admin/users', { signal });
+  }
+
+  static createUser(data: { username: string; password: string; role: AccountRole }) {
+    return ApiClient.request<Account>('/admin/users', body('POST', data));
+  }
+
+  static updateUser(id: string, data: Partial<Pick<Account, 'enabled' | 'role'>>) {
+    return ApiClient.request<Account>(`/admin/users/${segment(id)}`, body('PATCH', data));
+  }
+
+  static setLabAssignment(id: string, lab: string, assigned: boolean) {
+    return ApiClient.request<void>(`/admin/${segment(id)}/labs/${segment(lab)}`, {
+      method: assigned ? 'POST' : 'DELETE',
+    });
+  }
+
+  static notifications(signal: AbortSignal) {
+    return ApiClient.request<Notification[]>('/admin/notifications', { signal });
+  }
+
+  static acknowledgeNotification(id: string) {
+    return ApiClient.request<void>(`/admin/notifications/${segment(id)}/acknowledgement`, { method: 'PUT' });
+  }
+
+  static shutdownEvents(signal: AbortSignal) {
+    return ApiClient.request<ShutdownEvent[]>('/admin/shutdown-events', { signal });
+  }
+
+  static auditEvents(query: string, offset: number, limit: number, signal: AbortSignal) {
+    const params = new URLSearchParams({ q: query, offset: String(offset), limit: String(limit) });
+    return ApiClient.request<AuditPage>(`/admin/audit-events?${params}`, { signal });
+  }
+
+  static schedules(lab: string, signal: AbortSignal) {
+    return ApiClient.request<Schedule[]>(`/labs/${segment(lab)}/schedules`, { signal });
+  }
+
+  static saveSchedule(data: ScheduleInput, id?: string) {
+    const path = id ? `/schedules/${segment(id)}` : `/labs/${segment(data.lab_id)}/schedules`;
+    return ApiClient.request<Schedule>(path, body(id ? 'PUT' : 'POST', data));
+  }
+
+  static policies(signal: AbortSignal) {
+    return ApiClient.request<Policy[]>('/policies', { signal });
+  }
+
+  static revisePolicy(id: string, data: PolicyInput) {
+    return ApiClient.request<{ policy_id: string; version: number }>(`/policies/${segment(id)}`, body('PUT', data));
+  }
+
+  static securityEvents(
+    filters: { kind?: string; severity?: string; device_id?: string; q?: string },
+    offset: number,
+    limit: number,
+    signal: AbortSignal,
+  ) {
+    const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+    for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value);
+    return ApiClient.request<SecurityPage>(`/admin/security-events?${params}`, { signal });
+  }
+
+  static overrides(device: string, signal: AbortSignal) {
+    return ApiClient.request<Override[]>(`/devices/${segment(device)}/overrides`, { signal });
+  }
+
+  static createOverride(device: string, data: { reason: string; expires_at: string }) {
+    return ApiClient.request<Override>(`/devices/${segment(device)}/overrides`, body('POST', data));
+  }
+
+  static releaseOverride(id: string) {
+    return ApiClient.request<void>(`/overrides/${segment(id)}`, { method: 'DELETE' });
+  }
+
+  static applications(device: string, signal: AbortSignal) {
+    return ApiClient.request<ApplicationUsage[]>(`/devices/${segment(device)}/applications`, { signal });
+  }
+
+  static webActivity(device: string, signal: AbortSignal) {
+    return ApiClient.request<WebActivity[]>(`/devices/${segment(device)}/web-activity`, { signal });
+  }
+
+  /* ---------- Classroom ---------- */
+
+  static sendCommand(data: { kind: CommandKind; lab_id?: string; device_ids?: string[]; message?: string; ttl_minutes?: number }) {
+    return ApiClient.request<{ batch_id: string; targets: number }>('/admin/commands', body('POST', data));
+  }
+
+  static commandBatches(signal: AbortSignal) {
+    return ApiClient.request<CommandBatch[]>('/admin/commands', { signal });
+  }
+
+  static examStates(signal: AbortSignal) {
+    return ApiClient.request<ExamState[]>('/admin/exam-mode', { signal });
+  }
+
+  static setExamMode(lab: string, data: { enabled: boolean; restricted_applications?: string[]; restricted_domains?: string[] }) {
+    return ApiClient.request<ExamState>(`/admin/labs/${segment(lab)}/exam-mode`, body('POST', data));
+  }
+
+  static helpRequests(status: 'open' | 'all', signal: AbortSignal) {
+    return ApiClient.request<HelpRequest[]>(`/admin/help-requests?status=${status}`, { signal });
+  }
+
+  static updateHelpRequest(id: string, step: 'acknowledge' | 'resolve') {
+    return ApiClient.request<HelpRequest>(`/admin/help-requests/${segment(id)}/${step}`, { method: 'POST' });
+  }
+
+  static roster(schedule: string, signal: AbortSignal) {
+    return ApiClient.request<RosterEntry[]>(`/schedules/${segment(schedule)}/roster`, { signal });
+  }
+
+  static saveRoster(schedule: string, entries: RosterEntry[]) {
+    return ApiClient.request<RosterEntry[]>(`/schedules/${segment(schedule)}/roster`, body('PUT', { entries }));
+  }
+
+  static attendance(schedule: string, date: string, signal: AbortSignal) {
+    const params = new URLSearchParams({ schedule_id: schedule, date });
+    return ApiClient.request<AttendanceReport>(`/attendance?${params}`, { signal });
+  }
+
+  static async downloadAttendance(schedule: string, date: string) {
+    const params = new URLSearchParams({ schedule_id: schedule, date });
+    const token = ApiClient.getToken();
+    const response = await fetch(`${API_BASE}/attendance.csv?${params}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      cache: 'no-store',
+    });
+    if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status);
+    const url = URL.createObjectURL(await response.blob());
+    const link = Object.assign(document.createElement('a'), { href: url, download: `attendance-${date}.csv` });
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  static vision(signal: AbortSignal) {
+    return ApiClient.request<VisionOverview>('/admin/vision', { signal });
+  }
+
+  static setVision(lab: string, enabled: boolean) {
+    return ApiClient.request<{ lab_id: string; vision_enabled: boolean }>(`/admin/labs/${segment(lab)}/vision`, body('POST', { enabled }));
+  }
+
+  static managedDevices(signal: AbortSignal) {
+    return ApiClient.request<ManagedDevice[]>('/admin/devices', { signal });
+  }
+
+  static enrollDevice(data: { device_id: string; pc_number: string; device_name: string; lab_id: string }) {
+    return ApiClient.request<IssuedCredential>('/admin/devices/enroll', body('POST', data));
+  }
+
+  static rotateCredential(device: string) {
+    return ApiClient.request<IssuedCredential>(`/admin/devices/${segment(device)}/rotate-token`, { method: 'POST' });
+  }
+
+  static decommission(device: string) {
+    return ApiClient.request<ManagedDevice>(`/admin/devices/${segment(device)}/decommission`, { method: 'POST' });
+  }
+
+  static decisions(device: string, signal: AbortSignal) {
+    return ApiClient.request<DecisionEvent[]>(`/devices/${segment(device)}/decisions`, { signal });
+  }
+
   static async decommissionWorkstation(deviceId: string): Promise<WorkstationDecommission> {
-    return this.request<WorkstationDecommission>(`/workstation-enrollments/${encodeURIComponent(deviceId)}`, {
+    return ApiClient.request<WorkstationDecommission>(`/workstation-enrollments/${encodeURIComponent(deviceId)}`, {
       method: 'DELETE',
     });
   }
 
   static async retryWorkstationEnrollment(deviceId: string): Promise<WorkstationEnrollmentIssue> {
-    return this.request<WorkstationEnrollmentIssue>(
+    return ApiClient.request<WorkstationEnrollmentIssue>(
       `/workstation-enrollments/${encodeURIComponent(deviceId)}/retry`,
       { method: 'POST', body: JSON.stringify({}) },
     );
   }
 
   static async revokeWorkstationToken(deviceId: string): Promise<DeviceTokenActionResponse> {
-    const response = await this.request<DeviceTokenActionResponse>(
+    const response = await ApiClient.request<DeviceTokenActionResponse>(
       `/devices/${encodeURIComponent(deviceId)}/token/revoke`,
       { method: 'POST', body: JSON.stringify({}) },
     );
@@ -334,38 +629,38 @@ export class ApiClient {
   }
 
   static async getApplications(deviceId: string): Promise<ActivityApplication[]> {
-    return this.request<ActivityApplication[]>(`/devices/${encodeURIComponent(deviceId)}/applications`);
+    return ApiClient.request<ActivityApplication[]>(`/devices/${encodeURIComponent(deviceId)}/applications`);
   }
 
   static async getWebActivity(deviceId: string): Promise<WebActivity[]> {
-    return this.request<WebActivity[]>(`/devices/${encodeURIComponent(deviceId)}/web-activity`);
+    return ApiClient.request<WebActivity[]>(`/devices/${encodeURIComponent(deviceId)}/web-activity`);
   }
 
   static async getFileActivity(deviceId: string): Promise<FileActivity[]> {
-    return this.request<FileActivity[]>(`/devices/${encodeURIComponent(deviceId)}/file-activity`);
+    return ApiClient.request<FileActivity[]>(`/devices/${encodeURIComponent(deviceId)}/file-activity`);
   }
 
   // Schedules
   static async getSchedules(labId: string): Promise<LabSchedule[]> {
-    return this.request<LabSchedule[]>(`/labs/${encodeURIComponent(labId)}/schedules`);
+    return ApiClient.request<LabSchedule[]>(`/labs/${encodeURIComponent(labId)}/schedules`);
   }
 
   static async createSchedule(labId: string, payload: LabScheduleCreate): Promise<LabSchedule> {
-    return this.request<LabSchedule>(`/labs/${encodeURIComponent(labId)}/schedules`, {
+    return ApiClient.request<LabSchedule>(`/labs/${encodeURIComponent(labId)}/schedules`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   }
 
   static async updateSchedule(scheduleId: string, payload: LabScheduleCreate): Promise<LabSchedule> {
-    return this.request<LabSchedule>(`/schedules/${encodeURIComponent(scheduleId)}`, {
+    return ApiClient.request<LabSchedule>(`/schedules/${encodeURIComponent(scheduleId)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
   }
 
   static async deleteSchedule(scheduleId: string): Promise<void> {
-    await this.request<unknown>(`/schedules/${encodeURIComponent(scheduleId)}`, {
+    await ApiClient.request<unknown>(`/schedules/${encodeURIComponent(scheduleId)}`, {
       method: 'DELETE',
     });
   }
@@ -385,21 +680,21 @@ export class ApiClient {
     if (params?.limit != null) query.set('limit', String(params.limit));
     if (params?.offset != null) query.set('offset', String(params.offset));
     const qs = query.toString();
-    return this.request<MonitoringPolicy[]>(`/policies${qs ? `?${qs}` : ''}`);
+    return ApiClient.request<MonitoringPolicy[]>(`/policies${qs ? `?${qs}` : ''}`);
   }
 
   static async getPolicy(policyId: string): Promise<MonitoringPolicy> {
-    return this.request<MonitoringPolicy>(`/policies/${encodeURIComponent(policyId)}`);
+    return ApiClient.request<MonitoringPolicy>(`/policies/${encodeURIComponent(policyId)}`);
   }
 
   static async getLabEffectivePolicy(labId: string): Promise<MonitoringPolicy | null> {
-    return this.request<MonitoringPolicy | null>(
+    return ApiClient.request<MonitoringPolicy | null>(
       `/labs/${encodeURIComponent(labId)}/effective-policy`,
     );
   }
 
-  static async createPolicy(payload: MonitoringPolicyCreate): Promise<PolicyMutationResponse> {
-    return this.request<PolicyMutationResponse>('/policies', {
+  static async createPolicy(payload: MonitoringPolicyCreate | PolicyInput): Promise<PolicyMutationResponse> {
+    return ApiClient.request<PolicyMutationResponse>('/policies', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -409,7 +704,7 @@ export class ApiClient {
     policyId: string,
     payload: MonitoringPolicyCreate,
   ): Promise<PolicyMutationResponse> {
-    return this.request<PolicyMutationResponse>(`/policies/${encodeURIComponent(policyId)}`, {
+    return ApiClient.request<PolicyMutationResponse>(`/policies/${encodeURIComponent(policyId)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
@@ -419,7 +714,7 @@ export class ApiClient {
     policyId: string,
     enabled: boolean,
   ): Promise<PolicyStatusUpdateResponse> {
-    return this.request<PolicyStatusUpdateResponse>(
+    return ApiClient.request<PolicyStatusUpdateResponse>(
       `/policies/${encodeURIComponent(policyId)}/status`,
       {
         method: 'PATCH',
@@ -429,14 +724,14 @@ export class ApiClient {
   }
 
   static async archivePolicy(policyId: string): Promise<PolicyArchiveResponse> {
-    return this.request<PolicyArchiveResponse>(`/policies/${encodeURIComponent(policyId)}`, {
+    return ApiClient.request<PolicyArchiveResponse>(`/policies/${encodeURIComponent(policyId)}`, {
       method: 'DELETE',
     });
   }
 
   // Statistics & Audit Logs
   static async getDashboardStats(): Promise<DashboardStats> {
-    return this.request<DashboardStats>('/dashboard/stats');
+    return ApiClient.request<DashboardStats>('/dashboard/stats');
   }
 
   static async getAuditLogs(params?: {
@@ -451,7 +746,7 @@ export class ApiClient {
     if (params?.lab_id) query.set('lab_id', params.lab_id);
     if (params?.resource_type) query.set('resource_type', params.resource_type);
     const qs = query.toString();
-    return this.request<AuditLogItem[]>(`/audit-logs${qs ? `?${qs}` : ''}`);
+    return ApiClient.request<AuditLogItem[]>(`/audit-logs${qs ? `?${qs}` : ''}`);
   }
 
   // Energy Analytics
@@ -479,11 +774,11 @@ export class ApiClient {
     if (params?.tariff_per_kwh != null) query.set('tariff_per_kwh', String(params.tariff_per_kwh));
     if (params?.currency) query.set('currency', params.currency);
     const qs = query.toString();
-    return this.request<EnergyAnalyticsResponse>(`/analytics/energy${qs ? `?${qs}` : ''}`);
+    return ApiClient.request<EnergyAnalyticsResponse>(`/analytics/energy${qs ? `?${qs}` : ''}`);
   }
 
   static async estimateEnergy(payload: EnergyEstimationRequest): Promise<EnergyEstimationResponse> {
-    return this.request<EnergyEstimationResponse>('/analytics/energy/admin-estimate', {
+    return ApiClient.request<EnergyEstimationResponse>('/analytics/energy/admin-estimate', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -492,7 +787,7 @@ export class ApiClient {
   // Presence Diagnostics (Phase 3)
   static async getPresenceDiagnostics(deviceId?: string): Promise<PresenceDiagnosticsResponse> {
     const qs = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : '';
-    return this.request<PresenceDiagnosticsResponse>(`/diagnostics/presence${qs}`);
+    return ApiClient.request<PresenceDiagnosticsResponse>(`/diagnostics/presence${qs}`);
   }
 
   // Real-Time Alerts (Phase 2 & 3)
@@ -517,17 +812,17 @@ export class ApiClient {
     if (params?.offset != null) query.set('offset', String(params.offset));
 
     const qs = query.toString();
-    return this.request<AlertsListResponse>(`/alerts${qs ? `?${qs}` : ''}`);
+    return ApiClient.request<AlertsListResponse>(`/alerts${qs ? `?${qs}` : ''}`);
   }
 
   static async acknowledgeAlert(alertId: string): Promise<Alert> {
-    return this.request<Alert>(`/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
+    return ApiClient.request<Alert>(`/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
       method: 'POST',
     });
   }
 
   static async resolveAlert(alertId: string): Promise<Alert> {
-    return this.request<Alert>(`/alerts/${encodeURIComponent(alertId)}/resolve`, {
+    return ApiClient.request<Alert>(`/alerts/${encodeURIComponent(alertId)}/resolve`, {
       method: 'POST',
     });
   }
@@ -541,7 +836,7 @@ export class ApiClient {
     if (params?.limit != null) query.set('limit', String(params.limit));
     if (params?.offset != null) query.set('offset', String(params.offset));
     const qs = query.toString();
-    return this.request<WorkstationOverride[]>(
+    return ApiClient.request<WorkstationOverride[]>(
       `/devices/${encodeURIComponent(deviceId)}/overrides${qs ? `?${qs}` : ''}`,
     );
   }
@@ -550,7 +845,7 @@ export class ApiClient {
     deviceId: string,
     payload: WorkstationOverrideCreate,
   ): Promise<WorkstationOverride> {
-    return this.request<WorkstationOverride>(
+    return ApiClient.request<WorkstationOverride>(
       `/devices/${encodeURIComponent(deviceId)}/overrides`,
       {
         method: 'POST',
@@ -560,7 +855,7 @@ export class ApiClient {
   }
 
   static async cancelOverride(overrideId: string): Promise<OverrideCancelResponse> {
-    return this.request<OverrideCancelResponse>(
+    return ApiClient.request<OverrideCancelResponse>(
       `/overrides/${encodeURIComponent(overrideId)}`,
       {
         method: 'DELETE',
@@ -572,7 +867,7 @@ export class ApiClient {
     overrideId: string,
     payload: WorkstationOverrideExtend,
   ): Promise<WorkstationOverride> {
-    return this.request<WorkstationOverride>(
+    return ApiClient.request<WorkstationOverride>(
       `/overrides/${encodeURIComponent(overrideId)}/extend`,
       {
         method: 'POST',
@@ -599,7 +894,7 @@ export class ApiClient {
     }
     if (params?.search?.trim()) query.set('search', params.search.trim());
     const qs = query.toString();
-    return this.request<ReportResponse>(`/analytics/reports${qs ? `?${qs}` : ''}`);
+    return ApiClient.request<ReportResponse>(`/analytics/reports${qs ? `?${qs}` : ''}`);
   }
 
   // Restricted Application Policies & Security Events
@@ -613,13 +908,13 @@ export class ApiClient {
     if (params?.limit != null) query.set('limit', String(params.limit));
     if (params?.offset != null) query.set('offset', String(params.offset));
     const qs = query.toString();
-    return this.request<RestrictedApplicationListResponse>(
+    return ApiClient.request<RestrictedApplicationListResponse>(
       `/security/restricted-applications${qs ? `?${qs}` : ''}`,
     );
   }
 
   static async getRestrictedApplication(policyId: string): Promise<RestrictedApplication> {
-    return this.request<RestrictedApplication>(
+    return ApiClient.request<RestrictedApplication>(
       `/security/restricted-applications/${encodeURIComponent(policyId)}`,
     );
   }
@@ -627,7 +922,7 @@ export class ApiClient {
   static async createRestrictedApplication(
     payload: RestrictedApplicationCreate,
   ): Promise<RestrictedApplication> {
-    return this.request<RestrictedApplication>('/security/restricted-applications', {
+    return ApiClient.request<RestrictedApplication>('/security/restricted-applications', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -637,7 +932,7 @@ export class ApiClient {
     policyId: string,
     payload: RestrictedApplicationUpdate,
   ): Promise<RestrictedApplication> {
-    return this.request<RestrictedApplication>(
+    return ApiClient.request<RestrictedApplication>(
       `/security/restricted-applications/${encodeURIComponent(policyId)}`,
       {
         method: 'PATCH',
@@ -649,7 +944,7 @@ export class ApiClient {
   static async deleteRestrictedApplication(
     policyId: string,
   ): Promise<RestrictedApplicationDeleteResponse> {
-    return this.request<RestrictedApplicationDeleteResponse>(
+    return ApiClient.request<RestrictedApplicationDeleteResponse>(
       `/security/restricted-applications/${encodeURIComponent(policyId)}`,
       {
         method: 'DELETE',
@@ -673,7 +968,7 @@ export class ApiClient {
     if (params?.limit != null) query.set('limit', String(params.limit));
     if (params?.offset != null) query.set('offset', String(params.offset));
     const qs = query.toString();
-    return this.request<SecurityEventListResponse>(`/security/events${qs ? `?${qs}` : ''}`);
+    return ApiClient.request<SecurityEventListResponse>(`/security/events${qs ? `?${qs}` : ''}`);
   }
 
   // Authoritative Practical & Lab Activity Reports
@@ -693,7 +988,7 @@ export class ApiClient {
     if (params?.limit != null) query.set('limit', String(params.limit));
     if (params?.offset != null) query.set('offset', String(params.offset));
     const qs = query.toString();
-    return this.request<ActivityReportResponse>(`/activity/reports${qs ? `?${qs}` : ''}`);
+    return ApiClient.request<ActivityReportResponse>(`/activity/reports${qs ? `?${qs}` : ''}`);
   }
 }
 

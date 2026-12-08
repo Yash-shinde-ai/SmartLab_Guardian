@@ -4,12 +4,13 @@ import os
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
+from ..core.agent_auth import check_agent_token, enforcement_enabled, has_device_credential
 from ..core.database import get_db as _core_get_db
 from ..models.models import AdminAccessEvent, AdminAccount, AdminLabAssignment, AdminSession, AuthFailureRecord, AuthorizationAuditEvent, Device, Lab
-from ..schemas.auth import AdminAccessAttemptCreate, AdminLoginCreate
+from ..schemas.auth import AdminAccessAttemptCreate, AdminLoginCreate, BrowserLoginCreate
 from ..services.auth import AuthService
 from ..services.connection_manager import manager
 
@@ -18,6 +19,7 @@ auth_service = AuthService()
 failures: dict[str, list[float]] = {}
 auth_logger = logging.getLogger("backend.auth")
 DASHBOARD_IDENTITY = "WEB_DASHBOARD"
+BROWSER_DEVICE_ID = DASHBOARD_IDENTITY
 _DUMMY_SCRYPT_HASH = "scrypt$16384$8$1$00000000000000000000000000000000$00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 
 
@@ -110,13 +112,22 @@ def device_or_404(db: Session, device_id: str) -> Device:
 
 
 @router.post("/admin/access-attempt")
-def create_access_attempt(payload: AdminAccessAttemptCreate, db: Session = Depends(get_db)) -> dict[str, str]:
+def create_access_attempt(
+    payload: AdminAccessAttemptCreate,
+    db: Session = Depends(get_db),
+    x_smartlab_agent_token: str | None = Header(default=None),
+    x_device_token: str | None = Header(default=None),
+) -> dict[str, str]:
     requested_identity = payload.device_id.strip()
     if requested_identity == DASHBOARD_IDENTITY:
         db_device_id: str | None = None
         pc_number = DASHBOARD_IDENTITY
         lab_name = DASHBOARD_IDENTITY
     else:
+        device = db.get(Device, requested_identity)
+        presented_token = x_smartlab_agent_token or x_device_token
+        if presented_token or enforcement_enabled() or (device is not None and bool(getattr(device, "credential_hash", None))):
+            check_agent_token(requested_identity, presented_token, db)
         device = device_or_404(db, requested_identity)
         db_device_id = device.device_id
         pc_number = device.pc_number
@@ -155,6 +166,8 @@ def cancel_access_attempt(
     device_id: str | None = Query(default=None),
     payload: dict[str, Any] | None = Body(default=None),
     db: Session = Depends(get_db),
+    x_smartlab_agent_token: str | None = Header(default=None),
+    x_device_token: str | None = Header(default=None),
 ) -> dict[str, str]:
     event = db.get(AdminAccessEvent, event_id)
     if event is None:
@@ -163,6 +176,11 @@ def cancel_access_attempt(
     event_identity = event.client_identity if event.client_identity != "WORKSTATION" else (event.device_id or DASHBOARD_IDENTITY)
     if requested_device_id and event_identity != requested_device_id.strip():
         raise HTTPException(status_code=400, detail="Access event does not match device")
+    if event.device_id is not None:
+        device = db.get(Device, event.device_id)
+        presented_token = x_smartlab_agent_token or x_device_token
+        if presented_token or enforcement_enabled() or (device is not None and bool(getattr(device, "credential_hash", None))):
+            check_agent_token(event.device_id, presented_token, db)
     now_utc = datetime.now(timezone.utc)
     if event.status == "PENDING" and now_utc >= _as_utc(event.attempted_at) + timedelta(seconds=_access_attempt_ttl_seconds()):
         event.status = "EXPIRED"
@@ -175,29 +193,15 @@ def cancel_access_attempt(
     return {"status": "CANCELLED"}
 
 
-@router.post("/auth/admin/login")
-async def admin_login(
-    payload: AdminLoginCreate,
+async def _authorize_login(
+    payload: BrowserLoginCreate,
     request: Request,
-    db: Session = Depends(get_db),
-) -> dict[str, str | int]:
-    event = db.get(AdminAccessEvent, payload.event_id)
-    if event is None:
-        raise HTTPException(status_code=400, detail="Invalid access event")
-    requested_identity = payload.device_id.strip()
-    event_identity = event.client_identity if event.client_identity != "WORKSTATION" else (event.device_id or DASHBOARD_IDENTITY)
-    if event_identity != requested_identity:
-        raise HTTPException(status_code=400, detail="Access event does not match device")
-
-    now_utc = datetime.now(timezone.utc)
-    if event.status == "PENDING" and now_utc >= _as_utc(event.attempted_at) + timedelta(seconds=_access_attempt_ttl_seconds()):
-        event.status = "EXPIRED"
-        db.commit()
-        raise HTTPException(status_code=400, detail="Access event has expired")
-    if event.status != "PENDING":
-        raise HTTPException(status_code=409, detail=f"Access event cannot be used in state '{event.status}'")
-
+    db: Session,
+    event: AdminAccessEvent | None,
+    requested_identity: str,
+) -> AdminAccount:
     account = db.query(AdminAccount).filter_by(username=payload.username).first()
+    now_utc = datetime.now(timezone.utc)
     now_ts = now_utc.timestamp()
     window_start = now_utc - timedelta(minutes=auth_service.lock_minutes)
     client_ip = _extract_client_ip(request)
@@ -244,9 +248,10 @@ async def admin_login(
     if not valid:
         failures[payload.username].append(now_ts)
         try:
-            event.status = "FAILED"
-            if account is not None:
-                event.admin_id = account.admin_id
+            if event is not None:
+                event.status = "FAILED"
+                if account is not None:
+                    event.admin_id = account.admin_id
             db.add(AuthFailureRecord(
                 username=payload.username,
                 client_ip=client_ip,
@@ -264,9 +269,10 @@ async def admin_login(
             from ..models.models import Alert
             from ..schemas.alerts import AlertResponse
 
-            device = db.get(Device, event.device_id) if event.device_id else None
+            event_dev_id = event.device_id if event else None
+            device = db.get(Device, event_dev_id) if event_dev_id else None
             resolved_lab_id = device.lab_id if device else None
-            resolved_lab_name = device.lab_name if device else event.lab_name
+            resolved_lab_name = device.lab_name if device else (event.lab_name if event else requested_identity)
             if device is not None and resolved_lab_id is None and device.lab_name:
                 resolved_lab = db.get(Lab, device.lab_name) or db.query(Lab).filter_by(name=device.lab_name).first()
                 if resolved_lab is not None:
@@ -274,10 +280,10 @@ async def admin_login(
                     resolved_lab_name = resolved_lab.name
             sec_alert = Alert(
                 alert_id=str(uuid.uuid4()),
-                device_id=event.device_id,
+                device_id=event_dev_id,
                 lab_id=resolved_lab_id,
                 title="Unauthorized Access Attempt",
-                description=f"Unauthorized administrator login attempt with username '{payload.username}' on workstation {event.pc_number or requested_identity}.",
+                description=f"Unauthorized administrator login attempt with username '{payload.username}' on workstation {(event.pc_number if event else None) or requested_identity}.",
                 severity="CRITICAL",
                 category="Security",
                 status="OPEN",
@@ -292,7 +298,7 @@ async def admin_login(
             alert_res = AlertResponse(
                 alert_id=sec_alert.alert_id,
                 device_id=sec_alert.device_id,
-                pc_number=device.pc_number if device else event.pc_number,
+                pc_number=device.pc_number if device else (event.pc_number if event else None),
                 lab_id=sec_alert.lab_id,
                 lab_name=resolved_lab_name,
                 title=sec_alert.title,
@@ -323,9 +329,20 @@ async def admin_login(
 
         raise HTTPException(status_code=401, detail="Invalid administrator credentials")
 
-    failures.pop(payload.username, None)
+    return account
+
+
+def _complete_login(
+    db: Session,
+    account: AdminAccount,
+    event: AdminAccessEvent,
+    requested_identity: str,
+    response: Response,
+) -> dict[str, str]:
+    now_utc = datetime.now(timezone.utc)
+    failures.pop(account.username, None)
     db.query(AuthFailureRecord).filter(
-        AuthFailureRecord.username == payload.username,
+        AuthFailureRecord.username == account.username,
         AuthFailureRecord.cleared_at.is_(None),
     ).update({"cleared_at": now_utc}, synchronize_session=False)
 
@@ -335,6 +352,7 @@ async def admin_login(
     event.admin_id = account.admin_id
     event.role = account.role
     db.commit()
+    response.headers["Cache-Control"] = "no-store"
     return {
         "admin_session_id": session.admin_session_id,
         "admin_id": account.admin_id,
@@ -343,6 +361,64 @@ async def admin_login(
         "role": account.role,
         "expires_at": session.expires_at.isoformat(),
     }
+
+
+@router.post("/auth/admin/login")
+async def admin_login(
+    payload: AdminLoginCreate,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    event = db.get(AdminAccessEvent, payload.event_id)
+    if event is None:
+        raise HTTPException(status_code=400, detail="Invalid access event")
+    requested_identity = payload.device_id.strip()
+    event_identity = event.client_identity if event.client_identity != "WORKSTATION" else (event.device_id or DASHBOARD_IDENTITY)
+    if event_identity != requested_identity:
+        raise HTTPException(status_code=400, detail="Access event does not match device")
+
+    now_utc = datetime.now(timezone.utc)
+    if event.status == "PENDING" and now_utc >= _as_utc(event.attempted_at) + timedelta(seconds=_access_attempt_ttl_seconds()):
+        event.status = "EXPIRED"
+        db.commit()
+        raise HTTPException(status_code=400, detail="Access event has expired")
+    if event.status != "PENDING":
+        raise HTTPException(status_code=409, detail=f"Access event cannot be used in state '{event.status}'")
+
+    account = await _authorize_login(payload, request, db, event, requested_identity)
+    return _complete_login(db, account, event, requested_identity, response)
+
+
+@router.post("/auth/browser/login")
+async def browser_login(
+    payload: BrowserLoginCreate,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    account = await _authorize_login(payload, request, db, None, DASHBOARD_IDENTITY)
+    event = AdminAccessEvent(
+        event_id=str(uuid.uuid4()),
+        device_id=None,
+        client_identity=DASHBOARD_IDENTITY,
+        pc_number="DASHBOARD",
+        lab_name="Administration",
+        attempted_at=datetime.now(timezone.utc),
+        status="PENDING",
+    )
+    db.add(event)
+    return _complete_login(db, account, event, DASHBOARD_IDENTITY, response)
+
+
+@router.get("/auth/admin/session")
+def browser_session(response: Response, session: AdminSession = Depends(require_session), db: Session = Depends(get_db)) -> dict[str, str]:
+    account = db.get(AdminAccount, session.admin_id)
+    expires_at = session.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    response.headers["Cache-Control"] = "no-store"
+    return {"admin_id": account.admin_id, "username": account.username, "role": account.role, "expires_at": expires_at.isoformat()}
 
 
 @router.post("/auth/admin/logout")

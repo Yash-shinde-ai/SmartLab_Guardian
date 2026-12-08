@@ -1,0 +1,13 @@
+.git
+.venv
+**/__pycache__
+**/node_modules
+dashboard/dist
+*.db
+.env
+deploy/*.env
+backups
+logs
+agent
+browser-extension
+ml

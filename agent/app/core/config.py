@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import os
 from pathlib import Path
@@ -75,6 +75,14 @@ class AgentConfig:
     heartbeat_timeout: float = 30.0
     admin_access_attempt_ttl_seconds: int = 300
     dashboard_login_url: str = "http://localhost:5173/login"
+    enforcement_enabled: bool = False
+    session_monitor_enabled: bool = True
+    vision_enabled: bool = False
+    vision_interval: float = 5.0
+    vision_detector: str = ""
+    vision_camera_index: int = 0
+    ca_bundle: str = ""
+    agent_token: str = field(default="", repr=False)
 
     @classmethod
     def from_environment(cls, env_file: str | Path | None = None) -> "AgentConfig":
@@ -135,6 +143,14 @@ class AgentConfig:
                 "SMARTLAB_DASHBOARD_LOGIN_URL",
                 "http://localhost:5173/login",
             ).strip(),
+            enforcement_enabled=read_bool("SMARTLAB_ENFORCEMENT_ENABLED", False),
+            session_monitor_enabled=read_bool("SMARTLAB_SESSION_MONITOR_ENABLED", True),
+            vision_enabled=read_bool("SMARTLAB_VISION_ENABLED", False),
+            vision_interval=max(1.0, float(os.getenv("SMARTLAB_VISION_INTERVAL", "5"))),
+            vision_detector=os.getenv("SMARTLAB_VISION_DETECTOR", "").strip(),
+            vision_camera_index=max(0, int(os.getenv("SMARTLAB_VISION_CAMERA_INDEX", "0"))),
+            ca_bundle=os.getenv("SMARTLAB_CA_BUNDLE", "").strip(),
+            agent_token=os.getenv("SMARTLAB_AGENT_TOKEN", "").strip(),
         )
         config.validate()
         return config
@@ -154,6 +170,8 @@ class AgentConfig:
             raise ValueError("heartbeat_interval must be positive and heartbeat_timeout must exceed heartbeat_interval")
         if self.admin_access_attempt_ttl_seconds <= 0:
             raise ValueError("admin_access_attempt_ttl_seconds must be positive")
+        if self.ca_bundle and not Path(self.ca_bundle).is_file():
+            raise ValueError("SMARTLAB_CA_BUNDLE must point to a certificate file")
         if not self.buffer_path.name:
             raise ValueError("buffer_path must name a file")
         if self.file_monitor_enabled and not self.file_monitor_paths:

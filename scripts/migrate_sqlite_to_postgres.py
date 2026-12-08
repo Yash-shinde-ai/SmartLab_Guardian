@@ -77,6 +77,20 @@ _LEGACY_SOURCE_COLUMN_NULLABILITY: dict[tuple[str, str], bool] = {
 _LEGACY_SOURCE_OMITTED_UNIQUES: dict[str, set[tuple[str, ...]]] = {
     "devices": {("device_token_hash",)},
 }
+# Columns added by Classroom migrations (009-011) after b7e34a9c1d20; omitted so
+# _model_metadata() stays aligned with the historical TARGET_REVISION snapshot.
+_POST_B7_EXCLUDED_COLUMNS: dict[str, set[str]] = {
+    "labs": {
+        "exam_mode",
+        "exam_started_at",
+        "exam_restricted_applications",
+        "exam_restricted_domains",
+        "exam_started_by",
+        "vision_enabled",
+    },
+    "devices": {"credential_hash", "enrolled_at", "agent_version"},
+    "monitoring_policies": {"restricted_applications", "restricted_domains", "enforce_restrictions"},
+}
 
 
 class MigrationPreflightError(RuntimeError):
@@ -138,7 +152,10 @@ def _model_metadata() -> MetaData:
     # This transfer tool intentionally targets the pre-security b7 schema.
     metadata = MetaData()
     for table_name in TABLE_ORDER:
-        Base.metadata.tables[table_name].to_metadata(metadata)
+        table = Base.metadata.tables[table_name].to_metadata(metadata)
+        for column_name in _POST_B7_EXCLUDED_COLUMNS.get(table_name, ()):
+            if column_name in table.c:
+                table._columns.remove(table.c[column_name])
     return metadata
 
 

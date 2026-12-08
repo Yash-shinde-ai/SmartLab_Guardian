@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Navigate, useNavigate } from 'react-router-dom';
 import {
   Activity,
   ArrowRight,
@@ -14,43 +14,52 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { ApiClient } from '../services/api';
+import { ApiClient, ApiError } from '../services/api';
+import { useToken } from '../services/session';
 import { getDefaultHomeRoute } from '../utils/roles';
 
+const featureTiles = [
+  { icon: <Monitor size={20} />, title: 'Real-time Monitoring', text: 'Track workstation activity, performance and availability.', tone: 'cyan' },
+  { icon: <Leaf size={20} />, title: 'Energy Optimization', text: 'Reduce unnecessary power consumption and operational costs.', tone: 'green' },
+  { icon: <ShieldCheck size={20} />, title: 'Privacy First', text: 'Your data and systems remain secure and private.', tone: 'purple' },
+  { icon: <BarChart3 size={20} />, title: 'Intelligent Analytics', text: 'AI-powered insights for smarter lab management.', tone: 'blue' },
+];
+
 export default function Login() {
+  const token = useToken();
+  const navigate = useNavigate();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const navigate = useNavigate();
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  if (token && ApiClient.hasValidSession()) {
+    return <Navigate to={getDefaultHomeRoute(ApiClient.getCurrentRole())} replace />;
+  }
+
+  const handleLogin = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
     setError('');
     setLoading(true);
-
     try {
-      const res = await ApiClient.login({ username, password });
-      navigate(getDefaultHomeRoute(res?.role ?? ApiClient.getCurrentRole()));
-    } catch (err: any) {
-      const msg = err.message || '';
-      if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('404')) {
+      const res = await ApiClient.login({ username: username.trim(), password });
+      navigate(getDefaultHomeRoute(res?.role ?? ApiClient.getCurrentRole()), { replace: true });
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : '';
+      if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('HTTP 404')) {
         setError('Unable to reach authentication service.');
       } else {
-        setError(msg || 'Authentication failed. Please verify your credentials.');
+        setError(
+          cause instanceof ApiError
+            ? cause.message
+            : msg || 'Authentication failed. Please verify your credentials.',
+        );
       }
     } finally {
       setLoading(false);
     }
   };
-
-  const featureTiles = [
-    { icon: <Monitor size={20} />, title: 'Real-time Monitoring', text: 'Track workstation activity, performance and availability.', tone: 'cyan' },
-    { icon: <Leaf size={20} />, title: 'Energy Optimization', text: 'Reduce unnecessary power consumption and operational costs.', tone: 'green' },
-    { icon: <ShieldCheck size={20} />, title: 'Privacy First', text: 'Your data and systems remain secure and private.', tone: 'purple' },
-    { icon: <BarChart3 size={20} />, title: 'Intelligent Analytics', text: 'AI-powered insights for smarter lab management.', tone: 'blue' },
-  ];
 
   return (
     <div className="auth-shell">

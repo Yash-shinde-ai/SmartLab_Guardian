@@ -1,17 +1,28 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
+import logging
 import math
+import os
+from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .core.database import SessionLocal, commit_with_rollback, get_db as _core_get_db
+from .core.agent_auth import check_agent_token, configured_tokens, enforcement_enabled, hash_token, production as is_production
+from .core.config import ALLOWED_ORIGINS
+from .core.database import SessionLocal, commit_with_rollback, get_db as _core_get_db, require_current_schema
 from .core.freshness import FUTURE_CLOCK_SKEW_SECONDS, TELEMETRY_FRESH_SECONDS
+from .core.maintenance import MaintenanceWorker
+from .core.observability import configure_logging, notify
+from .core.production import enforce as enforce_production
 from .services.device_sessions import resolve_device_session_id
 from .services.activity_attribution import attribute_activity
 from .models.models import (
@@ -31,7 +42,6 @@ from .models.models import (
     WorkstationEnrollment,
     WorkstationStateHistory,
 )
-import os
 from .services.intelligence import (
     WorkstationIntelligenceEngine,
     get_latest_activity,
@@ -66,52 +76,85 @@ from .services.device_auth import (
 )
 from .api.monitoring import router as monitoring_router
 from .api.maintenance import router as maintenance_router
+from .api.admin_overview import router as admin_overview_router
+from .api.agent_control import router as agent_control_router
+from .api.assistant import router as assistant_router
+from .api.browser_visits import router as browser_visits_router
 from .api.auth import require_lab_access, require_roles, require_session, router as auth_router
 from .api.device_tokens import authorize_device_registration, router as device_tokens_router
 from .api.decision import router as decision_router
+from .api.intelligence import router as intelligence_router
 from .api.shutdown import router as shutdown_router
 from .api.ws import router as ws_router
-from .api.assistant import router as assistant_router
 from .api.analytics import router as analytics_router
 from .api.presence_diagnostics import router as presence_diagnostics_router
 from .api.alerts import router as alerts_router
 from .api.workstation_enrollment import router as workstation_enrollment_router
 from .api.security import router as security_router
 from .api.activity import router as activity_router
+from .api.attendance import router as attendance_router
+from .api.command_center import router as command_center_router
+from .api.enrollment import router as enrollment_router
+from .api.help_requests import admin_router as help_admin_router, agent_router as help_agent_router
+from .api.vision import admin_router as vision_admin_router, agent_router as vision_agent_router
 from .services.energy_analytics import EnergyAnalyticsService
 from .services.connection_manager import manager
 from .services.security_retention import configured_retention_days, run_security_event_retention
-import logging
-from fastapi.exception_handlers import request_validation_exception_handler
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-
-from .core.config import ALLOWED_ORIGINS
 
 api_logger = logging.getLogger("backend.api")
+logger = logging.getLogger("smartlab.api")
+maintenance = MaintenanceWorker()
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    configure_logging()
+    enforce_production()
+    maintenance.start()
     retention_days = configured_retention_days()
     task = asyncio.create_task(run_security_event_retention(retention_days))
     application.state.security_event_retention_task = task
+    logger.info("SmartLab Guardian API started")
     try:
         yield
     finally:
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+        maintenance.stop()
 
 
-app = FastAPI(title="SmartLab Guardian API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="SmartLab Guardian API", version="1.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(ALLOWED_ORIGINS),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Device-Token", "X-Enrollment-Key"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Device-Token",
+        "X-SmartLab-Agent-Token",
+        "X-SmartLab-Browser-Token",
+        "X-Enrollment-Key",
+    ],
 )
+
+
+@app.middleware("http")
+async def guard_responses(request: Request, call_next):
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        notify(f"error:{request.url.path}", f"Server error on {request.method} {request.url.path}. See backend.log.")
+        raise
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
 
 
 @app.exception_handler(RequestValidationError)
@@ -124,13 +167,18 @@ async def validation_exception_handler(request, exc: RequestValidationError):
     api_logger.warning("Validation error on %s %s: %s", request.method, request.url.path, safe_errors)
     return JSONResponse(status_code=422, content={"detail": safe_errors})
 
+
 app.include_router(monitoring_router)
 app.include_router(maintenance_router)
+app.include_router(admin_overview_router)
+app.include_router(agent_control_router)
+app.include_router(assistant_router)
+app.include_router(browser_visits_router)
 app.include_router(auth_router)
 app.include_router(decision_router)
+app.include_router(intelligence_router)
 app.include_router(shutdown_router)
 app.include_router(ws_router)
-app.include_router(assistant_router)
 app.include_router(analytics_router)
 app.include_router(presence_diagnostics_router)
 app.include_router(alerts_router)
@@ -138,6 +186,13 @@ app.include_router(device_tokens_router)
 app.include_router(workstation_enrollment_router)
 app.include_router(security_router)
 app.include_router(activity_router)
+app.include_router(attendance_router)
+app.include_router(command_center_router)
+app.include_router(enrollment_router)
+app.include_router(help_admin_router)
+app.include_router(help_agent_router)
+app.include_router(vision_admin_router)
+app.include_router(vision_agent_router)
 
 
 def get_db():
@@ -145,7 +200,13 @@ def get_db():
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+def health(db: Session = Depends(get_db)) -> dict[str, str]:
+    try:
+        require_current_schema(db)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "Database unavailable") from exc
     return {"status": "ok"}
 
 
@@ -185,6 +246,7 @@ def list_labs(
 async def register_device(
     payload: DeviceRegister,
     x_device_token: str | None = Header(default=None, alias="X-Device-Token"),
+    x_smartlab_agent_token: str | None = Header(default=None, alias="X-SmartLab-Agent-Token"),
     x_enrollment_key: str | None = Header(default=None, alias="X-Enrollment-Key"),
     authorization: str | None = Header(default=None, alias="Authorization"),
     db: Session = Depends(_core_get_db),
@@ -192,17 +254,50 @@ async def register_device(
     validate_device_identity_allowed(payload.device_id)
     device = db.get(Device, payload.device_id)
     if device is not None and device.decommissioned_at is not None:
+        if x_smartlab_agent_token is not None:
+            raise HTTPException(status_code=403, detail="This workstation has been decommissioned.")
         raise HTTPException(status_code=410, detail="Workstation has been decommissioned")
-    existing_lab = db.get(Lab, payload.lab_name) or db.query(Lab).filter_by(name=payload.lab_name).first()
-    admin_session = authorize_device_registration(
-        db,
-        device,
-        payload.device_id,
-        existing_lab,
-        x_device_token=x_device_token,
-        x_enrollment_key=x_enrollment_key,
-        authorization=authorization,
+
+    agent_tokens_map = configured_tokens()
+    uses_agent_token_flow = bool(
+        x_smartlab_agent_token is not None
+        or agent_tokens_map
+        or (device is not None and device.credential_hash)
     )
+    existing_lab = db.get(Lab, payload.lab_name) or db.query(Lab).filter_by(name=payload.lab_name).first()
+    admin_session = None
+    if uses_agent_token_flow and not x_enrollment_key and not x_device_token and not authorization:
+        check_agent_token(payload.device_id, x_smartlab_agent_token, db)
+        if device is not None and device.credential_hash:
+            device.agent_version = payload.agent_version or device.agent_version
+            device.last_seen_at = datetime.now(timezone.utc)
+            commit_with_rollback(db)
+            db.refresh(device)
+            return {
+                "device_id": device.device_id,
+                "pc_number": device.pc_number,
+                "device_name": device.device_name,
+                "hostname": device.hostname,
+                "details": device.details,
+                "lab_name": device.lab_name,
+                "lab_id": device.lab_id,
+                "agent_version": device.agent_version,
+                "last_seen_at": device.last_seen_at,
+                "device_token": None,
+                "token_issued": False,
+            }
+    elif not x_enrollment_key and not x_device_token and not authorization and is_production():
+        raise HTTPException(status_code=401, detail="Invalid workstation credential.")
+    else:
+        admin_session = authorize_device_registration(
+            db,
+            device,
+            payload.device_id,
+            existing_lab,
+            x_device_token=x_device_token,
+            x_enrollment_key=x_enrollment_key,
+            authorization=authorization,
+        )
 
     enrollment = db.get(WorkstationEnrollment, payload.device_id)
     if enrollment is not None and device is not None and device.device_token_hash is None:
@@ -224,7 +319,6 @@ async def register_device(
             lab = Lab(lab_id=payload.lab_name, name=payload.lab_name)
             db.add(lab)
             db.flush()
-
     if device is None:
         device = Device(**payload.model_dump(), hostname=payload.device_name, lab_id=lab.lab_id)
         db.add(device)
@@ -237,7 +331,7 @@ async def register_device(
         device.hostname = payload.device_name
     # Prevent an authenticated Agent from overwriting dashboard-managed workstation metadata.
 
-    if device.device_token_hash is None:
+    if device.device_token_hash is None and not uses_agent_token_flow:
         raw_device_token, _ = issue_token_for_device(device)
         token_issued = True
         if admin_session is not None:
@@ -991,3 +1085,18 @@ def list_audit_logs(
         for r in records
     ]
 
+
+# --- Dashboard hosting: serve the built React app from the API so one HTTPS origin covers both. ---
+DASHBOARD_DIR = Path(os.getenv("SMARTLAB_DASHBOARD_DIR", Path(__file__).resolve().parents[2] / "dashboard" / "dist"))
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def dashboard(path: str):
+    if path.startswith(("api/", "health")) or not (DASHBOARD_DIR / "index.html").is_file():
+        raise HTTPException(404, "Not found")
+    root = DASHBOARD_DIR.resolve()
+    candidate = (root / path).resolve()
+    if path and candidate.is_file() and candidate.is_relative_to(root):
+        cache = "public, max-age=31536000, immutable" if "/assets/" in candidate.as_posix() else "no-cache"
+        return FileResponse(candidate, headers={"Cache-Control": cache})
+    return FileResponse(root / "index.html", headers={"Cache-Control": "no-cache"})

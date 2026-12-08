@@ -97,6 +97,9 @@ class BackendClient:
         device_token_path: str | Path | None = None,
         enrollment_code_path: str | Path | None = None,
         backoff_schedule: tuple[float, ...] = _RECOVERABLE_BACKOFF_SECONDS,
+        *,
+        agent_token: str = "",
+        ca_bundle: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.buffer = buffer
@@ -104,7 +107,15 @@ class BackendClient:
         self.restricted_applications_debounce_path = buffer.path.with_name("restricted-applications-debounce.json")
         self._restricted_applications_cache = self._read_restricted_applications_cache()
         self.timeout = timeout
-        self._client = httpx.Client(timeout=timeout, transport=transport)
+        self._agent_token = agent_token.strip()
+        # A private lab CA (self-hosted HTTPS) is trusted through SMARTLAB_CA_BUNDLE; otherwise the system store.
+        verify: Any = ca_bundle or True
+        self._client = httpx.Client(
+            timeout=timeout,
+            transport=transport,
+            follow_redirects=False,
+            verify=verify,
+        )
         self._last_status_code: int | None = None
         self._delivery_diagnostics_path = buffer.path.with_name("delivery-diagnostics.jsonl")
         self._delivery_diagnostics_lock = Lock()
@@ -131,6 +142,9 @@ class BackendClient:
         self._next_retry_at = 0.0
         self._last_logged_auth_key: tuple[str, str] | None = None
         self._load_device_token()
+        if not self._device_token and self._agent_token:
+            self._auth_state = AgentAuthState.AUTHENTICATED
+            self._auth_diagnostic = "Static agent token configured."
 
     @property
     def auth_state(self) -> AgentAuthState:
@@ -142,7 +156,7 @@ class BackendClient:
 
     @property
     def has_device_token(self) -> bool:
-        return bool(self._device_token)
+        return bool(self._device_token or self._agent_token)
 
     @property
     def is_auth_blocked(self) -> bool:
@@ -152,7 +166,7 @@ class BackendClient:
     def is_authenticated(self) -> bool:
         if self._auth_blocked:
             return False
-        return bool(self._device_token) or self._legacy_registered
+        return bool(self._device_token or self._agent_token) or self._legacy_registered
 
     def _log_delivery_failure(
         self,
@@ -201,6 +215,7 @@ class BackendClient:
             return None
         sensitive_values = (
             self._device_token,
+            self._agent_token or None,
             self._read_secret_file(self.enrollment_code_path),
         )
         for header in ("x-request-id", "x-correlation-id", "request-id"):
@@ -252,7 +267,7 @@ class BackendClient:
     def load_persisted_device_token(self) -> bool:
         """Reload a persisted token before lifecycle registration attempts."""
         self.sync_credentials_from_disk()
-        return self._device_token is not None
+        return bool(self._device_token or self._agent_token)
 
     def sync_credentials_from_disk(self) -> bool:
         """Detect newly written device.token or enrollment.code files and clear stale failure latches."""
@@ -311,7 +326,7 @@ class BackendClient:
     def _record_recoverable_success(self, *, device_authenticated: bool = False) -> None:
         self._recoverable_failures = 0
         self._next_retry_at = 0.0
-        if device_authenticated and (self._device_token or self._legacy_registered) and not self._auth_blocked:
+        if device_authenticated and (self._device_token or self._agent_token or self._legacy_registered) and not self._auth_blocked:
             self._auth_state = AgentAuthState.AUTHENTICATED
             self._auth_diagnostic = "Authenticated with backend."
 
@@ -362,6 +377,8 @@ class BackendClient:
     def _device_headers(self) -> dict[str, str]:
         if self._device_token:
             return {"X-Device-Token": self._device_token}
+        if self._agent_token:
+            return {"X-SmartLab-Agent-Token": self._agent_token}
         return {}
 
     def _record_registration_token(self, response: httpx.Response) -> bool:
@@ -587,7 +604,7 @@ class BackendClient:
 
         device_id = str(payload.get("device_id", "")).strip()
         lab_name = str(payload.get("lab_name", "")).strip() or None
-        if not self._device_token and device_id:
+        if not self._device_token and not self._agent_token and device_id:
             if self._exchange_enrollment_code(device_id, lab_name=lab_name):
                 if not self._confirm_enrollment(device_id):
                     return False
@@ -727,6 +744,13 @@ class BackendClient:
                 logger.warning("Temporary restricted-application policy cache could not be removed")
 
     def send_security_event(self, payload: dict[str, Any]) -> bool:
+        if "kind" in payload and "device_id" in payload:
+            device = quote(payload["device_id"], safe="")
+            return self._post(
+                f"/api/v1/agent/{device}/security-events",
+                payload,
+                "workstation_security_event",
+            )
         return self._post("/api/v1/security/events", payload, "security_event")
 
     def send_web_activity(self, payload: dict[str, Any]) -> bool:
@@ -745,6 +769,56 @@ class BackendClient:
             buffer_on_failure=False,
             include_event_id=False,
         )
+
+    def control_snapshot(self, device_id: str, event_id: str | None) -> dict[str, Any] | None:
+        if self._auth_blocked or not backend_url_uses_secure_transport(self.base_url):
+            return None
+        path = f"/api/v1/agent/{quote(device_id, safe='')}/control"
+        try:
+            response = self._client.get(
+                f"{self.base_url}{path}",
+                params={"event_id": event_id} if event_id else None,
+                headers=self._device_headers(),
+            )
+            response.raise_for_status()
+            result = response.json()
+            return result if isinstance(result, dict) else None
+        except (httpx.HTTPError, OSError, ValueError):
+            return None
+
+    def _agent_call(self, method: str, device_id: str, suffix: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Direct, unbuffered call: interactive features need an answer now or a clear failure."""
+        if self._auth_blocked or not backend_url_uses_secure_transport(self.base_url):
+            return None
+        path = f"/api/v1/agent/{quote(device_id, safe='')}{suffix}"
+        try:
+            response = self._client.request(
+                method,
+                f"{self.base_url}{path}",
+                json=payload,
+                headers=self._device_headers(),
+            )
+            response.raise_for_status()
+            result = response.json()
+            return result if isinstance(result, dict) else {}
+        except (httpx.HTTPError, OSError, ValueError):
+            return None
+
+    def command_result(self, device_id: str, command_id: str, status: str, result: str | None = None) -> bool:
+        suffix = f"/commands/{quote(command_id, safe='')}/result"
+        return self._agent_call("POST", device_id, suffix, {"status": status, "result": (result or "")[:255] or None}) is not None
+
+    def raise_hand(self, device_id: str, windows_user: str | None, message: str | None) -> dict[str, Any] | None:
+        return self._agent_call("POST", device_id, "/help-requests", {"windows_user": windows_user, "message": message})
+
+    def hand_status(self, device_id: str) -> dict[str, Any] | None:
+        return self._agent_call("GET", device_id, "/help-requests/current")
+
+    def lower_hand(self, device_id: str) -> dict[str, Any] | None:
+        return self._agent_call("DELETE", device_id, "/help-requests/current")
+
+    def send_vision(self, device_id: str, payload: dict[str, Any]) -> bool:
+        return self._agent_call("POST", device_id, "/vision", payload) is not None
 
     def create_admin_access_attempt(self, payload: dict[str, Any]) -> bool:
         return self._post("/api/v1/admin/access-attempt", payload, "admin_access_attempt")
@@ -792,6 +866,20 @@ class BackendClient:
             logger.warning("Administrator logout returned an unexpected response")
             return False
         return True
+
+    def admin_session_valid(self, access_token: str) -> bool:
+        return self._admin_session_request("GET", "/api/v1/auth/admin/session", access_token)
+
+    def _admin_session_request(self, method: str, path: str, access_token: str) -> bool:
+        if not access_token or not backend_url_uses_secure_transport(self.base_url):
+            return False
+        try:
+            response = self._client.request(
+                method, f"{self.base_url}{path}", headers={"Authorization": f"Bearer {access_token}"},
+            )
+            return response.is_success
+        except (httpx.HTTPError, OSError):
+            return False
 
     def start_device_session(self, payload: dict[str, Any]) -> str | None:
         payload.setdefault("event_id", str(uuid4()))
@@ -888,6 +976,13 @@ class BackendClient:
             }.get(event_type)
             if event_type == "device_session_end":
                 path = f"/api/v1/device-sessions/{event['payload']['session_id']}/end"
+            if event_type == "workstation_security_event" or (
+                event_type == "security_event"
+                and isinstance(event.get("payload"), dict)
+                and "kind" in event["payload"]
+                and "device_id" in event["payload"]
+            ):
+                path = f"/api/v1/agent/{quote(event['payload']['device_id'], safe='')}/security-events"
             if path is None:
                 continue
             for attempt in range(max_attempts):

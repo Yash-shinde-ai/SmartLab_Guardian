@@ -53,18 +53,12 @@ def test_data(db, monkeypatch):
 # for brevity here we'll just check if endpoints exist and return 401 if unauthorized
 # or 422 if invalid, or we can mock auth.
 
-def test_record_shutdown_event(client, test_data):
-    event_id = str(uuid.uuid4())
+def test_shutdown_routes_require_device_auth_and_accept_valid_token(client, test_data):
     payload = {
-        "event_id": event_id,
-        "device_id": test_data["device_id"],
-        "candidate_at": datetime.now(timezone.utc).isoformat(),
-        "status": "CANDIDATE",
-        "reason": "ABSENT,LONG_IDLE"
+        "event_id": str(uuid.uuid4()), "device_id": test_data["device_id"],
+        "candidate_at": datetime.now(timezone.utc).isoformat(), "status": "COMPLETED", "reason": "forged",
     }
-    
-    # Internal agent endpoint shouldn't require lab auth for posting events (it uses agent token ideally, but we test the route)
-    # The route /api/v1/shutdown-events doesn't have require_session
+    assert client.post("/api/v1/shutdown-events", json=payload).status_code == 401
     response = client.post(
         "/api/v1/shutdown-events",
         json=payload,
@@ -72,6 +66,9 @@ def test_record_shutdown_event(client, test_data):
     )
     assert response.status_code == 202
     assert response.json()["status"] == "accepted"
+
+    agent_route = client.post(f"/api/v1/agent/{test_data['device_id']}/shutdown", json=payload)
+    assert agent_route.status_code == 401
 
 
 def test_get_shutdown_status_unauthorized(client, test_data):

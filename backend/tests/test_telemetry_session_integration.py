@@ -1409,7 +1409,7 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
 
         command.upgrade(alembic_cfg, "head")
         with disp_engine.begin() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "d4a9c2e6f713"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "ecfc11a7d044"
             insp_head = inspect(conn)
             assert "workstation_enrollments" in insp_head.get_table_names()
             assert {
@@ -1563,18 +1563,20 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
             s2.close()
 
         # 5. Verify full downgrade from head -> b4e2c8a1f3d7, verify BIGINT downgrade rejects >2GB values cleanly,
-        #    then succeed back to 7a4f3b2c1d90 once >2GB row removed
+        #    then succeed back to 7a4f3b2c1d90 once >2GB row removed.
+        #    Note: downgrading the merged graph (d4a9c2e6f713 + 011_vision) leaves 011_vision as the second active head.
         command.downgrade(alembic_cfg, "b4e2c8a1f3d7")
         with pytest.raises(Exception):
             command.downgrade(alembic_cfg, "9c2d1e4f5a6b")
         with disp_engine.begin() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "b4e2c8a1f3d7"
+            versions = set(conn.execute(text("SELECT version_num FROM alembic_version")).scalars())
+            assert versions == {"b4e2c8a1f3d7", "011_vision"}
             conn.execute(text("DELETE FROM pc_telemetry WHERE event_id = :eid"), {"eid": big_tel_id})
         command.downgrade(alembic_cfg, "7a4f3b2c1d90")
 
         with disp_engine.begin() as conn:
-            ver_down = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver_down == "7a4f3b2c1d90"
+            ver_down = set(conn.execute(text("SELECT version_num FROM alembic_version")).scalars())
+            assert ver_down == {"7a4f3b2c1d90", "011_vision"}
             insp_down = inspect(conn)
             assert "alerts" not in insp_down.get_table_names()
             assert "is_fresh" not in {c["name"] for c in insp_down.get_columns("workstation_state_history")}
@@ -1613,7 +1615,7 @@ def test_migration_rejects_inconsistent_partial_schema(tmp_path: Path):
         command.stamp(alembic_cfg, "b4e2c8a1f3d7")
 
         with pytest.raises(RuntimeError, match="Inconsistent schema"):
-            command.upgrade(alembic_cfg, "head")
+            command.upgrade(alembic_cfg, "d4a9c2e6f713")
 
         eng = create_engine(db_url)
         try:

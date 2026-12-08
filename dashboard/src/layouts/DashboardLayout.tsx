@@ -1,31 +1,44 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
   Bell,
   BookOpen,
   Calendar,
   ChevronDown,
+  ClipboardCheck,
+  Eye,
   FileCheck,
   FileText,
   FlaskConical,
   Gauge,
+  Hand,
   History,
-  Eye,
   KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
   Monitor,
+  MonitorSmartphone,
+  Power,
+  Radio,
+  RadioTower,
+  ScanFace,
+  Search,
   Server,
   Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Users,
   Zap,
 } from 'lucide-react';
 import { ADMIN_SESSION_EXPIRED_EVENT, ApiClient } from '../services/api';
+import { useOverview } from '../services/live';
+import { useVerifiedSession } from '../services/session';
+import CommandPalette from '../components/CommandPalette';
+import Copilot from '../components/Copilot';
 import {
   ADMIN_ONLY_ROLES,
   ALL_DASHBOARD_ROLES,
@@ -40,47 +53,85 @@ interface NavItem {
   name: string;
   path: string;
   icon: ReactNode;
+  iconComponent: ComponentType<{ size?: number }>;
   roles: readonly string[];
 }
 
 const navItems: NavItem[] = [
-  { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'SmartLab Intelligence', path: '/assistant', icon: <Sparkles size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Lab View', path: '/lab-view', icon: <Server size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Labs', path: '/labs', icon: <FlaskConical size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Workstations', path: '/computers', icon: <Monitor size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Activity', path: '/activity', icon: <Activity size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Intelligence', path: '/intelligence', icon: <Gauge size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Energy Analytics', path: '/energy-analytics', icon: <Zap size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Alerts', path: '/alerts', icon: <Bell size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} />, iconComponent: LayoutDashboard, roles: OPERATIONAL_ROLES },
+  { name: 'Live Overview', path: '/live-overview', icon: <Radio size={17} />, iconComponent: Radio, roles: OPERATIONAL_ROLES },
+  { name: 'SmartLab Intelligence', path: '/assistant', icon: <Sparkles size={17} />, iconComponent: Sparkles, roles: OPERATIONAL_ROLES },
+  { name: 'Lab View', path: '/lab-view', icon: <Server size={17} />, iconComponent: Server, roles: OPERATIONAL_ROLES },
+  { name: 'Labs', path: '/labs', icon: <FlaskConical size={17} />, iconComponent: FlaskConical, roles: OPERATIONAL_ROLES },
+  { name: 'Workstations', path: '/computers', icon: <Monitor size={17} />, iconComponent: Monitor, roles: OPERATIONAL_ROLES },
+  { name: 'Activity', path: '/activity', icon: <Activity size={17} />, iconComponent: Activity, roles: OPERATIONAL_ROLES },
+  { name: 'Intelligence', path: '/intelligence', icon: <Gauge size={17} />, iconComponent: Gauge, roles: OPERATIONAL_ROLES },
+  { name: 'Command Center', path: '/command-center', icon: <RadioTower size={17} />, iconComponent: RadioTower, roles: OPERATIONAL_ROLES },
+  { name: 'Help Queue', path: '/help-queue', icon: <Hand size={17} />, iconComponent: Hand, roles: LAB_ASSISTANT_ROLES },
+  { name: 'Attendance', path: '/attendance', icon: <ClipboardCheck size={17} />, iconComponent: ClipboardCheck, roles: SCHEDULE_READ_ROLES },
+  { name: 'Webcam Vision', path: '/vision', icon: <ScanFace size={17} />, iconComponent: ScanFace, roles: ADMIN_ONLY_ROLES },
+  { name: 'Energy Analytics', path: '/energy-analytics', icon: <Zap size={17} />, iconComponent: Zap, roles: OPERATIONAL_ROLES },
+  { name: 'Alerts', path: '/alerts', icon: <Bell size={17} />, iconComponent: Bell, roles: OPERATIONAL_ROLES },
   {
     name: 'Security & Activity',
     path: '/security-activity',
     icon: <Shield size={17} />,
+    iconComponent: Shield,
     roles: ALL_DASHBOARD_ROLES,
+  },
+  {
+    name: 'Security Events',
+    path: '/security-events',
+    icon: <ShieldAlert size={17} />,
+    iconComponent: ShieldAlert,
+    roles: ADMIN_ONLY_ROLES,
   },
   {
     name: 'Lab Assistant',
     path: '/lab-assistant',
     icon: <ShieldCheck size={17} />,
+    iconComponent: ShieldCheck,
     roles: LAB_ASSISTANT_ROLES,
   },
-  { name: 'Schedules', path: '/schedules', icon: <Calendar size={17} />, roles: SCHEDULE_READ_ROLES },
-  { name: 'Subjects & Batches', path: '/subjects-batches', icon: <BookOpen size={17} />, roles: SCHEDULE_READ_ROLES },
-  { name: 'Policies', path: '/policies', icon: <FileCheck size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Schedules', path: '/schedules', icon: <Calendar size={17} />, iconComponent: Calendar, roles: SCHEDULE_READ_ROLES },
+  { name: 'Subjects & Batches', path: '/subjects-batches', icon: <BookOpen size={17} />, iconComponent: BookOpen, roles: SCHEDULE_READ_ROLES },
+  { name: 'Policies', path: '/policies', icon: <FileCheck size={17} />, iconComponent: FileCheck, roles: OPERATIONAL_ROLES },
   {
     name: 'Restricted Applications',
     path: '/restricted-applications',
     icon: <ShieldAlert size={17} />,
+    iconComponent: ShieldAlert,
     roles: ADMIN_ONLY_ROLES,
   },
-  { name: 'Reports', path: '/reports', icon: <FileText size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Overrides', path: '/overrides', icon: <KeyRound size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'System Health', path: '/system-health', icon: <Gauge size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Presence Diagnostics', path: '/presence-diagnostics', icon: <Eye size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Settings', path: '/settings', icon: <Settings size={17} />, roles: OPERATIONAL_ROLES },
-  { name: 'Audit Logs', path: '/audit-logs', icon: <History size={17} />, roles: OPERATIONAL_ROLES },
+  { name: 'Reports', path: '/reports', icon: <FileText size={17} />, iconComponent: FileText, roles: OPERATIONAL_ROLES },
+  { name: 'Overrides', path: '/overrides', icon: <KeyRound size={17} />, iconComponent: KeyRound, roles: OPERATIONAL_ROLES },
+  { name: 'Shutdown', path: '/shutdown', icon: <Power size={17} />, iconComponent: Power, roles: OPERATIONAL_ROLES },
+  { name: 'Notifications', path: '/notifications', icon: <Bell size={17} />, iconComponent: Bell, roles: OPERATIONAL_ROLES },
+  { name: 'System Health', path: '/system-health', icon: <Gauge size={17} />, iconComponent: Gauge, roles: OPERATIONAL_ROLES },
+  { name: 'Presence Diagnostics', path: '/presence-diagnostics', icon: <Eye size={17} />, iconComponent: Eye, roles: OPERATIONAL_ROLES },
+  { name: 'Enroll Workstations', path: '/enrollment', icon: <MonitorSmartphone size={17} />, iconComponent: MonitorSmartphone, roles: ADMIN_ONLY_ROLES },
+  { name: 'Settings', path: '/settings', icon: <Settings size={17} />, iconComponent: Settings, roles: OPERATIONAL_ROLES },
+  { name: 'Audit Logs', path: '/audit-logs', icon: <History size={17} />, iconComponent: History, roles: OPERATIONAL_ROLES },
 ];
+
+export const roleLabels: Record<string, string> = {
+  SUPER_ADMIN: 'Super Admin',
+  LAB_ADMIN: 'Lab Admin',
+  LAB_ASSISTANT: 'Lab Assistant',
+  SUBJECT_TEACHER: 'Subject Teacher',
+  FACULTY: 'Faculty',
+  STUDENT: 'Student',
+};
+
+export function allPages(role: string | null) {
+  const items = navItems
+    .filter((item) => role !== null && item.roles.includes(role))
+    .map((item) => ({ name: item.name, path: item.path, icon: item.iconComponent }));
+  if (role === 'SUPER_ADMIN') {
+    items.push({ name: 'Users', path: '/users', icon: Users });
+  }
+  return items;
+}
 
 export default function DashboardLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -88,11 +139,15 @@ export default function DashboardLayout() {
   const [unacknowledgedAlerts, setUnacknowledgedAlerts] = useState<number | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState('');
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
   const logoutInFlight = useRef(false);
   const location = useLocation();
   const navigate = useNavigate();
   const navigateRef = useRef(navigate);
-  const storedRole = ApiClient.getCurrentRole();
+  const verifiedSession = useVerifiedSession();
+  const { snapshot: overviewSnapshot } = useOverview(false);
+  const storedRole = verifiedSession?.role ?? ApiClient.getCurrentRole();
   const isStudentRole = checkIsStudentRole(storedRole);
   // Keep alert polling active only for roles authorized on GET /alerts (or tests without stored role)
   const canAccessMonitoringAlerts =
@@ -103,7 +158,9 @@ export default function DashboardLayout() {
   const visibleNavItems = navItems.filter(
     (item) => storedRole !== null && item.roles.includes(storedRole),
   );
-  const adminId = ApiClient.getAdminId();
+  const adminId = verifiedSession?.admin_id || ApiClient.getAdminId();
+  const overviewAlerts = overviewSnapshot?.alerts ?? [];
+  const openHelpCount = (overviewSnapshot?.help_queue ?? []).filter((item) => item.status === 'OPEN').length;
   const roleLabel = storedRole
     ? storedRole.toLowerCase().split('_').map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join(' ')
     : 'Role unavailable';
@@ -144,6 +201,22 @@ export default function DashboardLayout() {
     const timer = window.setInterval(() => setClock(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (isStudentRole) return;
+    function onKey(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPaletteOpen((value) => !value);
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'j') {
+        event.preventDefault();
+        setCopilotOpen((value) => !value);
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isStudentRole]);
 
   useEffect(() => {
     if (!canAccessMonitoringAlerts) return;
@@ -217,6 +290,11 @@ export default function DashboardLayout() {
               >
                 <span className="nav-icon">{item.icon}</span>
                 <span>{item.name}</span>
+                {item.path === '/help-queue' && openHelpCount > 0 && (
+                  <span className="notification-badge" style={{ marginLeft: 'auto', position: 'static' }}>
+                    {openHelpCount}
+                  </span>
+                )}
               </NavLink>
             ))
           )}
@@ -244,6 +322,28 @@ export default function DashboardLayout() {
           <div className="page-context">{currentNav}</div>
 
           <div className="header-actions">
+            {!isStudentRole && (
+              <>
+                <button
+                  type="button"
+                  className="header-pill"
+                  onClick={() => setPaletteOpen(true)}
+                  aria-label="Search pages and workstations"
+                >
+                  <Search size={14} />
+                  <span>Search</span>
+                </button>
+                <button
+                  type="button"
+                  className="header-pill"
+                  onClick={() => setCopilotOpen(true)}
+                  aria-label="Open AI Lab Copilot"
+                >
+                  <Sparkles size={14} />
+                  <span>Copilot</span>
+                </button>
+              </>
+            )}
             <div className="header-pill timestamp-pill">
               <span className="pill-dot" />
               {timeString}
@@ -310,6 +410,20 @@ export default function DashboardLayout() {
 
         <div className="content-shell">
           <div className="content-inner">
+            {!isStudentRole && overviewAlerts.length > 0 && (
+              <div className="sg-security-banner" role="alert">
+                <ShieldAlert size={16} />
+                <span>
+                  <strong>
+                    {overviewAlerts.length} security{' '}
+                    {overviewAlerts.length === 1 ? 'alert' : 'alerts'}
+                  </strong>{' '}
+                  in the last 15 minutes — {overviewAlerts[0].pc_number}:{' '}
+                  {overviewAlerts[0].detail}
+                </span>
+                <Link to="/security-events">Review events</Link>
+              </div>
+            )}
             {isStudentRole ? (
               <div className="schedule-error-banner schedule-error-page" role="alert">
                 <ShieldAlert size={22} />
@@ -325,6 +439,17 @@ export default function DashboardLayout() {
           </div>
         </div>
       </main>
+
+      {!isStudentRole && paletteOpen && (
+        <CommandPalette
+          onClose={() => setPaletteOpen(false)}
+          onCopilot={() => {
+            setPaletteOpen(false);
+            setCopilotOpen(true);
+          }}
+        />
+      )}
+      {!isStudentRole && copilotOpen && <Copilot onClose={() => setCopilotOpen(false)} />}
     </div>
   );
 }

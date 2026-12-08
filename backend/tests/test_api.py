@@ -1,9 +1,8 @@
 import asyncio
-import os
+import uuid
 from uuid import uuid4
 
 import httpx
-import uuid
 import pytest
 
 # IMPORTANT: set the test database URL before importing the app so each pytest run
@@ -201,8 +200,14 @@ def test_web_and_file_activity_are_correlated_and_idempotent():
     assert request("POST", "/api/v1/web-activity", json=web).status_code == 202
     assert request("POST", "/api/v1/web-activity", json=web).json() == {"status": "already_accepted"}
     assert request("POST", "/api/v1/file-activity", json=file_event).status_code == 202
+    assert request("GET", "/api/v1/devices/TEST-PC/web-activity").status_code == 401
     assert request("GET", "/api/v1/devices/TEST-PC/web-activity", headers=auth_headers).json()[0]["device_session_id"] == session["session_id"]
     assert request("GET", "/api/v1/devices/TEST-PC/file-activity", headers=auth_headers).json()[0]["file_name"] == "report.txt"
+    browser_login_res = request("POST", "/api/v1/auth/browser/login", json={"username": "phase3-super", "password": "correct horse battery staple super"})
+    assert browser_login_res.status_code == 200
+    headers = {"Authorization": f"Bearer {browser_login_res.json()['access_token']}"}
+    assert request("GET", "/api/v1/devices/TEST-PC/web-activity", headers=headers).json()[0]["device_session_id"] == session["session_id"]
+    assert request("GET", "/api/v1/devices/TEST-PC/file-activity", headers=headers).json()[0]["file_name"] == "report.txt"
     assert request("POST", "/api/v1/web-activity", json={**web, "device_session_id": str(uuid4())}).status_code == 404
 
 

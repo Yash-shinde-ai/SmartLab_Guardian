@@ -1,0 +1,33 @@
+# Production stack: PostgreSQL + API/dashboard + Caddy for automatic HTTPS.
+#   python scripts/generate_secrets.py --origin https://smartlab.college.edu \
+#     --database-url postgresql+psycopg://smartlab:CHANGE_ME@db:5432/smartlab --out deploy/backend.env
+#   set the same password in POSTGRES_PASSWORD below (or a .env next to this file), then:
+#   docker compose -f deploy/docker-compose.yml up -d --build
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: smartlab
+      POSTGRES_USER: smartlab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smartlab"]
+      interval: 10s
+  api:
+    build: { context: .., dockerfile: Dockerfile }
+    restart: unless-stopped
+    env_file: backend.env
+    depends_on: { db: { condition: service_healthy } }
+    volumes: [appdata:/data]
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      SMARTLAB_DOMAIN: ${SMARTLAB_DOMAIN:-smartlab.local}
+      SMARTLAB_UPSTREAM: api:8000
+    volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, caddydata:/data]
+    depends_on: [api]
+volumes: { pgdata: {}, appdata: {}, caddydata: {} }

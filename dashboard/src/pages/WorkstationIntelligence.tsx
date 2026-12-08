@@ -1,14 +1,50 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BrainCircuit, ShieldCheck, HelpCircle, Activity, ShieldAlert, MonitorSmartphone, TriangleAlert } from 'lucide-react';
+import {
+  Activity,
+  BrainCircuit,
+  CalendarClock,
+  Globe,
+  HelpCircle,
+  MonitorSmartphone,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  TriangleAlert,
+} from 'lucide-react';
 import { ApiClient } from '../services/api';
+import type { ActivityCount, IntelligenceSummary, ScheduledActivity } from '../services/api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { DashboardDevice } from '../types/models';
 import type { WSEvent } from '../types/events';
+
+function ActivityList({ title, entries, empty }: { title: string; entries: ActivityCount[]; empty: string }) {
+  return (
+    <div>
+      <h3 className="text-sm font-bold text-slate-800 mb-2">{title}</h3>
+      {entries.length ? (
+        <ul className="space-y-1 text-sm text-slate-600">
+          {entries.map(({ name, workstations }) => (
+            <li key={name}>
+              {name} · {workstations} {workstations === 1 ? 'workstation' : 'workstations'}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-sm text-slate-500">{empty}</p>
+      )}
+    </div>
+  );
+}
 
 export default function WorkstationIntelligence() {
   const [devices, setDevices] = useState<DashboardDevice[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [summaryResult, setSummaryResult] = useState<IntelligenceSummary | null>(null);
+  const [summaryError, setSummaryError] = useState('');
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [scheduled, setScheduled] = useState<ScheduledActivity | null>(null);
+  const [activityError, setActivityError] = useState('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -27,6 +63,43 @@ export default function WorkstationIntelligence() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: number;
+    async function refresh() {
+      try {
+        const data = await ApiClient.getScheduledActivity(controller.signal);
+        if (controller.signal.aborted) return;
+        if (data && Array.isArray(data.sessions) && Array.isArray(data.pages)) {
+          setScheduled(data);
+        }
+        setActivityError('');
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        setActivityError(cause instanceof Error ? cause.message : 'Could not load scheduled activity.');
+      }
+      timer = window.setTimeout(() => void refresh(), 15000);
+    }
+    void refresh();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  async function generateSummary() {
+    setSummaryLoading(true);
+    setSummaryError('');
+    setSummaryResult(null);
+    try {
+      setSummaryResult(await ApiClient.getIntelligenceSummary());
+    } catch (cause) {
+      setSummaryError(cause instanceof Error ? cause.message : 'Could not generate a summary.');
+    } finally {
+      setSummaryLoading(false);
+    }
+  }
 
   const handleWSEvent = useCallback((event: WSEvent) => {
     const targetDeviceId = event.device_id || event.data?.device_id;
@@ -201,6 +274,101 @@ export default function WorkstationIntelligence() {
             </table>
           </div>
         )}
+      </div>
+
+      <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden mt-6">
+        <div className="p-6 border-b border-slate-100 bg-slate-50/50 flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+              <Sparkles size={20} className="text-purple-600" /> Smart Lab Intelligence Summary &amp; Scheduled Pages
+            </h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Aggregate lab health summary and approved browser pages observed during scheduled practical sessions.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="policy-btn-primary"
+            disabled={summaryLoading}
+            onClick={() => void generateSummary()}
+          >
+            <BrainCircuit size={16} aria-hidden="true" />
+            <span>{summaryLoading ? 'Generating…' : 'Generate summary'}</span>
+          </button>
+        </div>
+        <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div className="border border-slate-200 rounded-lg p-4">
+            <div className="text-xs text-slate-500 font-semibold uppercase tracking-wider mb-2">
+              Lab Health Summary {summaryResult?.model ? `(${summaryResult.model})` : ''}
+            </div>
+            {summaryError && <p role="alert" className="text-sm text-rose-600">{summaryError}</p>}
+            {summaryLoading && <p className="text-sm text-slate-500">Generating summary...</p>}
+            {!summaryResult && !summaryError && !summaryLoading && (
+              <p className="text-sm text-slate-500">Generate a summary while workstations are reporting.</p>
+            )}
+            {summaryResult && (
+              <div className="space-y-4">
+                <p className="text-sm text-slate-700" aria-live="polite">{summaryResult.summary}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
+                  <ActivityList
+                    title="Completed app sessions"
+                    entries={summaryResult.applications}
+                    empty="No completed app sessions were reported."
+                  />
+                  <ActivityList
+                    title="Browser detections"
+                    entries={summaryResult.browsers}
+                    empty="No browser detections were reported."
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="border border-slate-200 rounded-lg p-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-slate-500 font-semibold uppercase tracking-wider flex items-center gap-1.5">
+                <CalendarClock size={14} /> Classes in session
+              </span>
+              <span className="text-xs font-semibold text-slate-700">
+                {scheduled ? scheduled.sessions.length : '—'}
+              </span>
+            </div>
+            {activityError && <p role="alert" className="text-sm text-rose-600">{activityError}</p>}
+            {scheduled && scheduled.sessions.length > 0 ? (
+              <ul className="space-y-1 text-sm text-slate-700">
+                {scheduled.sessions.map(({ schedule_id, lab, batch }) => (
+                  <li key={schedule_id}>
+                    <strong>{batch}</strong> <span className="text-slate-500">· {lab}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              !activityError && <p className="text-sm text-slate-500">No active lab session.</p>
+            )}
+            <div className="pt-2 border-t border-slate-100">
+              <div className="text-xs text-slate-500 font-semibold uppercase tracking-wider mb-2 flex items-center gap-1.5">
+                <Globe size={14} /> Pages visited during lab sessions
+              </div>
+              {scheduled && scheduled.pages.length > 0 ? (
+                <ul className="space-y-2 text-sm text-slate-700">
+                  {scheduled.pages.map(({ schedule_id, lab, batch, url, workstations }) => (
+                    <li key={`${schedule_id}:${url}`}>
+                      <div className="font-semibold">{batch} · {lab}</div>
+                      <div className="text-xs text-slate-600 break-all">{url}</div>
+                      <div className="text-xs text-slate-400">
+                        {workstations} {workstations === 1 ? 'workstation' : 'workstations'}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                !activityError && (
+                  <p className="text-sm text-slate-500">No approved pages were reported during a scheduled session.</p>
+                )
+              )}
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -1,4 +1,4 @@
-"""IPC client — runs inside the Interactive UI process (Process B).
+r"""IPC client — runs inside the Interactive UI process (Process B).
 
 Connects to the service via:
   1. Named Pipe (Windows with pywin32) — r"\\.\pipe\SmartLabGuardian"
@@ -25,7 +25,7 @@ from .protocol import (
     ServiceUnavailableError,
     make_request,
 )
-from .server import PIPE_NAME, SOCKET_PORT_FILE
+from .server import PIPE_CLIENT_ACCESS, PIPE_NAME, SOCKET_PORT_FILE
 
 try:
     import win32pipe  # type: ignore[import]
@@ -75,9 +75,39 @@ class IPCClient:
     def get_admin_session(self) -> dict[str, Any]:
         return self._call(make_request(IPCCommand.GET_ADMIN_SESSION))
 
+    def get_shutdown_warning(self) -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.GET_SHUTDOWN_WARNING))
+
+    def acknowledge_shutdown_warning(self, event_id: str) -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.ACK_SHUTDOWN_WARNING, event_id=event_id))
+
+    def cancel_shutdown(self, event_id: str) -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.CANCEL_SHUTDOWN, event_id=event_id))
+
     # ------------------------------------------------------------------
     # Transport
     # ------------------------------------------------------------------
+
+    def raise_hand(self, message: str = "") -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.RAISE_HAND, message=message[:200]))
+
+    def cancel_hand(self) -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.CANCEL_HAND))
+
+    def hand_status(self) -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.GET_HAND_STATUS))
+
+    def notifications(self) -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.GET_NOTIFICATIONS))
+
+    def command_done(self, command_id: str, status: str, result: str = "") -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.COMMAND_DONE, command_id=command_id, status=status, result=result[:255]))
+
+    def vision_config(self) -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.GET_VISION_CONFIG))
+
+    def vision_report(self, observation: dict[str, Any]) -> dict[str, Any]:
+        return self._call(make_request(IPCCommand.VISION_REPORT, observation=observation))
 
     def _call(self, request: dict[str, Any]) -> dict[str, Any]:
         raw = (json.dumps(request) + "\n").encode("utf-8")
@@ -93,7 +123,7 @@ class IPCClient:
                 try:
                     handle = win32file.CreateFile(
                         PIPE_NAME,
-                        win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                        PIPE_CLIENT_ACCESS,
                         0, None,
                         win32file.OPEN_EXISTING,
                         0, None,

@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+import psutil
+
 
 class WorkloadState(StrEnum):
     NO_SIGNIFICANT_WORKLOAD = "NO_SIGNIFICANT_WORKLOAD"
@@ -34,3 +36,20 @@ class WorkloadDetector:
             return WorkloadState.UNKNOWN_WORKLOAD
         active = (signal.cpu_percent or 0) >= 20 or (signal.disk_percent or 0) >= 20
         return WorkloadState.BACKGROUND_WORKLOAD if active else WorkloadState.ACTIVE_WORKLOAD
+
+    def running_workload(self, foreground_process: str | None) -> WorkloadState:
+        if foreground_process and foreground_process.lower() in self.protected_processes:
+            return WorkloadState.ACTIVE_WORKLOAD
+        unknown_process = False
+        try:
+            for process in psutil.process_iter(["name"]):
+                name = process.info["name"]
+                if name and name.lower() in self.protected_processes:
+                    return WorkloadState.BACKGROUND_WORKLOAD
+                if not name:
+                    unknown_process = True
+        except (psutil.Error, OSError):
+            return WorkloadState.UNKNOWN_WORKLOAD
+        if unknown_process and self.protected_processes:
+            return WorkloadState.UNKNOWN_WORKLOAD
+        return WorkloadState.NO_SIGNIFICANT_WORKLOAD

@@ -48,11 +48,43 @@ def _request_device_id(url: str, json_payload: object) -> str | None:
     return None
 
 
-def _inject_device_token(headers: object, device_id: str | None) -> dict[str, str]:
+def _should_inject_device_token(request_fspath: object) -> bool:
+    return Path(str(request_fspath)).name not in {
+        "test_api_shutdown.py",
+        "test_device_auth.py",
+        "test_agent_credentials.py",
+    }
+
+
+def _device_has_registered_token(device_id: str) -> bool:
+    try:
+        from backend.app.core.database import SessionLocal
+        from backend.app.models.models import Device
+
+        with SessionLocal() as session:
+            device = session.get(Device, device_id)
+            return bool(device is not None and device.device_token_hash)
+    except Exception:
+        return True
+
+
+def _inject_device_token(
+    headers: object,
+    device_id: str | None,
+    request_fspath: object = "",
+    url: str = "",
+) -> dict[str, str]:
     result = dict(headers or {})
+    if not _should_inject_device_token(request_fspath):
+        return result
     if "X-Device-Token" not in result and device_id:
+        is_register = str(url).rstrip("/").endswith("/api/v1/devices/register")
         with _DEVICE_TOKENS_LOCK:
             token = _DEVICE_TOKENS.get(device_id)
+        if token and is_register and not _device_has_registered_token(device_id):
+            with _DEVICE_TOKENS_LOCK:
+                _DEVICE_TOKENS.pop(device_id, None)
+            token = None
         if token:
             result["X-Device-Token"] = token
     return result
@@ -71,6 +103,21 @@ def _capture_registration_token(url: str, response: httpx.Response) -> None:
                 _DEVICE_TOKENS[device_id] = token
 
 
+def _should_inject_enrollment_key(request_fspath: object, url: str, headers: dict[str, str]) -> bool:
+    if not str(url).rstrip("/").endswith("/api/v1/devices/register"):
+        return False
+    if Path(str(request_fspath)).name in {"test_device_auth.py", "test_agent_credentials.py"}:
+        return False
+    if os.getenv("SMARTLAB_ENV", "development").strip().lower() == "production":
+        return False
+    if os.getenv("SMARTLAB_AGENT_TOKENS", "").strip() not in ("", "{}"):
+        return False
+    return not any(
+        name.lower() in {"x-enrollment-key", "x-smartlab-agent-token", "x-device-token", "authorization"}
+        for name in headers
+    )
+
+
 @pytest.fixture(autouse=True)
 def inject_device_tokens_for_test_http(monkeypatch, request):
     """Provide test enrollment credentials and device tokens without bypassing production auth."""
@@ -80,13 +127,10 @@ def inject_device_tokens_for_test_http(monkeypatch, request):
     def sync_wrapper(self, method, url, **kwargs):
         json_payload = kwargs.get("json")
         device_id = _request_device_id(str(url), json_payload)
-        headers = _inject_device_token(kwargs.get("headers"), device_id)
-        if (
-            str(url).rstrip("/").endswith("/api/v1/devices/register")
-            and Path(str(request.node.fspath)).name != "test_device_auth.py"
-        ):
+        headers = _inject_device_token(kwargs.get("headers"), device_id, request.node.fspath, str(url))
+        if _should_inject_enrollment_key(request.node.fspath, str(url), headers):
             enrollment_key = os.getenv("SMARTLAB_DEVICE_ENROLLMENT_KEY", "").strip()
-            if enrollment_key and not any(name.lower() == "x-enrollment-key" for name in headers):
+            if enrollment_key:
                 headers["X-Enrollment-Key"] = enrollment_key
         kwargs["headers"] = headers
         response = sync_request(self, method, url, **kwargs)
@@ -96,13 +140,10 @@ def inject_device_tokens_for_test_http(monkeypatch, request):
     async def async_wrapper(self, method, url, **kwargs):
         json_payload = kwargs.get("json")
         device_id = _request_device_id(str(url), json_payload)
-        headers = _inject_device_token(kwargs.get("headers"), device_id)
-        if (
-            str(url).rstrip("/").endswith("/api/v1/devices/register")
-            and Path(str(request.node.fspath)).name != "test_device_auth.py"
-        ):
+        headers = _inject_device_token(kwargs.get("headers"), device_id, request.node.fspath, str(url))
+        if _should_inject_enrollment_key(request.node.fspath, str(url), headers):
             enrollment_key = os.getenv("SMARTLAB_DEVICE_ENROLLMENT_KEY", "").strip()
-            if enrollment_key and not any(name.lower() == "x-enrollment-key" for name in headers):
+            if enrollment_key:
                 headers["X-Enrollment-Key"] = enrollment_key
         kwargs["headers"] = headers
         response = await async_request(self, method, url, **kwargs)

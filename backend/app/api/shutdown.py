@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from ..core.database import commit_with_rollback
@@ -40,7 +40,7 @@ def record_shutdown_event(
     _device(db, payload.device_id)
     if db.get(ShutdownEvent, payload.event_id) is not None:
         return {"status": "already_accepted"}
-    
+
     event_data = payload.model_dump()
     event_data["device_session_id"] = resolve_device_session_id(
         db,
@@ -51,14 +51,20 @@ def record_shutdown_event(
     db.add(ShutdownEvent(**event_data, created_at=datetime.now(timezone.utc)))
     commit_with_rollback(db)
     return {"status": "accepted"}
-
-
 @router.get("/devices/{device_id}/shutdown-status", response_model=ShutdownStatusResponse)
 def get_shutdown_status(device_id: str, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
     device = _device(db, device_id)
     _authorize_resource(db, _session, _device_lab(device), "DEVICE", device_id)
-
-    event = db.query(ShutdownEvent).filter_by(device_id=device_id).order_by(ShutdownEvent.created_at.desc()).first()
+    event = (
+        db.query(ShutdownEvent)
+        .filter_by(device_id=device_id)
+        .order_by(
+            ShutdownEvent.created_at.desc(),
+            ShutdownEvent.candidate_at.desc(),
+            ShutdownEvent.event_id.desc(),
+        )
+        .first()
+    )
     if event is None or event.status in ("COMPLETED", "FAILED", "CANCELLED", "NOT_ELIGIBLE"):
         return ShutdownStatusResponse(device_id=device_id, status="NOT_ELIGIBLE" if not event else event.status)
 
@@ -70,8 +76,7 @@ def get_shutdown_status(device_id: str, db: Session = Depends(get_db), _session=
         if anchor is not None and warning_duration is not None:
             anchor_utc = anchor.replace(tzinfo=timezone.utc) if anchor.tzinfo is None else anchor.astimezone(timezone.utc)
             elapsed = (datetime.now(timezone.utc) - anchor_utc).total_seconds()
-            remaining_seconds = max(0, int(warning_duration - elapsed))
-
+            remaining_seconds = max(0, warning_duration - max(0, int(elapsed)))
     return ShutdownStatusResponse(
         device_id=device_id,
         status=event.status,
@@ -87,13 +92,16 @@ def cancel_shutdown(device_id: str, payload: ShutdownCancelRequest, db: Session 
     device = _device(db, device_id)
     _authorize_resource(db, _session, _device_lab(device), "DEVICE", device_id)
     
-    event = db.query(ShutdownEvent).filter_by(device_id=device_id).order_by(ShutdownEvent.created_at.desc()).first()
-    if event is None or event.status in ("COMPLETED", "FAILED", "CANCELLED", "NOT_ELIGIBLE", "EXECUTING"):
+    event = db.query(ShutdownEvent).filter_by(device_id=device_id).order_by(ShutdownEvent.created_at.desc(), ShutdownEvent.candidate_at.desc(), ShutdownEvent.event_id.desc()).first()
+    if event is None:
         raise HTTPException(status_code=400, detail="No active shutdown to cancel")
-    
-    event.status = "CANCELLED"
-    event.cancelled_at = datetime.now(timezone.utc)
-    event.cancellation_reason = payload.reason
+    cancelled = db.execute(
+        update(ShutdownEvent)
+        .where(ShutdownEvent.event_id == event.event_id, ShutdownEvent.status.in_(("CANDIDATE", "WARNING", "COUNTDOWN")))
+        .values(status="CANCELLED", cancelled_at=datetime.now(timezone.utc), cancellation_reason=payload.reason)
+    )
+    if cancelled.rowcount != 1:
+        raise HTTPException(status_code=409, detail="The shutdown is no longer eligible for cancellation")
     db.commit()
     
     return {"status": "CANCELLED"}

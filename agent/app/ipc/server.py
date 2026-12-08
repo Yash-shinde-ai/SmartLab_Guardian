@@ -1,4 +1,4 @@
-"""IPC server — runs inside the Windows Service (Process A).
+r"""IPC server — runs inside the Windows Service (Process A).
 
 Transport preference:
   1. Windows Named Pipe r"\\.\pipe\SmartLabGuardian" with a DACL that allows
@@ -11,7 +11,8 @@ The server runs in a daemon thread.  Each accepted connection is handled in
 its own thread so a slow UI does not block the monitoring loop.
 
 Security rules enforced here:
-  • Only the 8 whitelisted IPCCommand values are accepted.
+  • Only whitelisted IPCCommand values are accepted.
+  • Privileged commands track server-issued event IDs and strip forged trust claims.
   • No client-supplied trust claims (is_admin, role, mode) are honoured.
 """
 
@@ -41,13 +42,19 @@ PIPE_NAME = r"\\.\pipe\SmartLabGuardian"
 SOCKET_PORT_FILE = os.path.join(tempfile.gettempdir(), "smartlab_guardian_ipc.port")
 
 try:
+    import win32api
     import win32pipe      # type: ignore[import]
     import win32file      # type: ignore[import]
     import win32security  # type: ignore[import]
     import ntsecuritycon  # type: ignore[import]
+    PIPE_CLIENT_ACCESS = (
+        ntsecuritycon.FILE_READ_DATA | ntsecuritycon.FILE_WRITE_DATA
+        | ntsecuritycon.FILE_WRITE_ATTRIBUTES | ntsecuritycon.SYNCHRONIZE
+    )
     _HAS_WIN32 = True
 except ImportError:
     _HAS_WIN32 = False
+    PIPE_CLIENT_ACCESS = 0
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +116,13 @@ class IPCServer:
     def stop(self) -> None:
         self._stop_event.set()
         # Unblock the accept loop with a dummy connection
-        if not _HAS_WIN32:
+        if _HAS_WIN32:
+            try:
+                handle = win32file.CreateFile(PIPE_NAME, PIPE_CLIENT_ACCESS, 0, None, win32file.OPEN_EXISTING, 0, None)
+                handle.Close()
+            except Exception:
+                pass
+        else:
             try:
                 port = _read_socket_port()
                 if port:
@@ -246,6 +259,8 @@ class IPCServer:
         try:
             data = handler(request)
             logger.debug("IPC command=%s dispatched successfully (conn_id=%s)", cmd, conn_id)
+            if isinstance(data, dict) and data.get("ok") is False:
+                return data
             return ok_response(data)
         except Exception as exc:
             logger.exception("IPC handler error for %s", cmd)
@@ -258,7 +273,7 @@ class IPCServer:
 # ---------------------------------------------------------------------------
 
 def _build_pipe_dacl() -> Any:
-    """Return a SECURITY_DESCRIPTOR allowing LocalSystem + interactive users,
+    """Return a SECURITY_DESCRIPTOR allowing LocalSystem + local users,
     denying NETWORK SID so the pipe is only reachable locally."""
     if not _HAS_WIN32:
         return None

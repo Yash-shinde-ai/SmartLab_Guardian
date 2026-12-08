@@ -10,6 +10,8 @@ Application-session and workstation activity are not used to infer student ident
 
 Administrator mode remains a temporary authenticated session. Monitoring continues while an administrator session is active.
 
+The optional SmartLab Lab Pages extension reports the active tab on configured websites through the lab backend. It checks that the workstation is in an active schedule before submitting a URL. It drops fragments and query parameters, with an exception for the validated YouTube video ID on watch pages. The Intelligence page shows these records to authorized lab staff. URLs stay on the lab backend and are excluded from Gemini requests.
+
 ## Privacy Policy Matrix
 
 | Category | Status | Data | Default | Sensitivity |

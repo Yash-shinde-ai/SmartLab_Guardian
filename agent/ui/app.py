@@ -21,17 +21,21 @@ Default: 15 seconds.
 from __future__ import annotations
 
 import os
+import threading
 import tkinter as tk
 import webbrowser
 from tkinter import font as tkfont
 from typing import Any
 
 from ..app.core.config import AgentConfig, validate_dashboard_login_url
+from ..app.core.commands import lock_workstation
 from ..app.ipc.client import IPCClient
 from ..app.ipc.protocol import ServiceUnavailableError
 from .startup_logging import log_startup_event, log_startup_failure
 
 _TIMEOUT = max(1.0, float(os.getenv("SMARTLAB_MODE_SELECTION_TIMEOUT", "15")))
+_POLL_INTERVAL_MS = 5000  # 5 s admin session poll
+_NOTICE_POLL_MS = 3000    # instructor messages, exam banner, help status
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +69,7 @@ class SmartLabGuardianUI:
         self._poll_job: str | None = None
         self._auth_poll_job: str | None = None
         self._service_retry_job: str | None = None
+        self._notice_job: str | None = None
         self._service_status: dict[str, Any] = {}
         self._auth_status_label: tk.Label | None = None
         self._enrollment_code_entry: tk.Entry | None = None
@@ -76,6 +81,10 @@ class SmartLabGuardianUI:
         self._legacy_logout_pending = False
         self._legacy_logout_retryable = False
         self._exit_logged = False
+        self._shown_commands: set[str] = set()
+        self._vision_stop = threading.Event()
+        self._vision_thread: threading.Thread | None = None
+        self._student: dict[str, Any] = {}
 
         self.root = tk.Tk()
         self.root.title("SmartLab Guardian")
@@ -142,6 +151,13 @@ class SmartLabGuardianUI:
             except Exception:
                 pass
             self._service_retry_job = None
+        if self._notice_job:
+            try:
+                self.root.after_cancel(self._notice_job)
+            except Exception:
+                pass
+            self._notice_job = None
+        self._student = {}
         self._auth_status_label = None
         self._enrollment_code_entry = None
         self._enrollment_status_label = None
@@ -487,7 +503,7 @@ class SmartLabGuardianUI:
     def _show_user_active(self) -> None:
         self._clear()
         needs_enrollment = not self._is_backend_authenticated()
-        self._centre(520, 640 if needs_enrollment else 380)
+        self._centre(520, 740 if needs_enrollment else 560)
         self._header(self.root)
         self._render_backend_auth_banner()
         self._render_enrollment_pairing()
@@ -505,7 +521,21 @@ class SmartLabGuardianUI:
                  "• Workstation Presence\n\n"
                  "Note: Passwords and sensitive personal data are NOT recorded.",
             font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT, justify="center", wraplength=440,
-        ).pack(pady=(4, 10))
+        ).pack(pady=(4, 8))
+        exam = tk.Label(self.root, text="", font=self._font_btn, bg=DARK_BG, fg=ACCENT_WARN)
+        exam.pack()
+        camera = tk.Label(self.root, text="", font=self._font_small, bg=DARK_BG, fg=ACCENT_WARN)
+        camera.pack()
+        tk.Label(
+            self.root, text="Need help? Describe it briefly (optional) and raise your hand.",
+            font=self._font_body, bg=DARK_BG, fg=TEXT_LIGHT,
+        ).pack(pady=(6, 2))
+        note = tk.Entry(self.root, font=self._font_body, width=40, bg=PANEL_BG, fg=TEXT_LIGHT,
+                        insertbackground=TEXT_LIGHT, relief="flat")
+        note.pack(ipady=4)
+        hand = self._btn(self.root, "✋  Raise hand", self._toggle_hand, BTN_USER, BTN_HOVER_U)
+        status = tk.Label(self.root, text="", font=self._font_body, bg=DARK_BG, fg=TEXT_DIM, wraplength=420)
+        status.pack(pady=4)
         self._btn(
             self.root,
             "I UNDERSTAND",
@@ -513,7 +543,146 @@ class SmartLabGuardianUI:
             BTN_USER,
             BTN_HOVER_U,
         )
+        self._btn(self.root, "Minimise", self.root.iconify, ACCENT_BLUE, BTN_HOVER_U)
+        self._student = {"exam": exam, "camera": camera, "note": note, "hand": hand, "status": status, "raised": False}
         self._schedule_auth_refresh()
+        self._refresh_hand()
+        self._start_notices()
+
+    # ------------------------------------------------------------------
+    # Student features: raise hand, instructor commands, exam banner, camera
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _data(response: Any) -> dict[str, Any] | None:
+        if not isinstance(response, dict) or response.get("ok") is not True:
+            return None
+        data = response.get("data")
+        return data if isinstance(data, dict) else None
+
+    def _render_hand(self, hand: dict[str, Any] | None) -> None:
+        widgets = self._student
+        if not widgets or not widgets["status"].winfo_exists():
+            return
+        state = (hand or {}).get("status", "NONE")
+        widgets["raised"] = state in {"OPEN", "ACKNOWLEDGED"}
+        widgets["hand"].configure(text="⬇  Lower hand" if widgets["raised"] else "✋  Raise hand")
+        if state == "OPEN":
+            place = hand.get("position")
+            text, colour = (f"Hand raised - you are number {place} in the queue." if place else "Hand raised."), ACCENT_GREEN
+        elif state == "ACKNOWLEDGED":
+            text, colour = "Your instructor has seen your request and is on the way.", ACCENT_GREEN
+        elif hand is None:
+            text, colour = "Help queue unavailable - the lab server could not be reached.", ACCENT_WARN
+        else:
+            text, colour = "", TEXT_DIM
+        widgets["status"].configure(text=text, fg=colour)
+
+    def _refresh_hand(self) -> None:
+        try:
+            self._render_hand((self._data(self.client.hand_status()) or {}).get("hand"))
+        except ServiceUnavailableError:
+            self._render_hand(None)
+
+    def _toggle_hand(self) -> None:
+        widgets = self._student
+        try:
+            if widgets.get("raised"):
+                response = self.client.cancel_hand()
+            else:
+                response = self.client.raise_hand(widgets["note"].get().strip())
+                widgets["note"].delete(0, "end")
+            self._render_hand((self._data(response) or {}).get("hand"))
+        except ServiceUnavailableError:
+            self._render_hand(None)
+
+    def _start_notices(self) -> None:
+        if self._notice_job is None:
+            self._poll_notices()
+
+    def _poll_notices(self) -> None:
+        self._notice_job = None
+        try:
+            data = self._data(self.client.notifications()) or {}
+        except ServiceUnavailableError:
+            data = {}
+        for command in data.get("commands", []):
+            if command.get("command_id") not in self._shown_commands:
+                self._shown_commands.add(command["command_id"])
+                self._run_command(command)
+        widgets = self._student
+        if widgets and widgets["exam"].winfo_exists():
+            widgets["exam"].configure(text="📝 EXAM IN PROGRESS - restricted apps and sites are blocked" if data.get("exam_mode") else "")
+            widgets["camera"].configure(text="● Camera active - seat presence only, no video is recorded" if data.get("camera_active") else "")
+            if widgets.get("raised"):
+                self._refresh_hand()
+        self._sync_vision()
+        self._notice_job = self.root.after(_NOTICE_POLL_MS, self._poll_notices)
+
+    def _run_command(self, command: dict[str, Any]) -> None:
+        command_id = command["command_id"]
+        if command.get("kind") == "LOCK_SCREEN":
+            ok = lock_workstation()
+            self._report(command_id, "COMPLETED" if ok else "FAILED", "Screen locked" if ok else "Lock not supported")
+            return
+        self._message_popup(str(command.get("message") or ""))
+        self._report(command_id, "COMPLETED", "Shown on screen")
+
+    def _report(self, command_id: str, status: str, result: str) -> None:
+        try:
+            self.client.command_done(command_id, status, result)
+        except ServiceUnavailableError:
+            self._shown_commands.discard(command_id)  # retry on the next poll
+
+    def _message_popup(self, text: str) -> None:
+        self.root.deiconify()
+        popup = tk.Toplevel(self.root)
+        popup.title("Message from your instructor")
+        popup.configure(bg=PANEL_BG)
+        popup.attributes("-topmost", True)
+        popup.resizable(False, False)
+        tk.Label(popup, text="📣 Message from your instructor", font=self._font_btn, bg=PANEL_BG, fg=ACCENT_GREEN).pack(padx=24, pady=(18, 6))
+        tk.Label(popup, text=text, font=self._font_body, bg=PANEL_BG, fg=TEXT_LIGHT, wraplength=380, justify="left").pack(padx=24, pady=6)
+        tk.Button(popup, text="OK", font=self._font_btn, bg=BTN_USER, fg=TEXT_LIGHT, relief="flat", width=12,
+                  command=popup.destroy).pack(pady=(6, 18))
+        popup.bell()
+
+    def _sync_vision(self) -> None:
+        """In service mode the camera is sampled here, in the student's own session, and reported to the service."""
+        try:
+            config = self._data(self.client.vision_config()) or {}
+        except ServiceUnavailableError:
+            config = {}
+        wanted = config.get("enabled") is True
+        running = self._vision_thread is not None and self._vision_thread.is_alive()
+        if wanted and not running:
+            self._vision_stop.clear()
+            self._vision_thread = threading.Thread(target=self._vision_loop, args=(config,), daemon=True)
+            self._vision_thread.start()
+        elif not wanted and running:
+            self._vision_stop.set()
+
+    def _vision_loop(self, config: dict[str, Any]) -> None:
+        from ..app.monitoring.vision import VisionMonitor
+
+        monitor = VisionMonitor(True, interval=float(config.get("interval") or 5), detector_spec=str(config.get("detector") or ""),
+                                camera_index=int(config.get("camera_index") or 0))
+        client = IPCClient()
+        try:
+            while not self._vision_stop.is_set():
+                observation = monitor.sample().as_payload()
+                observation.pop("observed_at", None)
+                try:
+                    client.vision_report(observation)
+                except ServiceUnavailableError:
+                    pass
+                self._vision_stop.wait(monitor.interval)
+        finally:
+            monitor.stop()  # releases the camera so its light goes off
+
+    # ------------------------------------------------------------------
+    # Admin mode — browser login handoff
+    # ------------------------------------------------------------------
 
     def _select_admin(self) -> None:
         if self._handoff_in_progress:
@@ -610,6 +779,8 @@ class SmartLabGuardianUI:
                     reason = "cancellation_rejected_on_close"
             except ServiceUnavailableError:
                 reason = "service_unavailable_on_close"
+        self._vision_stop.set()
+        self._clear()
         self._exit_logged = True
         log_startup_event("ui_exit", reason=reason)
         self.root.destroy()

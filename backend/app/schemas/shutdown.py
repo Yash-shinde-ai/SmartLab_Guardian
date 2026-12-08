@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -24,7 +24,7 @@ class ShutdownStatusResponse(BaseModel):
 
 
 class ShutdownCancelRequest(BaseModel):
-    reason: str
+    reason: str = Field(min_length=1, max_length=100)
 
 
 class ShutdownEventCreate(BaseModel):

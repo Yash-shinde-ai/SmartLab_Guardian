@@ -26,12 +26,22 @@ ORPHAN_DEVICE_ID = "E2E-PC-01-54893ad7"
 
 def _seed_source(engine, *, include_orphans: bool = True):
     insp = inspect(engine)
+    lab_cols = {col["name"] for col in insp.get_columns("labs")}
+    device_cols = {col["name"] for col in insp.get_columns("devices")}
     event_cols = {col["name"] for col in insp.get_columns("admin_access_events")}
     session_cols = {col["name"] for col in insp.get_columns("admin_sessions")}
     with engine.begin() as connection:
-        connection.execute(insert(Lab), {"lab_id": "lab-1", "name": "Lab 1", "active": True})
+        lab_row = {"lab_id": "lab-1", "name": "Lab 1", "active": True}
+        lab_data = {k: v for k, v in lab_row.items() if k in lab_cols}
+        cols_sql = ", ".join(lab_data.keys())
+        vals_sql = ", ".join(f":{k}" for k in lab_data.keys())
+        connection.execute(text(f"INSERT INTO labs ({cols_sql}) VALUES ({vals_sql})"), lab_data)
         connection.execute(insert(AdminAccount), {"admin_id": "admin-1", "username": "admin-one", "password_hash": "not-a-real-secret", "role": "SUPER_ADMIN", "enabled": True})
-        connection.execute(insert(Device), {"device_id": "device-1", "pc_number": "PC-1", "device_name": "PC-1", "lab_name": "Lab 1", "lab_id": "lab-1"})
+        dev_row = {"device_id": "device-1", "pc_number": "PC-1", "device_name": "PC-1", "lab_name": "Lab 1", "lab_id": "lab-1"}
+        dev_data = {k: v for k, v in dev_row.items() if k in device_cols}
+        dcols_sql = ", ".join(dev_data.keys())
+        dvals_sql = ", ".join(f":{k}" for k in dev_data.keys())
+        connection.execute(text(f"INSERT INTO devices ({dcols_sql}) VALUES ({dvals_sql})"), dev_data)
         if include_orphans:
             connection.execute(text("PRAGMA foreign_keys=OFF"))
             if "client_identity" in event_cols:
@@ -246,18 +256,20 @@ def test_unique_constraint_conflicts_fail_closed():
 
 def test_identical_target_record_is_accepted(migration_databases):
     source_path, source, target = migration_databases
+    labs_table = migration._model_metadata().tables["labs"]
     with source.connect() as connection:
         row = connection.execute(select_lab()).mappings().one()
     with target.begin() as connection:
-        connection.execute(insert(Lab), dict(row))
+        connection.execute(labs_table.insert(), dict(row))
     report = migration.migrate(source_path, target)
     assert report["existing_identical_counts"]["labs"] == 1
 
 
 def test_conflicting_target_record_is_rejected(migration_databases):
     source_path, _source, target = migration_databases
+    labs_table = migration._model_metadata().tables["labs"]
     with target.begin() as connection:
-        connection.execute(insert(Lab), {"lab_id": "lab-1", "name": "Different Lab", "active": True})
+        connection.execute(labs_table.insert(), {"lab_id": "lab-1", "name": "Different Lab", "active": True})
     with pytest.raises(migration.MigrationPreflightError, match="Target row conflicts"):
         migration.migrate(source_path, target)
 
@@ -337,10 +349,11 @@ def test_sqlite_source_is_opened_read_only(tmp_path):
     engine = _make_source(path, include_orphans=False)
     engine.dispose()
     source = migration._source_engine(path)
+    labs_table = migration._model_metadata().tables["labs"]
     try:
         with source.begin() as connection:
             with pytest.raises(OperationalError):
-                connection.execute(insert(Lab), {"lab_id": "no", "name": "No", "active": True})
+                connection.execute(labs_table.insert(), {"lab_id": "no", "name": "No", "active": True})
     finally:
         source.dispose()
 
@@ -599,4 +612,4 @@ def test_postgresql_transaction_rolls_back_rows_and_sequence(postgresql_target, 
 
 
 def select_lab():
-    return Lab.__table__.select()
+    return migration._model_metadata().tables["labs"].select()
