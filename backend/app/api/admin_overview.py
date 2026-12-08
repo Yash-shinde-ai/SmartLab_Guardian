@@ -391,6 +391,7 @@ def security_events(
             Device, Device.device_id == WorkstationSecurityEvent.device_id),
         device_lab, session,
     )
+    redact_usernames = session.role not in {"SUPER_ADMIN", "LAB_ADMIN"}
     if kind:
         query = query.where(WorkstationSecurityEvent.kind == kind)
     if severity:
@@ -398,11 +399,14 @@ def security_events(
     if device_id:
         query = query.where(WorkstationSecurityEvent.device_id == device_id)
     if search := q.strip():
-        query = query.where(or_(*(
-            column.icontains(search, autoescape=True)
-            for column in (WorkstationSecurityEvent.detail, WorkstationSecurityEvent.windows_user,
-                           WorkstationSecurityEvent.subject, Device.pc_number)
-        )))
+        search_columns = (
+            WorkstationSecurityEvent.detail,
+            WorkstationSecurityEvent.subject,
+            Device.pc_number,
+        )
+        if not redact_usernames:
+            search_columns = (*search_columns, WorkstationSecurityEvent.windows_user)
+        query = query.where(or_(*(column.icontains(search, autoescape=True) for column in search_columns)))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     rows = db.execute(query.order_by(WorkstationSecurityEvent.recorded_at.desc(), WorkstationSecurityEvent.event_id.desc())
                       .offset(offset).limit(limit))
@@ -410,7 +414,8 @@ def security_events(
     return {
         "items": [
             {"event_id": event.event_id, "device_id": event.device_id, "pc_number": pc_number, "lab_name": lab_name,
-             "kind": event.kind, "severity": event.severity, "detail": event.detail, "windows_user": event.windows_user,
+             "kind": event.kind, "severity": event.severity, "detail": event.detail,
+             "windows_user": None if redact_usernames else event.windows_user,
              "subject": event.subject, "action_taken": event.action_taken, "recorded_at": utc(event.recorded_at)}
             for event, pc_number, lab_name in rows
         ],

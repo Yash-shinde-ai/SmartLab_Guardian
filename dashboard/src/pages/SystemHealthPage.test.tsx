@@ -1,91 +1,86 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import SystemHealthPage from './SystemHealthPage';
-import { ApiClient } from '../services/api';
+import { render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { SystemHealthPage } from './LiveFleet';
+import { useOverview } from '../services/live';
 
-vi.mock('../services/api', () => ({
-  ApiClient: {
-    getHealth: vi.fn(),
-    getDevices: vi.fn(),
-  },
+vi.mock('../services/live', () => ({
+  useOverview: vi.fn(),
 }));
 
-const getHealth = vi.mocked(ApiClient.getHealth);
-const getDevices = vi.mocked(ApiClient.getDevices);
+const useOverviewMock = vi.mocked(useOverview);
 
-function workstation(deviceId: string, state: string, collectedAt: string | null) {
-  return {
-    device_id: deviceId,
-    pc_number: deviceId,
-    device_name: deviceId,
-    lab_name: 'Lab',
-    lab_id: 'LAB-1',
-    last_seen_at: null,
-    state,
-    telemetry: collectedAt ? {
-      event_id: `${deviceId}-telemetry`,
-      collected_at: collectedAt,
-      cpu_percent: 1,
-      memory_percent: 1,
-      disk_percent: 1,
-      bytes_sent: 0,
-      bytes_received: 0,
-      uptime_seconds: 1,
-    } : null,
-    activity: null,
-  };
-}
-
-describe('SystemHealthPage', () => {
+describe('SystemHealthPage (LiveFleet)', () => {
   beforeEach(() => {
-    getHealth.mockReset();
-    getDevices.mockReset();
+    useOverviewMock.mockReset();
   });
 
-  it('shows only existing API and workstation data with source labels', async () => {
-    getHealth.mockResolvedValue({ status: 'ok' });
-    getDevices.mockResolvedValue([
-      workstation('PC-01', 'ACTIVE', '2026-12-07T06:00:00Z'),
-      workstation('PC-02', 'OFFLINE', null),
-    ]);
+  it('renders live API, database, schema revision, transport, and telemetry stats', () => {
+    useOverviewMock.mockReturnValue({
+      snapshot: {
+        generated_at: '2026-12-08T10:00:00Z',
+        counts: { registered: 2, online: 1, offline: 1 },
+        labs: [{ lab_id: 'LAB-1', name: 'Lab 1', active: true }],
+        devices: [
+          {
+            device_id: 'PC-01',
+            pc_number: 'PC-01',
+            device_name: 'PC-01',
+            lab_id: 'LAB-1',
+            lab_name: 'Lab 1',
+            last_seen_at: '2026-12-08T09:59:50Z',
+            online: true,
+            latest_telemetry: {
+              collected_at: '2026-12-08T09:59:50Z',
+              cpu_percent: 12,
+              memory_percent: 45,
+              disk_percent: 55,
+              bytes_sent: 100,
+              bytes_received: 200,
+              uptime_seconds: 1200,
+            },
+          },
+        ],
+        health: {
+          api: 'ok',
+          database: 'ok',
+          schema_revision: 'ecfc11a7d044',
+          response_time_ms: 3.4,
+          uptime_seconds: 3720,
+        },
+      },
+      transport: 'live',
+      error: '',
+      activate: vi.fn(),
+    });
 
-    render(<SystemHealthPage />);
+    render(
+      <MemoryRouter>
+        <SystemHealthPage />
+      </MemoryRouter>,
+    );
 
-    expect(await screen.findByText('ok')).toBeInTheDocument();
-    expect(screen.getByText('1 online · 1 offline')).toBeInTheDocument();
-    expect(screen.getByText(/GET \/health/)).toBeInTheDocument();
-    expect(screen.getByText(/GET \/api\/v1\/devices/)).toBeInTheDocument();
-    expect(screen.getByText(/Database diagnostics.*Not available in this pilot/)).toBeInTheDocument();
-    expect(screen.queryByText(/98\.7%|14d 08h|184 MB|ML Advisory Engine/)).not.toBeInTheDocument();
+    expect(screen.getAllByText('Healthy')).toHaveLength(2);
+    expect(screen.getByText(/Schema ecfc11a7d044/)).toBeInTheDocument();
+    expect(screen.getByText('Live')).toBeInTheDocument();
+    expect(screen.getByText('3.4 ms')).toBeInTheDocument();
+    expect(screen.getByText('1 h 2 min')).toBeInTheDocument();
+    expect(screen.getByText('1 / 2')).toBeInTheDocument();
   });
 
-  it('re-fetches both sources when Refresh is clicked', async () => {
-    getHealth
-      .mockResolvedValueOnce({ status: 'ok' })
-      .mockResolvedValueOnce({ status: 'ok' });
-    getDevices
-      .mockResolvedValueOnce([workstation('PC-01', 'ACTIVE', null)])
-      .mockResolvedValueOnce([
-        workstation('PC-01', 'ACTIVE', null),
-        workstation('PC-02', 'ACTIVE', null),
-      ]);
+  it('shows waiting / error notice when overview connection fails', () => {
+    useOverviewMock.mockReturnValue({
+      snapshot: null,
+      transport: 'stale',
+      error: 'Overview stream disconnected',
+      activate: vi.fn(),
+    });
 
-    render(<SystemHealthPage />);
-    await screen.findByText('1 online · 0 offline');
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    render(
+      <MemoryRouter>
+        <SystemHealthPage />
+      </MemoryRouter>,
+    );
 
-    await waitFor(() => expect(screen.getByText('2 online · 0 offline')).toBeInTheDocument());
-    expect(getHealth).toHaveBeenCalledTimes(2);
-    expect(getDevices).toHaveBeenCalledTimes(2);
-  });
-
-  it('shows unavailable states when an API source fails', async () => {
-    getHealth.mockRejectedValue(new Error('Health endpoint unavailable'));
-    getDevices.mockRejectedValue(new Error('Device endpoint unavailable'));
-
-    render(<SystemHealthPage />);
-
-    expect(await screen.findByText('Health endpoint unavailable')).toBeInTheDocument();
-    expect(screen.getByText('Device endpoint unavailable')).toBeInTheDocument();
-    expect(screen.getAllByText('Unavailable')).toHaveLength(3);
+    expect(screen.getByText(/Overview stream disconnected/)).toBeInTheDocument();
   });
 });

@@ -54,11 +54,11 @@ PAGES = {
     "/computers": "Workstations: search, filter, sort and page through all PCs with live CPU/memory/disk",
     "/activity": "Student Activity: application sessions, browser detections and decisions per PC",
     "/energy-analytics": "Energy Analytics: modeled energy from live CPU load",
-    "/alerts": "Security Events: real-time security, resource, and offline workstation alerts",
+    "/alerts": "Alerts: acknowledged and resolved workstation and security alert queue",
+    "/security-events": "Security Events: Windows sign-ins, concurrent logins and restricted app or website history",
     "/security-activity": "Security & Activity: practical session activity attribution and restricted app alerts",
     "/lab-assistant": "Lab Assistant: live timetable, workstation inspection, and alert triage",
     "/restricted-applications": "Restricted Applications: blocklist policies for labs",
-    "/notifications": "Notifications: event feed with acknowledgement",
     "/schedules": "Schedules: practical timetables per lab with subject, batch and teacher context",
     "/subjects-batches": "Subjects & Batches: subject and batch practical schedule assignments",
     "/policies": "Policies: idle shutdown rules, protected work, restricted apps/websites, enforcement",
@@ -143,8 +143,14 @@ def page_allowed(path: str, role: str) -> bool:
         return False
     if path == "/users":
         return role == "SUPER_ADMIN"
-    if path in {"/enrollment", "/restricted-applications"}:
+    if path in {"/enrollment", "/restricted-applications", "/security-events", "/vision"}:
         return role in MANAGE_ROLES
+    if role == "LAB_ASSISTANT":
+        return path in {"/lab-assistant", "/help-queue", "/security-activity"}
+    if role == "SUBJECT_TEACHER":
+        return path in {"/security-activity", "/schedules", "/subjects-batches", "/attendance"}
+    if role not in {*MANAGE_ROLES, "FACULTY"}:
+        return False
     return True
 
 
@@ -184,7 +190,8 @@ def built_in_reply(question: str, ctx: dict, session: AdminSession) -> ChatReply
         (("camera", "webcam", "vision", "occupied", "seat empty"), "/vision"),
         (("enrol", "enroll", "new pc", "add pc", "credential", "token", "decommission"), "/enrollment"),
         (("offline", "down", "not reporting"), "/computers"),
-        (("login", "logon", "sign in", "signed in", "intruder", "security", "restricted", "blocked", "violation"), "/alerts"),
+        (("login", "logon", "sign in", "signed in", "intruder", "restricted", "blocked", "violation"), "/security-events"),
+        (("login", "logon", "sign in", "signed in", "intruder", "alert", "security", "restricted", "blocked", "violation"), "/alerts"),
         (("schedule", "timetable", "class"), "/schedules"),
         (("policy", "policies", "rule", "restrict", "block"), "/policies"),
         (("keep on", "override", "render", "stay on"), "/overrides"),

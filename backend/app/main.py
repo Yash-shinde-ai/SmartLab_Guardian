@@ -215,7 +215,7 @@ def list_labs(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "LAB_ASSISTANT", "SUBJECT_TEACHER", "FACULTY")),
 ) -> list[dict[str, object]]:
     query = db.query(Lab).filter(Lab.active.is_(True))
     if session.role != "SUPER_ADMIN":

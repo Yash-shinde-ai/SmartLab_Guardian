@@ -450,6 +450,19 @@ function PolicyEditorModal({
   const [workloadsInput, setWorkloadsInput] = useState(
     existing?.protected_workloads ?? 'python.exe,matlab.exe',
   );
+  const [restrictedAppsInput, setRestrictedAppsInput] = useState(
+    Array.isArray(existing?.restricted_applications)
+      ? existing.restricted_applications.join(', ')
+      : existing?.restricted_applications ?? '',
+  );
+  const [restrictedDomainsInput, setRestrictedDomainsInput] = useState(
+    Array.isArray(existing?.restricted_domains)
+      ? existing.restricted_domains.join(', ')
+      : existing?.restricted_domains ?? '',
+  );
+  const [enforceRestrictions, setEnforceRestrictions] = useState(
+    Boolean(existing?.enforce_restrictions),
+  );
   const [restrictWindow, setRestrictWindow] = useState(
     Boolean(existing?.allowed_shutdown_start && existing?.allowed_shutdown_end),
   );
@@ -590,6 +603,18 @@ function PolicyEditorModal({
       return;
     }
 
+    const restrictedApps = parseWorkloadList(restrictedAppsInput);
+    const restrictedDomains = parseWorkloadList(restrictedDomainsInput);
+    const hadContentRestrictions = Boolean(
+      existing?.enforce_restrictions
+      || (Array.isArray(existing?.restricted_applications)
+        ? existing.restricted_applications.length > 0
+        : Boolean(existing?.restricted_applications))
+      || (Array.isArray(existing?.restricted_domains)
+        ? existing.restricted_domains.length > 0
+        : Boolean(existing?.restricted_domains)),
+    );
+
     const payload: MonitoringPolicyCreate = {
       lab_id: labId,
       policy_name: cleanedName,
@@ -601,6 +626,13 @@ function PolicyEditorModal({
       allowed_shutdown_start: restrictWindow ? toApiTime(shutdownStart) : null,
       allowed_shutdown_end: restrictWindow ? toApiTime(shutdownEnd) : null,
       protected_workloads: parsedWorkloadTokens,
+      ...(restrictedApps.length > 0 || restrictedDomains.length > 0 || enforceRestrictions || hadContentRestrictions
+        ? {
+            restricted_applications: restrictedApps,
+            restricted_domains: restrictedDomains,
+            enforce_restrictions: enforceRestrictions,
+          }
+        : {}),
       presence_required: presenceRequired,
       enabled,
     };
@@ -824,6 +856,39 @@ function PolicyEditorModal({
               Leave empty to fall back to SmartLab Guardian&apos;s built-in computational defaults.
             </small>
           </div>
+
+          <div className="schedule-form-grid">
+            <div className="schedule-field">
+              <label htmlFor="policy-editor-restricted-apps">Restricted Applications (optional)</label>
+              <input
+                id="policy-editor-restricted-apps"
+                value={restrictedAppsInput}
+                onChange={(e) => setRestrictedAppsInput(e.target.value)}
+                placeholder="steam.exe, epicgameslauncher.exe"
+                disabled={saving}
+              />
+            </div>
+            <div className="schedule-field">
+              <label htmlFor="policy-editor-restricted-domains">Restricted Websites (optional)</label>
+              <input
+                id="policy-editor-restricted-domains"
+                value={restrictedDomainsInput}
+                onChange={(e) => setRestrictedDomainsInput(e.target.value)}
+                placeholder="facebook.com, instagram.com"
+                disabled={saving}
+              />
+            </div>
+          </div>
+
+          <label className="policy-checkbox-label">
+            <input
+              type="checkbox"
+              checked={enforceRestrictions}
+              onChange={(e) => setEnforceRestrictions(e.target.checked)}
+              disabled={saving}
+            />
+            Enforce restricted applications and websites on workstations (requires agent opt-in)
+          </label>
 
           <label className="policy-checkbox-label">
             <input

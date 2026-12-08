@@ -1,43 +1,15 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Navigate, useSearchParams } from 'react-router-dom';
-import { DataTable, Notice, OverviewNotice, Page, Panel, Paginator, Pill, StatusPill, timestamp, useAction, useResource } from '../components/LiveUi';
+import { Navigate } from 'react-router-dom';
+import { DataTable, Notice, Page, Panel, Paginator, Pill, StatusPill, timestamp, useAction, useResource } from '../components/LiveUi';
 import { roleLabels } from '../layouts/DashboardLayout';
 import { ApiClient } from '../services/api';
 import { useOverview } from '../services/live';
 import { useSession } from '../services/session';
-import type { AccountRole } from '../types/live';
+import type { AccountRole, LiveLab } from '../types/live';
 
-const roles: AccountRole[] = ['SUPER_ADMIN', 'LAB_ADMIN', 'FACULTY', 'STUDENT'];
+const roles: AccountRole[] = ['SUPER_ADMIN', 'LAB_ADMIN', 'LAB_ASSISTANT', 'SUBJECT_TEACHER', 'FACULTY', 'STUDENT'];
 const cancellable = new Set(['CANDIDATE', 'WARNING', 'COUNTDOWN']);
-
-export function NotificationsPage({ security = false }: { security?: boolean }) {
-  const { snapshot } = useOverview();
-  const feed = useResource(ApiClient.notifications, 10000);
-  const action = useAction(feed.refresh);
-  const records = (feed.data ?? []).filter(item => !security || /security|login|access|content|violation|deni/i.test(item.kind));
-  const labs = new Map(snapshot?.labs.map(lab => [lab.lab_id, lab.name]));
-  return (
-    <Page section="Security" title={security ? 'Security Events' : 'Notifications'} detail="Backend events for your assigned laboratories. Refreshes automatically.">
-      <Panel title={security ? 'Login and content events' : 'Event feed'}>
-        <Notice error={feed.error} waiting={!feed.data} />
-        <Notice error={action.error} />
-        {feed.data && <DataTable
-          headers={['Event', 'Laboratory', 'Recorded', 'Acknowledgement']}
-          empty={security ? 'No login or content events recorded for your laboratories.' : 'No notifications recorded for your laboratories.'}
-          rows={records.map(item => ({
-            key: item.id,
-            cells: [
-              <div className="live-cell-detail"><strong>{item.title}</strong><span>{item.description}</span></div>,
-              item.lab_id ? (labs.get(item.lab_id) ?? item.lab_id) : '—', timestamp(item.recorded_at),
-              item.acknowledged ? <StatusPill status="Acknowledged" /> : <button type="button" disabled={action.busy} onClick={() => void action.submit(() => ApiClient.acknowledgeNotification(item.id))}>Acknowledge</button>,
-            ],
-          }))}
-        />}
-      </Panel>
-    </Page>
-  );
-}
 
 export function AuditPage() {
   const [draft, setDraft] = useState('');
@@ -51,7 +23,7 @@ export function AuditPage() {
       <Panel title="Authorization records">
         <form className="live-toolbar" onSubmit={event => { event.preventDefault(); setQuery(draft.trim()); setOffset(0); }}>
           <label>Search audit records<input type="search" value={draft} onChange={event => setDraft(event.target.value)} /></label>
-          <button>Search</button>
+          <button type="submit">Search</button>
         </form>
         <Notice error={feed.error} waiting={!feed.data} />
         {feed.data && (
@@ -121,56 +93,6 @@ export function ShutdownPage() {
   );
 }
 
-export function StudentActivityPage() {
-  const { snapshot } = useOverview();
-  const [params, setParams] = useSearchParams();
-  const selected = params.get('device');
-  const device = snapshot?.devices.find(item => item.device_id === selected) ?? snapshot?.devices[0];
-  const deviceId = device?.device_id;
-  const load = useCallback(async (signal: AbortSignal) => {
-    if (!deviceId) return null;
-    const [apps, browsers, decisions] = await Promise.all([
-      ApiClient.applications(deviceId, signal), ApiClient.webActivity(deviceId, signal), ApiClient.decisions(deviceId, signal),
-    ]);
-    return { apps: apps.slice(0, 20), browsers: browsers.slice(0, 20), decisions: decisions.slice(0, 20) };
-  }, [deviceId]);
-  const activity = useResource(load, 10000);
-  return (
-    <Page section="Monitoring" title="Student Activity" detail="Recent workstation application sessions, browser detections, and decisions.">
-      <OverviewNotice />
-      {snapshot && (
-        <Panel title="Workstation">
-          <label className="live-toolbar">Select workstation<select value={deviceId ?? ''} disabled={!snapshot.devices.length} onChange={event => setParams({ device: event.target.value })}>
-            {!snapshot.devices.length && <option value="">No workstations are registered.</option>}
-            {snapshot.devices.map(item => <option key={item.device_id} value={item.device_id}>{item.pc_number} · {item.lab_name}</option>)}
-          </select></label>
-          {device?.latest_activity?.idle_seconds != null && <p>Last reported idle time: {Math.floor(device.latest_activity.idle_seconds)} seconds.</p>}
-          <Notice error={activity.error} waiting={Boolean(deviceId && !activity.data)} />
-        </Panel>
-      )}
-      {activity.data && (
-        <>
-          <Panel title="Completed application sessions">
-            <DataTable headers={['Application', 'Started', 'Duration']} empty="No completed sessions recorded." rows={activity.data.apps.filter(item => item.ended_at).map(item => ({
-              key: item.event_id, cells: [item.process_name, timestamp(item.started_at), item.duration_seconds == null ? '—' : `${Math.round(item.duration_seconds)} seconds`],
-            }))} />
-          </Panel>
-          <Panel title="Browser detections">
-            <DataTable headers={['Browser', 'Recorded']} empty="No browser detections recorded." rows={activity.data.browsers.map(item => ({
-              key: item.event_id, cells: [item.browser, timestamp(item.timestamp)],
-            }))} />
-          </Panel>
-          <Panel title="Workstation decisions">
-            <DataTable headers={['State', 'Decision', 'Reason', 'Recorded']} empty="No workstation decisions recorded." rows={activity.data.decisions.map(item => ({
-              key: item.event_id, cells: [<StatusPill status={item.state} />, <StatusPill status={item.decision} />, item.reason, timestamp(item.recorded_at)],
-            }))} />
-          </Panel>
-        </>
-      )}
-    </Page>
-  );
-}
-
 export function UsersPage() {
   const session = useSession();
   if (session.role !== 'SUPER_ADMIN') return <Navigate to="/dashboard" replace />;
@@ -179,10 +101,25 @@ export function UsersPage() {
 
 function UserManagement({ currentId }: { currentId: string }) {
   const { snapshot } = useOverview();
+  const [fallbackLabs, setFallbackLabs] = useState<LiveLab[]>([]);
   const users = useResource(ApiClient.users);
   const action = useAction(users.refresh);
   const [selected, setSelected] = useState('');
   const account = users.data?.find(value => value.admin_id === selected);
+  const assignableLabs: Array<{ lab_id: string; name: string }> = snapshot?.labs?.length ? snapshot.labs : fallbackLabs;
+
+  useEffect(() => {
+    if (snapshot?.labs?.length || typeof ApiClient.getLabs !== 'function') return;
+    let mounted = true;
+    void ApiClient.getLabs()
+      .then((list) => {
+        if (mounted) {
+          setFallbackLabs(list.map((lab) => ({ lab_id: lab.lab_id, name: lab.name, active: true })));
+        }
+      })
+      .catch(() => {});
+    return () => { mounted = false; };
+  }, [snapshot?.labs]);
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -216,7 +153,7 @@ function UserManagement({ currentId }: { currentId: string }) {
             key: user.admin_id,
             cells: [
               <div className="sg-cell"><strong>{user.username}</strong><span>{user.admin_id === currentId ? 'You' : ''}</span></div>, <Pill tone="violet">{roleLabels[user.role]}</Pill>, <StatusPill status={user.enabled ? 'Enabled' : 'Disabled'} />,
-              user.lab_ids.map(id => snapshot?.labs.find(lab => lab.lab_id === id)?.name ?? id).join(', ') || '—',
+              user.lab_ids.map(id => assignableLabs.find(lab => lab.lab_id === id)?.name ?? id).join(', ') || '—',
               <button type="button" className="sg-btn sm" aria-label={`Manage ${user.username}`} onClick={() => setSelected(user.admin_id)}>Manage</button>,
             ],
           }))}
@@ -231,10 +168,10 @@ function UserManagement({ currentId }: { currentId: string }) {
             }}>{roles.map(role => <option key={role} value={role}>{roleLabels[role]}</option>)}</select></label>
             <button type="button" disabled={action.busy || account.admin_id === currentId} onClick={() => void action.submit(() => ApiClient.updateUser(account.admin_id, { enabled: !account.enabled }))}>{account.enabled ? 'Disable account' : 'Enable account'}</button>
           </div>
-          {account.role === 'LAB_ADMIN' || account.role === 'FACULTY' ? (
+          {account.role !== 'SUPER_ADMIN' && account.role !== 'STUDENT' ? (
             <fieldset className="live-assignment">
               <legend>Laboratory access</legend>
-              {snapshot?.labs.length ? snapshot.labs.map(lab => (
+              {assignableLabs.length ? assignableLabs.map(lab => (
                 <label key={lab.lab_id}><input type="checkbox" checked={account.lab_ids.includes(lab.lab_id)} disabled={action.busy} onChange={event => {
                   const assigned = event.target.checked;
                   void action.submit(() => ApiClient.setLabAssignment(account.admin_id, lab.lab_id, assigned));

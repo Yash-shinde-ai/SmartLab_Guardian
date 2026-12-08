@@ -4,6 +4,7 @@ import { ArrowRight, Building2, CornerDownLeft, Monitor, Search, Sparkles } from
 import { allPages } from '../layouts/DashboardLayout';
 import { useOverview } from '../services/live';
 import { useSession } from '../services/session';
+import { hasOperationalAccess } from '../utils/roles';
 
 type Entry = { id: string; group: string; label: string; hint?: string; icon: typeof Monitor; run: () => void };
 
@@ -23,14 +24,19 @@ export default function CommandPalette({ onClose, onCopilot }: { onClose: () => 
     const match = (...values: string[]) => !text || values.some(value => value.toLowerCase().includes(text));
     const pages: Entry[] = allPages(role).filter(page => match(page.name, page.path))
       .map(page => ({ id: page.path, group: 'Pages', label: page.name, icon: page.icon as typeof Monitor, run: go(page.path) }));
-    const devices: Entry[] = (snapshot?.devices ?? []).filter(device => text && match(device.pc_number, device.device_name, device.device_id, device.lab_name))
-      .slice(0, 8).map(device => ({
-        id: `pc:${device.device_id}`, group: 'Workstations', label: `${device.pc_number} · ${device.lab_name}`,
-        hint: device.online ? 'Online' : 'Offline', icon: Monitor, run: go(`/activity?device=${encodeURIComponent(device.device_id)}`),
-      }));
-    const labs: Entry[] = (snapshot?.labs ?? []).filter(lab => text && match(lab.name, lab.lab_id)).slice(0, 5)
-      .map(lab => ({ id: `lab:${lab.lab_id}`, group: 'Laboratories', label: lab.name, icon: Building2, run: go('/lab-view') }));
-    const ask: Entry[] = text ? [{ id: 'copilot', group: 'Assistant', label: `Ask Lab Copilot: “${query.trim()}”`, icon: Sparkles, run: () => {
+    const operational = hasOperationalAccess(role);
+    const devices: Entry[] = operational
+      ? (snapshot?.devices ?? []).filter(device => text && match(device.pc_number, device.device_name, device.device_id, device.lab_name))
+          .slice(0, 8).map(device => ({
+            id: `pc:${device.device_id}`, group: 'Workstations', label: `${device.pc_number} · ${device.lab_name}`,
+            hint: device.online ? 'Online' : 'Offline', icon: Monitor, run: go(`/activity?device=${encodeURIComponent(device.device_id)}`),
+          }))
+      : [];
+    const labs: Entry[] = operational
+      ? (snapshot?.labs ?? []).filter(lab => text && match(lab.name, lab.lab_id)).slice(0, 5)
+          .map(lab => ({ id: `lab:${lab.lab_id}`, group: 'Laboratories', label: lab.name, icon: Building2, run: go('/lab-view') }))
+      : [];
+    const ask: Entry[] = operational && text ? [{ id: 'copilot', group: 'Assistant', label: `Ask Lab Copilot: “${query.trim()}”`, icon: Sparkles, run: () => {
       sessionStorage.setItem('copilot-draft', query.trim());
       onCopilot();
     } }] : [];

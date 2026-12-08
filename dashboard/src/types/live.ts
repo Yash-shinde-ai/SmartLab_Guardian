@@ -1,10 +1,10 @@
 export type DashboardRole = 'SUPER_ADMIN' | 'LAB_ADMIN' | 'FACULTY';
-export type AccountRole = DashboardRole | 'STUDENT';
+export type AccountRole = DashboardRole | 'LAB_ASSISTANT' | 'SUBJECT_TEACHER' | 'STUDENT';
 
 export type BrowserSession = {
   admin_id: string;
   username: string;
-  role: DashboardRole;
+  role: DashboardRole | 'LAB_ASSISTANT' | 'SUBJECT_TEACHER' | 'STUDENT';
   expires_at: string;
 };
 

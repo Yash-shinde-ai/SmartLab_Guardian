@@ -31,6 +31,7 @@ export default function Login() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [supportNotice, setSupportNotice] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -193,12 +194,28 @@ export default function Login() {
 
               <div className="form-options">
                 <label className="remember-row">
-                  <input type="checkbox" />
+                  <input
+                    type="checkbox"
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setSupportNotice('Browser sessions expire automatically on the server schedule for lab security.');
+                      }
+                    }}
+                  />
                   <span>Remember me</span>
                 </label>
-                <button type="button" className="text-button">Forgot Password?</button>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() =>
+                    setSupportNotice('Ask a Super Administrator to reset your password or run scripts/create_local_admin.py on the server.')
+                  }
+                >
+                  Forgot Password?
+                </button>
               </div>
 
+              {supportNotice && <div className="login-error" role="status" style={{ background: 'rgba(59,130,246,0.12)', borderColor: 'rgba(96,165,250,0.35)', color: '#dbeafe' }}>{supportNotice}</div>}
               {error && <div className="login-error">{error}</div>}
 
               <button type="submit" className="primary-button" disabled={loading || !username || !password}>
@@ -226,7 +243,15 @@ export default function Login() {
 
             <div className="contact-row">
               <span>Don&apos;t have an account?</span>
-              <button type="button" className="text-button text-button--inline">Contact Administrator</button>
+              <button
+                type="button"
+                className="text-button text-button--inline"
+                onClick={() =>
+                  setSupportNotice('Accounts are provisioned by a Super Administrator under Users (Ctrl+K -> Users) or the server admin CLI.')
+                }
+              >
+                Contact Administrator
+              </button>
             </div>
 
             <div className="footer-copy">

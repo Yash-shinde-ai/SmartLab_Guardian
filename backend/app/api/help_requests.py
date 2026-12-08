@@ -16,10 +16,12 @@ from sqlalchemy.orm import Session
 from ..models.models import AdminAccount, AdminSession, Device, HelpRequest
 from .admin_overview import assigned_labs, require_dashboard_role, utc
 from .agent_control import enrolled_device
-from .auth import get_db, require_lab_access
+from .auth import get_db, require_lab_access, require_roles
 
 agent_router = APIRouter(prefix="/api/v1/agent")
 admin_router = APIRouter(prefix="/api/v1/admin")
+HELP_QUEUE_ROLES = ("SUPER_ADMIN", "LAB_ADMIN", "LAB_ASSISTANT", "FACULTY")
+require_help_queue_role = require_roles(*HELP_QUEUE_ROLES)
 OPEN = ("OPEN", "ACKNOWLEDGED")
 HELP_TTL = timedelta(hours=3)
 
@@ -103,12 +105,18 @@ def scoped(session: AdminSession):
     return query
 
 
-def admin_view(row: HelpRequest, device: Device, names: dict[str, str], now: datetime) -> dict:
+def admin_view(
+    row: HelpRequest,
+    device: Device,
+    names: dict[str, str],
+    now: datetime,
+    redact_username: bool = False,
+) -> dict:
     created = utc(row.created_at)
     return {
         "request_id": row.request_id, "device_id": row.device_id, "pc_number": device.pc_number,
         "device_name": device.device_name, "lab_id": device.lab_id or device.lab_name, "lab_name": device.lab_name,
-        "windows_user": row.windows_user, "message": row.message, "status": row.status,
+        "windows_user": None if redact_username else row.windows_user, "message": row.message, "status": row.status,
         "created_at": created, "acknowledged_at": utc(row.acknowledged_at),
         "acknowledged_by": names.get(row.acknowledged_by, row.acknowledged_by) if row.acknowledged_by else None,
         "resolved_at": utc(row.resolved_at), "waiting_seconds": int((now - created).total_seconds()),
@@ -119,26 +127,28 @@ def help_queue(db: Session, session: AdminSession) -> list[dict]:
     """Open and acknowledged requests, oldest first. Shared with the live overview stream."""
     now = datetime.now(timezone.utc)
     names = dict(db.execute(select(AdminAccount.admin_id, AdminAccount.username)).all())
+    redact = session.role not in {"SUPER_ADMIN", "LAB_ADMIN"}
     rows = db.execute(
         scoped(session).where(HelpRequest.status.in_(OPEN), HelpRequest.created_at >= now - HELP_TTL)
         .order_by(HelpRequest.created_at)
     ).all()
-    return [admin_view(row, device, names, now) for row, device in rows]
+    return [admin_view(row, device, names, now, redact) for row, device in rows]
 
 
 @admin_router.get("/help-requests")
 def list_requests(
     status: str = Query(default="open", pattern="^(open|all)$"),
     limit: int = Query(default=100, ge=1, le=500),
-    db: Session = Depends(get_db), session: AdminSession = Depends(require_dashboard_role),
+    db: Session = Depends(get_db), session: AdminSession = Depends(require_help_queue_role),
 ) -> list[dict]:
     now = datetime.now(timezone.utc)
     close_stale(db, now)
     if status == "open":
         return help_queue(db, session)
     names = dict(db.execute(select(AdminAccount.admin_id, AdminAccount.username)).all())
+    redact = session.role not in {"SUPER_ADMIN", "LAB_ADMIN"}
     rows = db.execute(scoped(session).order_by(HelpRequest.created_at.desc()).limit(limit)).all()
-    return [admin_view(row, device, names, now) for row, device in rows]
+    return [admin_view(row, device, names, now, redact) for row, device in rows]
 
 
 def owned_request(db: Session, session: AdminSession, request_id: str) -> tuple[HelpRequest, Device]:
@@ -154,7 +164,7 @@ def owned_request(db: Session, session: AdminSession, request_id: str) -> tuple[
 
 
 @admin_router.post("/help-requests/{request_id}/acknowledge")
-def acknowledge(request_id: str, db: Session = Depends(get_db), session: AdminSession = Depends(require_dashboard_role)) -> dict:
+def acknowledge(request_id: str, db: Session = Depends(get_db), session: AdminSession = Depends(require_help_queue_role)) -> dict:
     row, device = owned_request(db, session, request_id)
     if row.status != "OPEN":
         raise HTTPException(409, "Only waiting requests can be acknowledged.")
@@ -162,11 +172,11 @@ def acknowledge(request_id: str, db: Session = Depends(get_db), session: AdminSe
     row.status, row.acknowledged_at, row.acknowledged_by = "ACKNOWLEDGED", now, session.admin_id
     db.commit()
     names = dict(db.execute(select(AdminAccount.admin_id, AdminAccount.username)).all())
-    return admin_view(row, device, names, now)
+    return admin_view(row, device, names, now, session.role not in {"SUPER_ADMIN", "LAB_ADMIN"})
 
 
 @admin_router.post("/help-requests/{request_id}/resolve")
-def resolve(request_id: str, db: Session = Depends(get_db), session: AdminSession = Depends(require_dashboard_role)) -> dict:
+def resolve(request_id: str, db: Session = Depends(get_db), session: AdminSession = Depends(require_help_queue_role)) -> dict:
     row, device = owned_request(db, session, request_id)
     if row.status not in OPEN:
         raise HTTPException(409, "The request is already closed.")
@@ -176,4 +186,4 @@ def resolve(request_id: str, db: Session = Depends(get_db), session: AdminSessio
         row.acknowledged_at, row.acknowledged_by = now, session.admin_id
     db.commit()
     names = dict(db.execute(select(AdminAccount.admin_id, AdminAccount.username)).all())
-    return admin_view(row, device, names, now)
+    return admin_view(row, device, names, now, session.role not in {"SUPER_ADMIN", "LAB_ADMIN"})

@@ -19,11 +19,13 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from ..models.models import AdminSession, Device, LabSchedule, RosterEntry, WorkstationSecurityEvent
-from .admin_overview import require_dashboard_role, utc
-from .auth import get_db, require_lab_access
+from ..models.models import AdminSession, Device, LabSchedule, LabScheduleContext, RosterEntry, WorkstationSecurityEvent
+from .admin_overview import utc
+from .auth import get_db, require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1")
+ATTENDANCE_ROLES = ("SUPER_ADMIN", "LAB_ADMIN", "FACULTY", "SUBJECT_TEACHER")
+require_attendance_role = require_roles(*ATTENDANCE_ROLES)
 LOOKBACK = timedelta(hours=12)
 
 
@@ -62,6 +64,10 @@ def schedule_for(db: Session, session: AdminSession, schedule_id: str) -> LabSch
     if schedule is None:
         raise HTTPException(404, "Schedule not found")
     require_lab_access(session, schedule.lab_id, db, "ROSTER", schedule_id)
+    if session.role == "SUBJECT_TEACHER":
+        context = db.get(LabScheduleContext, schedule_id)
+        if context is None or context.teacher_admin_id != session.admin_id:
+            raise HTTPException(403, "Schedule access denied")
     return schedule
 
 
@@ -71,7 +77,7 @@ def roster_rows(db: Session, schedule_id: str) -> list[dict]:
 
 
 @router.get("/schedules/{schedule_id}/roster")
-def get_roster(schedule_id: str, db: Session = Depends(get_db), session: AdminSession = Depends(require_dashboard_role)) -> list[dict]:
+def get_roster(schedule_id: str, db: Session = Depends(get_db), session: AdminSession = Depends(require_attendance_role)) -> list[dict]:
     schedule_for(db, session, schedule_id)
     return roster_rows(db, schedule_id)
 
@@ -79,7 +85,7 @@ def get_roster(schedule_id: str, db: Session = Depends(get_db), session: AdminSe
 @router.put("/schedules/{schedule_id}/roster")
 def replace_roster(
     schedule_id: str, payload: RosterUpdate,
-    db: Session = Depends(get_db), session: AdminSession = Depends(require_dashboard_role),
+    db: Session = Depends(get_db), session: AdminSession = Depends(require_attendance_role),
 ) -> list[dict]:
     schedule_for(db, session, schedule_id)
     unique: dict[str, RosterItem] = {}
@@ -104,18 +110,27 @@ def class_window(schedule: LabSchedule, day: date) -> tuple[datetime, datetime]:
     return start, end
 
 
-def sign_in_intervals(db: Session, lab_id: str, start: datetime, end: datetime) -> dict[str, list[tuple]]:
+def sign_in_intervals(
+    db: Session,
+    lab_id: str,
+    start: datetime,
+    end: datetime,
+    workstation_ids: list[str] | None = None,
+) -> dict[str, list[tuple]]:
     """Per user: (signed_in_at, signed_out_at or None, device) intervals that overlap the class."""
+    filters = [
+        Device.lab_id == lab_id,
+        WorkstationSecurityEvent.kind.in_(("USER_LOGON", "USER_LOGOFF")),
+        WorkstationSecurityEvent.windows_user.is_not(None),
+        WorkstationSecurityEvent.recorded_at >= start - LOOKBACK,
+        WorkstationSecurityEvent.recorded_at < end,
+    ]
+    if workstation_ids:
+        filters.append(Device.device_id.in_(workstation_ids))
     events = db.execute(
         select(WorkstationSecurityEvent, Device)
         .join(Device, Device.device_id == WorkstationSecurityEvent.device_id)
-        .where(
-            Device.lab_id == lab_id,
-            WorkstationSecurityEvent.kind.in_(("USER_LOGON", "USER_LOGOFF")),
-            WorkstationSecurityEvent.windows_user.is_not(None),
-            WorkstationSecurityEvent.recorded_at >= start - LOOKBACK,
-            WorkstationSecurityEvent.recorded_at < end,
-        )
+        .where(*filters)
         .order_by(WorkstationSecurityEvent.recorded_at)
     ).all()
     open_sessions: dict[tuple[str, str], datetime] = {}
@@ -143,8 +158,10 @@ def attendance_report(db: Session, schedule: LabSchedule, day: date) -> dict:
     start, end = class_window(schedule, day)
     now = datetime.now(timezone.utc)
     roster = {row["windows_user"]: row["display_name"] for row in roster_rows(db, schedule.schedule_id)}
+    context = db.get(LabScheduleContext, schedule.schedule_id)
+    workstation_ids = context.workstation_ids if context and context.workstation_ids else None
     seen = {}
-    for user, spans in sign_in_intervals(db, schedule.lab_id, start, end).items():
+    for user, spans in sign_in_intervals(db, schedule.lab_id, start, end, workstation_ids).items():
         first = min(spans, key=lambda span: span[0])
         seats = sorted({span[2].pc_number for span in spans})
         seen[user] = {
@@ -178,7 +195,7 @@ def attendance_report(db: Session, schedule: LabSchedule, day: date) -> dict:
 @router.get("/attendance")
 def attendance(
     schedule_id: str, day: date | None = Query(default=None, alias="date"),
-    db: Session = Depends(get_db), session: AdminSession = Depends(require_dashboard_role),
+    db: Session = Depends(get_db), session: AdminSession = Depends(require_attendance_role),
 ) -> dict:
     schedule = schedule_for(db, session, schedule_id)
     return attendance_report(db, schedule, day or datetime.now().astimezone().date())
@@ -193,7 +210,7 @@ def safe_cell(value) -> str:
 @router.get("/attendance.csv")
 def attendance_csv(
     schedule_id: str, day: date | None = Query(default=None, alias="date"),
-    db: Session = Depends(get_db), session: AdminSession = Depends(require_dashboard_role),
+    db: Session = Depends(get_db), session: AdminSession = Depends(require_attendance_role),
 ) -> Response:
     schedule = schedule_for(db, session, schedule_id)
     report = attendance_report(db, schedule, day or datetime.now().astimezone().date())

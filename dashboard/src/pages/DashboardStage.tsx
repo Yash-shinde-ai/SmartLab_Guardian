@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { ComponentType } from 'react';
 import { Link, NavLink } from 'react-router-dom';
 import {
-  Building2, CalendarDays, ClipboardCheck, Cpu, GraduationCap, Hand, LayoutDashboard, MemoryStick, Monitor, MonitorOff,
+  Building2, CalendarDays, ClipboardCheck, Cpu, GraduationCap, Hand, MemoryStick, Monitor, MonitorOff,
   RadioTower, ShieldAlert, ShieldCheck, Wifi,
 } from 'lucide-react';
 import LabHero from '../components/LabHero';
@@ -74,7 +74,7 @@ function Tile({ icon: Icon, label, value, tone = 'glass' }: {
 }
 
 const pills = [
-  { to: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
+  { to: '/computers', icon: Monitor, label: 'Workstations' },
   { to: '/lab-view', icon: Building2, label: 'Lab View' },
   { to: '/command-center', icon: RadioTower, label: 'Command Center' },
   { to: '/attendance', icon: ClipboardCheck, label: 'Attendance' },

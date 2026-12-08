@@ -313,7 +313,12 @@ export default function AssistantPage() {
 
                         <div className="assistant-category-row" aria-label="Knowledge categories">
                             {knowledgeCategories.map((category) => (
-                                <button type="button" key={category} className="assistant-category-pill">
+                                <button
+                                    type="button"
+                                    key={category}
+                                    className="assistant-category-pill"
+                                    onClick={() => setInput(`How does ${category.toLowerCase()} work in SmartLab Guardian?`)}
+                                >
                                     {category}
                                 </button>
                             ))}

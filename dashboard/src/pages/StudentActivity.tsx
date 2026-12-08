@@ -21,9 +21,13 @@ export default function StudentActivity() {
     const tabs: ActivityTab[] = ['Applications', 'Web Activity', 'File Activity', 'Sessions'];
 
     useEffect(() => {
+        const requestedDevice = new URLSearchParams(window.location.search).get('device');
         void ApiClient.getDevices().then((result) => {
             setDevices(result);
-            setDeviceId(result[0]?.device_id || '');
+            const matched = requestedDevice
+                ? result.find((item) => item.device_id === requestedDevice)?.device_id
+                : undefined;
+            setDeviceId(matched || result[0]?.device_id || '');
         }).catch((loadError) => {
             setError(loadError instanceof Error ? loadError.message : 'Unable to load devices.');
         }).finally(() => setLoading(false));

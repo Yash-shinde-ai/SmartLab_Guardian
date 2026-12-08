@@ -201,7 +201,7 @@ def list_schedules(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY", "SUBJECT_TEACHER")),
+    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "LAB_ASSISTANT", "FACULTY", "SUBJECT_TEACHER")),
 ):
     if db.get(Lab, lab_id) is None:
         raise HTTPException(status_code=404, detail="Laboratory not found")

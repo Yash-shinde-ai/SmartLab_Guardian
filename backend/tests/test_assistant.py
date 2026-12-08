@@ -40,8 +40,8 @@ def test_built_in_guidance_without_gemini(faculty):
     assert response.status_code == 200
     data = response.json()
     assert data["source"] == "built-in" and "workstations are online" in data["reply"]
-    assert data["actions"] == [{"type": "navigate", "label": "Open Security Events", "path": "/alerts", "device_id": None, "minutes": None, "reason": None}]
-    # Faculty is never sent to the super-admin Users page.
+    assert data["actions"] == [{"type": "navigate", "label": "Open Alerts", "path": "/alerts", "device_id": None, "minutes": None, "reason": None}]
+    # Faculty is never sent to the super-admin Users page or admin-only Security Events.
     assert ask(client, headers, "change a user role").json()["actions"] == []
 
 

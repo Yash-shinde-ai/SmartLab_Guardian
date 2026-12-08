@@ -235,6 +235,9 @@ export interface MonitoringPolicy {
   allowed_shutdown_start: string | null;
   allowed_shutdown_end: string | null;
   protected_workloads: string;
+  restricted_applications?: string[] | string;
+  restricted_domains?: string[] | string;
+  enforce_restrictions?: boolean;
   presence_required: boolean;
   enabled: boolean;
   created_by: string;
@@ -251,6 +254,9 @@ export interface MonitoringPolicyCreate {
   allowed_shutdown_start?: string | null;
   allowed_shutdown_end?: string | null;
   protected_workloads?: string[];
+  restricted_applications?: string[];
+  restricted_domains?: string[];
+  enforce_restrictions?: boolean;
   presence_required?: boolean;
   enabled?: boolean;
 }

@@ -21,7 +21,6 @@ import {
   Monitor,
   MonitorSmartphone,
   Power,
-  Radio,
   RadioTower,
   ScanFace,
   Search,
@@ -46,6 +45,8 @@ import {
   OPERATIONAL_ROLES,
   SCHEDULE_READ_ROLES,
   canAccessAlertsFeed,
+  hasOperationalAccess,
+  isAdminRole,
   isStudentRole as checkIsStudentRole,
 } from '../utils/roles';
 
@@ -59,7 +60,6 @@ interface NavItem {
 
 const navItems: NavItem[] = [
   { name: 'Dashboard', path: '/dashboard', icon: <LayoutDashboard size={17} />, iconComponent: LayoutDashboard, roles: OPERATIONAL_ROLES },
-  { name: 'Live Overview', path: '/live-overview', icon: <Radio size={17} />, iconComponent: Radio, roles: OPERATIONAL_ROLES },
   { name: 'SmartLab Intelligence', path: '/assistant', icon: <Sparkles size={17} />, iconComponent: Sparkles, roles: OPERATIONAL_ROLES },
   { name: 'Lab View', path: '/lab-view', icon: <Server size={17} />, iconComponent: Server, roles: OPERATIONAL_ROLES },
   { name: 'Labs', path: '/labs', icon: <FlaskConical size={17} />, iconComponent: FlaskConical, roles: OPERATIONAL_ROLES },
@@ -106,7 +106,6 @@ const navItems: NavItem[] = [
   { name: 'Reports', path: '/reports', icon: <FileText size={17} />, iconComponent: FileText, roles: OPERATIONAL_ROLES },
   { name: 'Overrides', path: '/overrides', icon: <KeyRound size={17} />, iconComponent: KeyRound, roles: OPERATIONAL_ROLES },
   { name: 'Shutdown', path: '/shutdown', icon: <Power size={17} />, iconComponent: Power, roles: OPERATIONAL_ROLES },
-  { name: 'Notifications', path: '/notifications', icon: <Bell size={17} />, iconComponent: Bell, roles: OPERATIONAL_ROLES },
   { name: 'System Health', path: '/system-health', icon: <Gauge size={17} />, iconComponent: Gauge, roles: OPERATIONAL_ROLES },
   { name: 'Presence Diagnostics', path: '/presence-diagnostics', icon: <Eye size={17} />, iconComponent: Eye, roles: OPERATIONAL_ROLES },
   { name: 'Enroll Workstations', path: '/enrollment', icon: <MonitorSmartphone size={17} />, iconComponent: MonitorSmartphone, roles: ADMIN_ONLY_ROLES },
@@ -141,6 +140,7 @@ export default function DashboardLayout() {
   const [logoutError, setLogoutError] = useState('');
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const logoutInFlight = useRef(false);
   const location = useLocation();
   const navigate = useNavigate();
@@ -149,12 +149,18 @@ export default function DashboardLayout() {
   const { snapshot: overviewSnapshot } = useOverview(false);
   const storedRole = verifiedSession?.role ?? ApiClient.getCurrentRole();
   const isStudentRole = checkIsStudentRole(storedRole);
+  const canUseCopilot = storedRole === null || hasOperationalAccess(storedRole);
+  const canManageAdminSecurity = isAdminRole(storedRole);
   // Keep alert polling active only for roles authorized on GET /alerts (or tests without stored role)
   const canAccessMonitoringAlerts =
     storedRole === null || canAccessAlertsFeed(storedRole);
   const currentNav = isStudentRole
     ? 'Access Restricted'
-    : navItems.find((item) => location.pathname.startsWith(item.path))?.name || 'Dashboard';
+    : location.pathname.startsWith('/users')
+      ? 'Users'
+      : location.pathname.startsWith('/live-overview')
+        ? 'Dashboard'
+        : navItems.find((item) => location.pathname.startsWith(item.path))?.name || 'Dashboard';
   const visibleNavItems = navItems.filter(
     (item) => storedRole !== null && item.roles.includes(storedRole),
   );
@@ -209,14 +215,14 @@ export default function DashboardLayout() {
         event.preventDefault();
         setPaletteOpen((value) => !value);
       }
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'j') {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'j' && canUseCopilot) {
         event.preventDefault();
         setCopilotOpen((value) => !value);
       }
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isStudentRole]);
+  }, [isStudentRole, canUseCopilot]);
 
   useEffect(() => {
     if (!canAccessMonitoringAlerts) return;
@@ -333,15 +339,17 @@ export default function DashboardLayout() {
                   <Search size={14} />
                   <span>Search</span>
                 </button>
-                <button
-                  type="button"
-                  className="header-pill"
-                  onClick={() => setCopilotOpen(true)}
-                  aria-label="Open AI Lab Copilot"
-                >
-                  <Sparkles size={14} />
-                  <span>Copilot</span>
-                </button>
+                {canUseCopilot && (
+                  <button
+                    type="button"
+                    className="header-pill"
+                    onClick={() => setCopilotOpen(true)}
+                    aria-label="Open AI Lab Copilot"
+                  >
+                    <Sparkles size={14} />
+                    <span>Copilot</span>
+                  </button>
+                )}
               </>
             )}
             <div className="header-pill timestamp-pill">
@@ -362,13 +370,48 @@ export default function DashboardLayout() {
                 )}
               </NavLink>
             )}
-            <div className="user-block">
-              <div className="user-avatar">{(storedRole || adminId || '?').charAt(0).toUpperCase()}</div>
-              <div className="user-copy">
-                <div className="user-role">{roleLabel}</div>
-                <div className="user-name">{adminLabel}</div>
-              </div>
-              <ChevronDown size={15} className="user-chevron" />
+            <div className="relative">
+              <button
+                type="button"
+                className="user-block"
+                aria-expanded={accountMenuOpen}
+                aria-haspopup="menu"
+                onClick={() => setAccountMenuOpen((open) => !open)}
+              >
+                <div className="user-avatar">{(storedRole || adminId || '?').charAt(0).toUpperCase()}</div>
+                <div className="user-copy">
+                  <div className="user-role">{roleLabel}</div>
+                  <div className="user-name">{adminLabel}</div>
+                </div>
+                <ChevronDown size={15} className="user-chevron" />
+              </button>
+              {accountMenuOpen && !isStudentRole && (
+                <div
+                  role="menu"
+                  className="absolute right-0 top-full z-40 mt-2 w-48 rounded-xl border border-slate-700 bg-slate-900 p-1.5 shadow-xl"
+                >
+                  {canUseCopilot && (
+                    <Link
+                      to="/settings"
+                      role="menuitem"
+                      className="block rounded-lg px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                      onClick={() => setAccountMenuOpen(false)}
+                    >
+                      Settings
+                    </Link>
+                  )}
+                  {storedRole === 'SUPER_ADMIN' && (
+                    <Link
+                      to="/users"
+                      role="menuitem"
+                      className="block rounded-lg px-3 py-2 text-sm text-slate-200 hover:bg-slate-800"
+                      onClick={() => setAccountMenuOpen(false)}
+                    >
+                      User Accounts
+                    </Link>
+                  )}
+                </div>
+              )}
             </div>
             <button
               type="button"
@@ -410,7 +453,7 @@ export default function DashboardLayout() {
 
         <div className="content-shell">
           <div className="content-inner">
-            {!isStudentRole && overviewAlerts.length > 0 && (
+            {!isStudentRole && canUseCopilot && overviewAlerts.length > 0 && (
               <div className="sg-security-banner" role="alert">
                 <ShieldAlert size={16} />
                 <span>
@@ -421,7 +464,9 @@ export default function DashboardLayout() {
                   in the last 15 minutes — {overviewAlerts[0].pc_number}:{' '}
                   {overviewAlerts[0].detail}
                 </span>
-                <Link to="/security-events">Review events</Link>
+                <Link to={canManageAdminSecurity ? '/security-events' : '/alerts'}>
+                  {canManageAdminSecurity ? 'Review events' : 'Review alerts'}
+                </Link>
               </div>
             )}
             {isStudentRole ? (
@@ -449,7 +494,7 @@ export default function DashboardLayout() {
           }}
         />
       )}
-      {!isStudentRole && copilotOpen && <Copilot onClose={() => setCopilotOpen(false)} />}
+      {!isStudentRole && canUseCopilot && copilotOpen && <Copilot onClose={() => setCopilotOpen(false)} />}
     </div>
   );
 }

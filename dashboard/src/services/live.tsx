@@ -1,8 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { Overview } from '../types/live';
+import { hasOperationalAccess } from '../utils/roles';
 import { ApiClient } from './api';
-import { useToken } from './session';
+import { useToken, useVerifiedSession } from './session';
 
 type OverviewState = {
   snapshot: Overview | null;
@@ -34,12 +35,16 @@ function isOverview(value: unknown): value is Overview {
 
 export function OverviewProvider({ children }: { children: ReactNode }) {
   const token = useToken();
+  const verified = useVerifiedSession();
+  const effectiveRole =
+    verified?.role ?? (typeof ApiClient.getCurrentRole === 'function' ? ApiClient.getCurrentRole() : null);
+  const canUseOverview = effectiveRole === null || hasOperationalAccess(effectiveRole);
   const [active, setActive] = useState(false);
   const [state, setState] = useState<OverviewState>({ snapshot: null, transport: 'connecting', error: '' });
   const activate = useCallback(() => setActive(true), []);
 
   useEffect(() => {
-    if (!token || !active) return;
+    if (!token || !active || !canUseOverview) return;
     const requests = new AbortController();
     let socket: WebSocket | undefined;
     let initialRequest = false;
@@ -104,7 +109,7 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
         socket = undefined;
         lastSocketMessage = 0;
         if (requests.signal.aborted) return;
-        if (event.code === 4401 || event.code === 4403) {
+        if (event.code === 1008 || event.code === 4401 || event.code === 4403) {
           ApiClient.expireToken(token);
           return;
         }
@@ -128,7 +133,7 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
       window.clearInterval(interval);
       socket?.close();
     };
-  }, [token, active]);
+  }, [token, active, canUseOverview]);
 
   const value = useMemo(() => ({ ...state, activate }), [state, activate]);
   return <OverviewContext.Provider value={value}>{children}</OverviewContext.Provider>;

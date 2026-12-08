@@ -10,6 +10,10 @@ export default defineConfig({
         changeOrigin: true,
         ws: true,
       },
+      '/health': {
+        target: process.env.SMARTLAB_API_URL ?? 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
     },
   },
   test: {

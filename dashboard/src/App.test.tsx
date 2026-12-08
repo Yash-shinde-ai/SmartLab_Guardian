@@ -69,15 +69,27 @@ describe('SmartLab Guardian dashboard', () => {
         vi.unstubAllGlobals();
     });
 
-    it('renders the premium laboratory command-center dashboard for authenticated users', async () => {
+    it('renders the unified live dashboard stage for authenticated users', async () => {
         window.localStorage.setItem('access_token', 'demo-token');
+        fetchMock.mockImplementation((input) => {
+            if (String(input).startsWith('/api/v1/admin/overview')) {
+                return Promise.resolve(new Response(JSON.stringify(overview()), {
+                    status: 200,
+                    headers: { 'Content-Type': 'application/json' },
+                }));
+            }
+            return Promise.resolve(new Response(JSON.stringify([]), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+            }));
+        });
 
         render(<AppRouter />);
 
         expect(screen.getAllByText('Dashboard').length).toBeGreaterThan(0);
         expect(screen.getByText('SmartLab Guardian')).toBeInTheDocument();
-        await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/v1/devices', expect.anything()));
-        await waitFor(() => expect(screen.getByText('No workstations registered')).toBeInTheDocument());
+        expect(await screen.findByText('Workstation Stats')).toBeInTheDocument();
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/overview', expect.anything()));
     });
 
     it('shows session identity, links every available route, and counts real open alerts', async () => {
@@ -359,7 +371,7 @@ describe('SmartLab Guardian dashboard', () => {
         await screen.findByRole('button', { name: 'Sign out' }, { timeout: 5000 });
         expect(window.localStorage.getItem('access_token')).toBe('fresh-login-token');
         expect(window.localStorage.getItem('role')).toBe('SUPER_ADMIN');
-        expect(fetchMock).toHaveBeenCalledWith('/api/v1/devices', expect.anything());
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/overview', expect.anything()));
     });
 
     it('clears the session and redirects via React Router when WebSocket closes with policy code 1008', async () => {
@@ -532,11 +544,14 @@ describe('SmartLab Guardian dashboard', () => {
         await screen.findByRole('button', { name: 'Sign out' });
         const labAssistantNav = screen.getByRole('navigation', { name: 'Sidebar navigation' });
         expect(within(labAssistantNav).getByRole('link', { name: 'Lab Assistant' })).toHaveAttribute('href', '/lab-assistant');
+        expect(within(labAssistantNav).getByRole('link', { name: 'Help Queue' })).toHaveAttribute('href', '/help-queue');
         expect(within(labAssistantNav).getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
         expect(within(labAssistantNav).queryByRole('link', { name: 'Schedules' })).not.toBeInTheDocument();
         expect(within(labAssistantNav).queryByRole('link', { name: 'Restricted Applications' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Open AI Lab Copilot' })).not.toBeInTheDocument();
         expect(document.querySelector('.notification-button')).not.toBeInTheDocument();
         expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/alerts'), expect.anything());
+        expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/admin/overview'), expect.anything());
         unmount();
 
         fetchMock.mockClear();
@@ -549,9 +564,12 @@ describe('SmartLab Guardian dashboard', () => {
         expect(within(teacherNav).getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
         expect(within(teacherNav).getByRole('link', { name: 'Schedules' })).toHaveAttribute('href', '/schedules');
         expect(within(teacherNav).getByRole('link', { name: 'Subjects & Batches' })).toHaveAttribute('href', '/subjects-batches');
+        expect(within(teacherNav).getByRole('link', { name: 'Attendance' })).toHaveAttribute('href', '/attendance');
         expect(within(teacherNav).queryByRole('link', { name: 'Lab Assistant' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Open AI Lab Copilot' })).not.toBeInTheDocument();
         expect(document.querySelector('.notification-button')).not.toBeInTheDocument();
         expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/alerts'), expect.anything());
+        expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/admin/overview'), expect.anything());
     });
 });
 
@@ -725,8 +743,68 @@ describe('SmartLab Guardian classroom deployment', () => {
             },
         });
         render(<AppRouter />);
-        expect((await screen.findAllByText('Asha Patel')).length).toBeGreaterThan(0);
+        expect((await screen.findAllByText('Asha Patel', {}, { timeout: 4000 })).length).toBeGreaterThan(0);
         expect(screen.getByText('Absent', { selector: '.sg-pill' })).toBeInTheDocument();
         expect(screen.getByRole('button', { name: /export csv/i })).toBeInTheDocument();
+    });
+
+    it('lets LAB_ASSISTANT operate Help Queue without opening overview sockets and blocks admin routes directly', async () => {
+        window.localStorage.setItem('access_token', 'assistant-token');
+        window.localStorage.setItem('role', 'LAB_ASSISTANT');
+        window.history.pushState({}, '', '/help-queue');
+        const hand = {
+            request_id: 'h-la-1', device_id: 'PC-01', pc_number: 'PC-01', device_name: 'PC-01', lab_id: 'LAB-1', lab_name: 'Lab 1',
+            windows_user: null, message: 'Monitor cable loose', status: 'OPEN', created_at: now(),
+            acknowledged_at: null, acknowledged_by: null, resolved_at: null, waiting_seconds: 12,
+        };
+        const fetchMock = mockServer({
+            '/api/v1/admin/help-requests': [hand],
+            '/api/v1/admin/help-requests/h-la-1/acknowledge': { ...hand, status: 'ACKNOWLEDGED' },
+        }, 'LAB_ASSISTANT');
+        const { unmount } = render(<AppRouter />);
+        expect((await screen.findAllByText('Monitor cable loose')).length).toBe(2);
+        expect(fetchMock).not.toHaveBeenCalledWith('/api/v1/admin/overview', expect.anything());
+        await userEvent.click(screen.getByRole('button', { name: 'On my way' }));
+        expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/help-requests/h-la-1/acknowledge', expect.objectContaining({ method: 'POST' }));
+        unmount();
+
+        window.history.pushState({}, '', '/security-events');
+        const deniedMock = mockServer({}, 'LAB_ASSISTANT');
+        render(<AppRouter />);
+        expect(await screen.findByRole('alert')).toHaveTextContent('Access Restricted');
+        expect(deniedMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/admin/security-events'), expect.anything());
+    });
+
+    it('lets SUBJECT_TEACHER view Attendance using assigned labs without overview polling and renders Users with all roles', async () => {
+        window.localStorage.setItem('access_token', 'teacher-token');
+        window.localStorage.setItem('role', 'SUBJECT_TEACHER');
+        window.history.pushState({}, '', '/attendance');
+        const weekday = (new Date().getDay() + 6) % 7;
+        const teacherMock = mockServer({
+            '/api/v1/labs': [{ lab_id: 'LAB-1', name: 'Lab 1', description: null, total_devices: 1, online_devices: 1 }],
+            '/api/v1/labs/LAB-1/schedules': [{ schedule_id: 's1', lab_id: 'LAB-1', schedule_name: 'Operating Systems', description: null, weekday, schedule_date: null, start_time: '09:00:00', end_time: '11:00:00', enabled: true }],
+            '/api/v1/schedules/s1/roster': [{ windows_user: '21cs001', display_name: 'Asha Patel' }],
+            '/api/v1/attendance': {
+                schedule_id: 's1', schedule_name: 'Operating Systems', lab_id: 'LAB-1', date: '2026-12-08', starts_at: now(), ends_at: future(),
+                in_progress: true, grace_minutes: 10, roster_size: 1, counts: { PRESENT: 1, LATE: 0, ABSENT: 0, UNEXPECTED: 0 },
+                students: [{ windows_user: '21cs001', display_name: 'Asha Patel', status: 'PRESENT', on_roster: true, first_seen: now(), seat: 'PC-01', device_id: 'PC-01', seats: ['PC-01'] }],
+            },
+        }, 'SUBJECT_TEACHER');
+        const { unmount } = render(<AppRouter />);
+        expect((await screen.findAllByText('Asha Patel', {}, { timeout: 4000 })).length).toBeGreaterThan(0);
+        expect(teacherMock).not.toHaveBeenCalledWith('/api/v1/admin/overview', expect.anything());
+        unmount();
+
+        window.localStorage.setItem('role', 'SUPER_ADMIN');
+        window.history.pushState({}, '', '/users');
+        mockServer({
+            '/api/v1/admin/users': [{ admin_id: 'u1', username: 'assistant1', role: 'LAB_ASSISTANT', enabled: true, lab_ids: ['LAB-1'] }],
+        }, 'SUPER_ADMIN');
+        render(<AppRouter />);
+        expect(await screen.findByText('assistant1')).toBeInTheDocument();
+        await userEvent.click(screen.getByRole('button', { name: 'Manage assistant1' }));
+        expect(screen.getByRole('group', { name: 'Laboratory access' })).toBeInTheDocument();
+        expect(screen.getAllByRole('option', { name: 'Lab Assistant' })).toHaveLength(2);
+        expect(screen.getAllByRole('option', { name: 'Subject Teacher' })).toHaveLength(2);
     });
 });

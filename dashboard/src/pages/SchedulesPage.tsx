@@ -1565,6 +1565,31 @@ export default function SchedulesPage() {
 
   // ---- render --------------------------------------------------------------
 
+  if (!canView) {
+    return (
+      <div className="schedules-page">
+        <div className="schedules-header">
+          <div>
+            <div className="schedule-kicker">
+              <span /> Automated laboratory operations
+            </div>
+            <h1>Schedules</h1>
+            <p>Review configured practical timetables across accessible laboratories.</p>
+          </div>
+        </div>
+        <div className="schedule-error-banner schedule-error-page" role="alert">
+          <ShieldCheck size={22} />
+          <strong>Schedules Access Restricted</strong>
+          <p>
+            Signed-in role <b>{role ?? 'unknown'}</b> does not have permission to inspect or
+            manage schedule definitions on this page. Use the Lab Assistant console to review
+            today&apos;s live timetable in assigned labs.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="schedules-page">
       <div className="schedules-header">
@@ -1679,8 +1704,8 @@ export default function SchedulesPage() {
             <div className="schedule-scope-banner">
               <Building2 size={15} />
               <span>
-                Schedules apply at laboratory level to all enrolled workstations in the selected lab
-                (subject, batch, teacher, and workstation-subset fields require backend schema support).
+                Schedules apply at laboratory level or to specific assigned workstations, with
+                optional subject, batch, and Subject Teacher context.
               </span>
             </div>
 

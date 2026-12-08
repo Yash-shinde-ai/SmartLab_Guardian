@@ -11,7 +11,8 @@ import {
 import { ApiClient } from '../services/api';
 import { useOverview } from '../services/live';
 import { useSession } from '../services/session';
-import type { AttendanceReport, CommandKind, HelpRequest, IssuedCredential, LiveDevice, RosterEntry, Schedule, VisionSignal } from '../types/live';
+import { hasOperationalAccess } from '../utils/roles';
+import type { AttendanceReport, CommandKind, HelpRequest, IssuedCredential, LiveDevice, LiveLab, RosterEntry, Schedule, VisionSignal } from '../types/live';
 
 function canManage(role: string) {
   return role === 'SUPER_ADMIN' || role === 'LAB_ADMIN';
@@ -38,9 +39,28 @@ function today() {
 
 /** Lab picker shared by the classroom pages; defaults to the first lab the account can see. */
 function useLabChoice() {
-  const { snapshot } = useOverview();
+  const session = useSession();
+  const operational = hasOperationalAccess(session.role);
+  const { snapshot } = useOverview(operational);
   const [choice, setChoice] = useState('');
-  const labs = snapshot?.labs ?? [];
+  const [fallbackLabs, setFallbackLabs] = useState<LiveLab[]>([]);
+
+  useEffect(() => {
+    if (operational || typeof ApiClient.getLabs !== 'function') return;
+    let mounted = true;
+    void ApiClient.getLabs()
+      .then((list) => {
+        if (mounted) {
+          setFallbackLabs(list.map((item) => ({ lab_id: item.lab_id, name: item.name, active: true })));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [operational]);
+
+  const labs = operational ? (snapshot?.labs ?? []) : fallbackLabs;
   const lab = labs.some(item => item.lab_id === choice) ? choice : labs[0]?.lab_id ?? '';
   return { labs, lab, setLab: setChoice };
 }
@@ -265,11 +285,18 @@ function HelpCard({ item, busy, onStep }: { item: HelpRequest; busy: boolean; on
 }
 
 export function HelpQueuePage() {
-  const { snapshot } = useOverview();
+  const session = useSession();
+  const operational = hasOperationalAccess(session.role);
+  const { snapshot } = useOverview(operational);
+  const loadOpen = useCallback(
+    (signal: AbortSignal) => operational ? Promise.resolve(null as HelpRequest[] | null) : ApiClient.helpRequests('open', signal),
+    [operational],
+  );
   const loadHistory = useCallback((signal: AbortSignal) => ApiClient.helpRequests('all', signal), []);
+  const openFeed = useResource(loadOpen, 5000);
   const history = useResource(loadHistory, 15000);
-  const action = useAction(history.refresh);
-  const queue = snapshot?.help_queue ?? [];
+  const action = useAction(() => { openFeed.refresh(); history.refresh(); });
+  const queue = operational ? (snapshot?.help_queue ?? []) : (openFeed.data ?? []);
   const waitingNow = queue.filter(item => item.status === 'OPEN');
   const resolved = (history.data ?? []).filter(item => item.status === 'RESOLVED' && item.acknowledged_at);
   const average = resolved.length
@@ -286,7 +313,7 @@ export function HelpQueuePage() {
         <StatCard icon={ClipboardCheck} tone="violet" label="Resolved (recent)" value={resolved.length} />
       </Stats>
       <Panel title="Live queue">
-        <Notice error={action.error} />
+        <Notice error={(!operational ? openFeed.error : '') || action.error} waiting={!operational && !openFeed.data} />
         {queue.length
           ? <div className="sg-help-list">{queue.map(item => (
               <HelpCard key={item.request_id} item={item} busy={action.busy}
@@ -330,6 +357,12 @@ function parseRoster(text: string): RosterEntry[] {
 const attendanceTone = { PRESENT: 'green', LATE: 'amber', ABSENT: 'red', UNEXPECTED: 'violet', NOT_STARTED: 'slate' } as const;
 
 export function AttendancePage() {
+  const session = useSession();
+  const canEditRoster =
+    session.role === 'SUPER_ADMIN'
+    || session.role === 'LAB_ADMIN'
+    || session.role === 'FACULTY'
+    || session.role === 'SUBJECT_TEACHER';
   const { labs, lab, setLab } = useLabChoice();
   const [scheduleChoice, setScheduleChoice] = useState('');
   const [date, setDate] = useState(today());
@@ -404,7 +437,7 @@ export function AttendancePage() {
             />}
           </Panel>
           <Panel title="Class list" subtitle="One student per line: Windows user name, then the display name."
-            actions={editing === null && <button type="button" className="sg-btn sm" onClick={() => setEditing(rosterText(roster.data ?? []))}>Edit list</button>}>
+            actions={canEditRoster && editing === null ? <button type="button" className="sg-btn sm" onClick={() => setEditing(rosterText(roster.data ?? []))}>Edit list</button> : undefined}>
             <Notice error={roster.error} waiting={!roster.data} />
             {editing !== null ? (
               <form className="sg-form" onSubmit={saveRoster}>
