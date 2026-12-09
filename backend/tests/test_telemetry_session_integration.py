@@ -1409,7 +1409,7 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
 
         command.upgrade(alembic_cfg, "head")
         with disp_engine.begin() as conn:
-            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "ecfc11a7d044"
+            assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "b9e5c2d1f4a0"
             insp_head = inspect(conn)
             assert "workstation_enrollments" in insp_head.get_table_names()
             assert {
@@ -1417,6 +1417,8 @@ def test_disposable_postgresql_migration_upgrade_downgrade_and_runtime_schema():
                 "security_events",
                 "lab_schedule_contexts",
                 "activity_attributions",
+                "copilot_conversations",
+                "copilot_messages",
             }.issubset(insp_head.get_table_names())
             head_device_cols = {col["name"] for col in insp_head.get_columns("devices")}
             assert {"hostname", "details", "decommissioned_at"}.issubset(head_device_cols)
@@ -1673,6 +1675,7 @@ def test_process_restart_persists_is_fresh_false_and_excludes_from_live_queries(
     sub_env["SMARTLAB_SHUTDOWN_ENABLED"] = "false"
     sub_env["SMARTLAB_SHUTDOWN_EXECUTION_ENABLED"] = "false"
     sub_env["PYTHONPATH"] = str(project_root)
+    sub_env["SMARTLAB_RESTART_TOKEN_FILE"] = str(tmp_path / "restart.token")
 
     prev_url = os.environ.get("SMARTLAB_DATABASE_URL")
     os.environ["SMARTLAB_DATABASE_URL"] = db_url
@@ -1739,6 +1742,8 @@ with TestClient(app) as client:
     )
     assert restart_registration.status_code == 200
     restart_token = restart_registration.json()["device_token"]
+    with open(os.environ["SMARTLAB_RESTART_TOKEN_FILE"], "w", encoding="utf-8") as fh:
+        fh.write(restart_token)
 
     offline_registration = client.post(
         "/api/v1/devices/register",
@@ -1912,7 +1917,13 @@ with SessionLocal() as db:
 
 with TestClient(app) as client:
     ev_id = str(uuid4())
-    assert client.post("/api/v1/admin/access-attempt", json={"event_id": ev_id, "device_id": "PC-RESTART"}).status_code == 200
+    with open(__import__("os").environ["SMARTLAB_RESTART_TOKEN_FILE"], "r", encoding="utf-8") as fh:
+        restart_token = fh.read().strip()
+    assert client.post(
+        "/api/v1/admin/access-attempt",
+        json={"event_id": ev_id, "device_id": "PC-RESTART"},
+        headers={"X-Device-Token": restart_token},
+    ).status_code == 200
     login = client.post(
         "/api/v1/auth/admin/login",
         json={"event_id": ev_id, "device_id": "PC-RESTART", "username": "restart-super", "password": "correct horse battery staple super"},

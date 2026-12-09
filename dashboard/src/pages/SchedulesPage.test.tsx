@@ -10,14 +10,25 @@
  * - FACULTY sees a read-only view with write actions hidden; LAB_ADMIN / SUPER_ADMIN can manage.
  * - Monitoring policies can be configured and revised per laboratory.
  */
+import { MemoryRouter } from 'react-router-dom';
 import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import SchedulesPage from './SchedulesPage';
 
+function renderPage() {
+  return render(
+    <MemoryRouter>
+      <SchedulesPage />
+    </MemoryRouter>,
+  );
+}
+
 const {
   getCurrentRole,
+  getAdminId,
   getLabs,
   getDevices,
   getSchedules,
+  getScheduleTeachers,
   getActivityReports,
   createSchedule,
   updateSchedule,
@@ -28,9 +39,11 @@ const {
   getAuditLogs,
 } = vi.hoisted(() => ({
   getCurrentRole: vi.fn(),
+  getAdminId: vi.fn(),
   getLabs: vi.fn(),
   getDevices: vi.fn(),
   getSchedules: vi.fn(),
+  getScheduleTeachers: vi.fn(),
   getActivityReports: vi.fn(),
   createSchedule: vi.fn(),
   updateSchedule: vi.fn(),
@@ -44,9 +57,11 @@ const {
 vi.mock('../services/api', () => ({
   ApiClient: {
     getCurrentRole,
+    getAdminId,
     getLabs,
     getDevices,
     getSchedules,
+    getScheduleTeachers,
     getActivityReports,
     createSchedule,
     updateSchedule,
@@ -117,9 +132,14 @@ const AUDIT_EVENT_1 = {
 describe('SchedulesPage', () => {
   beforeEach(() => {
     getCurrentRole.mockReset().mockReturnValue('SUPER_ADMIN');
+    getAdminId.mockReset().mockReturnValue('admin-1');
     getLabs.mockReset();
     getDevices.mockReset().mockResolvedValue([]);
     getSchedules.mockReset();
+    getScheduleTeachers.mockReset().mockResolvedValue([
+      { admin_id: 'teacher-1', username: 'Prof. One', role: 'SUBJECT_TEACHER', lab_ids: ['LAB-A'] },
+      { admin_id: 'teacher-7', username: 'Prof. Seven', role: 'SUBJECT_TEACHER', lab_ids: ['LAB-A'] },
+    ]);
     getActivityReports.mockReset().mockResolvedValue({ items: [], total: 0, limit: 500, offset: 0 });
     createSchedule.mockReset();
     updateSchedule.mockReset();
@@ -136,7 +156,7 @@ describe('SchedulesPage', () => {
     getPolicies.mockResolvedValue([POLICY_A]);
     getAuditLogs.mockResolvedValue([AUDIT_EVENT_1]);
 
-    render(<SchedulesPage />);
+    renderPage();
 
     expect(screen.getByText(/loading schedules from database/i)).toBeInTheDocument();
 
@@ -159,7 +179,7 @@ describe('SchedulesPage', () => {
     getLabs.mockResolvedValue([LAB_A]);
     getSchedules.mockResolvedValue([SCHEDULE_1]);
 
-    render(<SchedulesPage />);
+    renderPage();
 
     await waitFor(() => screen.getByText('Morning Session'));
 
@@ -172,7 +192,7 @@ describe('SchedulesPage', () => {
     getLabs.mockResolvedValue([LAB_A]);
     getSchedules.mockResolvedValue([]);
 
-    render(<SchedulesPage />);
+    renderPage();
 
     await waitFor(() => screen.getByText(/no schedules yet/i));
 
@@ -187,7 +207,7 @@ describe('SchedulesPage', () => {
     getLabs.mockResolvedValueOnce([LAB_A]);
     getSchedules.mockResolvedValueOnce([SCHEDULE_1]);
 
-    render(<SchedulesPage />);
+    renderPage();
 
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/unable to load schedules/i);
@@ -208,7 +228,7 @@ describe('SchedulesPage', () => {
       return [SCHEDULE_1];
     });
 
-    render(<SchedulesPage />);
+    renderPage();
 
     await waitFor(() => {
       expect(screen.getByText('Morning Session')).toBeInTheDocument();
@@ -228,7 +248,7 @@ describe('SchedulesPage', () => {
       end_time: '12:00:00',
     });
 
-    render(<SchedulesPage />);
+    renderPage();
     await waitFor(() => screen.getByText(/no schedules yet/i));
 
     fireEvent.click(screen.getByRole('button', { name: /create schedule/i }));
@@ -290,7 +310,7 @@ describe('SchedulesPage', () => {
     getSchedules.mockResolvedValue([SCHEDULE_1]);
     updateSchedule.mockResolvedValueOnce(edited).mockResolvedValueOnce(toggled);
 
-    render(<SchedulesPage />);
+    renderPage();
     await waitFor(() => screen.getByText('Morning Session'));
 
     fireEvent.click(screen.getByRole('button', { name: /actions for morning session/i }));
@@ -327,7 +347,7 @@ describe('SchedulesPage', () => {
       .mockRejectedValueOnce(new Error('Unable to delete schedule'))
       .mockResolvedValueOnce(undefined);
 
-    render(<SchedulesPage />);
+    renderPage();
     await waitFor(() => screen.getByText('Morning Session'));
 
     // Failure case
@@ -350,13 +370,13 @@ describe('SchedulesPage', () => {
     });
   });
 
-  it('enforces FACULTY read-only mode by hiding create, row actions, and policy write buttons', async () => {
+  it('enforces FACULTY read-only mode by hiding create, row actions, and policy write links', async () => {
     getCurrentRole.mockReturnValue('FACULTY');
     getLabs.mockResolvedValue([LAB_A]);
     getSchedules.mockResolvedValue([SCHEDULE_1]);
     getPolicies.mockResolvedValue([POLICY_A]);
 
-    render(<SchedulesPage />);
+    renderPage();
 
     await waitFor(() => {
       expect(screen.getByText('Morning Session')).toBeInTheDocument();
@@ -365,73 +385,22 @@ describe('SchedulesPage', () => {
     expect(screen.getByRole('status')).toHaveTextContent(/read-only view \(FACULTY\)/i);
     expect(screen.queryByRole('button', { name: /create schedule/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /actions for/i })).toBeNull();
-    expect(screen.queryByRole('button', { name: /revise policy/i })).toBeNull();
-    expect(screen.queryByRole('button', { name: /configure policy/i })).toBeNull();
+    expect(screen.queryByRole('link', { name: /manage policy/i })).toBeNull();
+    expect(screen.queryByRole('link', { name: /configure policy/i })).toBeNull();
   });
 
-  it('configures and revises laboratory monitoring policies via backend API', async () => {
-    const revisedPolicy = { ...POLICY_A, policy_id: 'pol-aaa-222', version: 2, idle_threshold_seconds: 2400 };
+  it('displays read-only monitoring policy status per laboratory and links admins to the canonical Policies page', async () => {
     getLabs.mockResolvedValue([LAB_A]);
     getSchedules.mockResolvedValue([SCHEDULE_1]);
-    getPolicies
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce([POLICY_A])
-      .mockResolvedValueOnce([POLICY_A, revisedPolicy]);
-    createPolicy.mockResolvedValue({ policy_id: 'pol-aaa-111', version: 1 });
-    updatePolicy.mockResolvedValue({ policy_id: 'pol-aaa-222', version: 2 });
+    getPolicies.mockResolvedValue([POLICY_A]);
 
-    render(<SchedulesPage />);
+    renderPage();
     await waitFor(() => screen.getByText('Morning Session'));
 
-    // Configure initial policy
-    fireEvent.click(screen.getByRole('button', { name: /configure policy \(alpha lab\)/i }));
-    const createDialog = screen.getByRole('dialog');
-    fireEvent.change(within(createDialog).getByLabelText(/protected workloads/i), {
-      target: { value: 'python.exe, matlab.exe' },
-    });
-    fireEvent.click(within(createDialog).getByLabelText(/configure allowed shutdown window/i));
-    fireEvent.click(within(createDialog).getByRole('button', { name: /save policy/i }));
-
-    await waitFor(() => {
-      expect(createPolicy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          lab_id: 'LAB-A',
-          policy_name: 'Alpha Lab Policy',
-          idle_threshold_seconds: 1800,
-          warning_duration_seconds: 120,
-          allowed_shutdown_start: '20:00:00',
-          allowed_shutdown_end: '06:00:00',
-          protected_workloads: ['python.exe', 'matlab.exe'],
-          presence_required: true,
-          enabled: true,
-        }),
-      );
-    });
-
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /revise policy \(alpha lab\)/i })).toBeInTheDocument();
-    });
-
-    // Revise existing policy
-    fireEvent.click(screen.getByRole('button', { name: /revise policy \(alpha lab\)/i }));
-    const reviseDialog = screen.getByRole('dialog');
-    fireEvent.change(within(reviseDialog).getByLabelText(/idle threshold \(seconds\)/i), {
-      target: { value: '2400' },
-    });
-    fireEvent.click(within(reviseDialog).getByRole('button', { name: /save revision/i }));
-
-    await waitFor(() => {
-      expect(updatePolicy).toHaveBeenCalledWith(
-        'pol-aaa-111',
-        expect.objectContaining({
-          lab_id: 'LAB-A',
-          idle_threshold_seconds: 2400,
-        }),
-      );
-    });
-    await waitFor(() => {
-      expect(screen.getByText('v2 active')).toBeInTheDocument();
-    });
+    expect(screen.getByText('v1 active')).toBeInTheDocument();
+    const manageLink = screen.getByRole('link', { name: /manage policy \(alpha lab\)/i });
+    expect(manageLink).toHaveAttribute('href', '/policies');
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('filters Today and Live Now schedule windows and shows optional backend practical metadata when present', async () => {
@@ -468,7 +437,7 @@ describe('SchedulesPage', () => {
       },
     ]);
 
-    render(<SchedulesPage />);
+    renderPage();
     expect(await screen.findByText('Live Practical Slot')).toBeInTheDocument();
     expect(screen.getByText(/CS-401 — DBMS · BATCH-B — Batch-B · Prof. Rao/)).toBeInTheDocument();
     expect(screen.getByText(/2 assigned workstations/)).toBeInTheDocument();
@@ -511,7 +480,7 @@ describe('SchedulesPage', () => {
       workstation_ids: ['dev-01'],
     });
 
-    render(<SchedulesPage />);
+    renderPage();
     await waitFor(() => expect(screen.getByText('No schedules yet')).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole('button', { name: /create schedule/i }));
@@ -541,45 +510,59 @@ describe('SchedulesPage', () => {
     });
   });
 
-  it('allows SUBJECT_TEACHER read-only schedule view via activity-discovered labs without calling /labs', async () => {
+  it('allows SUBJECT_TEACHER to view and manage own schedules in assigned labs without calling admin-only policies or audit logs', async () => {
     getCurrentRole.mockReturnValue('SUBJECT_TEACHER');
-    getActivityReports.mockResolvedValue({
-      items: [
-        {
-          event_id: 'ev-st-1',
-          source_type: 'APPLICATION_SESSION',
-          device_id: 'dev-01',
-          lab_id: 'LAB-A',
-          event_type: 'APPLICATION_SESSION',
-          severity: null,
-          subject_username: null,
-          occurred_at: '2026-12-07T10:00:00Z',
-          received_at: '2026-12-07T10:00:05Z',
-          attribution_status: 'SCHEDULED',
-          schedule_id: SCHEDULE_1.schedule_id,
-          schedule_name: 'Morning Session',
-          subject_name: 'Operating Systems',
-          subject_ref: 'CS-301',
-          batch_name: 'CSE-A',
-          batch_ref: 'BATCH-A',
-          teacher_admin_id: 'teacher-1',
-          alert_id: null,
-          alert_title: null,
-          alert_severity: null,
-          details: {},
-        },
-      ],
-      total: 1,
-      limit: 500,
-      offset: 0,
+    getAdminId.mockReturnValue('teacher-1');
+    getLabs.mockResolvedValue([LAB_A]);
+    getDevices.mockResolvedValue([
+      {
+        device_id: 'dev-01',
+        pc_number: 'PC-01',
+        device_name: 'LabPC-01',
+        lab_id: 'LAB-A',
+        lab_name: 'Alpha Lab',
+        last_seen_at: '2026-12-07T10:00:00Z',
+        state: 'ACTIVE',
+        telemetry: null,
+        activity: null,
+      },
+    ]);
+    getScheduleTeachers.mockResolvedValue([
+      { admin_id: 'teacher-1', username: 'Prof. One', role: 'SUBJECT_TEACHER', lab_ids: ['LAB-A'] },
+    ]);
+    const ownSchedule = { ...SCHEDULE_1, teacher_admin_id: 'teacher-1', teacher_name: 'Prof. One' };
+    getSchedules.mockResolvedValue([ownSchedule]);
+    createSchedule.mockResolvedValue({
+      ...SCHEDULE_CREATED,
+      teacher_admin_id: 'teacher-1',
+      teacher_name: 'Prof. One',
     });
-    getSchedules.mockResolvedValue([SCHEDULE_1]);
 
-    render(<SchedulesPage />);
+    renderPage();
 
     expect(await screen.findByText('Morning Session')).toBeInTheDocument();
-    expect(getLabs).not.toHaveBeenCalled();
+    expect(getLabs).toHaveBeenCalled();
     expect(getSchedules).toHaveBeenCalledWith('LAB-A');
-    expect(screen.queryByRole('button', { name: /create schedule/i })).not.toBeInTheDocument();
+    expect(getPolicies).not.toHaveBeenCalled();
+    expect(getAuditLogs).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: /create schedule/i }));
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(getScheduleTeachers).toHaveBeenCalledWith('LAB-A'));
+
+    fireEvent.change(within(dialog).getByLabelText('Schedule Name'), { target: { value: 'New API Schedule' } });
+    fireEvent.change(within(dialog).getByLabelText('Start Time'), { target: { value: '14:00' } });
+    fireEvent.change(within(dialog).getByLabelText('End Time'), { target: { value: '16:00' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: /^create schedule$/i }));
+
+    await waitFor(() => {
+      expect(createSchedule).toHaveBeenCalledWith(
+        'LAB-A',
+        expect.objectContaining({
+          schedule_name: 'New API Schedule',
+          teacher_admin_id: 'teacher-1',
+        }),
+      );
+    });
   });
 });

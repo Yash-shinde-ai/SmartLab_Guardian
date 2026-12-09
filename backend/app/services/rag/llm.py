@@ -1,11 +1,58 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Protocol
 
 
 class LLMProvider(Protocol):
     def generate(self, *, system_prompt: str, user_prompt: str, context: str) -> str: ...
+
+
+def _summarize_retrieved_context(context: str, user_prompt: str, *, response_prefix: str) -> str:
+    """Format retrieved chunks as clean, scannable Markdown without abrupt mid-word slicing."""
+    blocks = [block.strip() for block in re.split(r"\n(?=\[[^\]]+\])", context.strip()) if block.strip()]
+    if not blocks:
+        return "Knowledge evidence was insufficient to answer this question. There is not enough information in the available documentation to answer that question."
+
+    query_terms = set(re.findall(r"[a-z0-9]{3,}", user_prompt.lower()))
+    sections: list[str] = [f"### {response_prefix.rstrip(':')}", ""]
+
+    seen_lines: set[str] = set()
+    for block in blocks[:3]:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        header_match = re.match(r"^\[([^\]]+)\]$", lines[0])
+        header = header_match.group(1) if header_match else "Project Documentation"
+        body_lines = lines[1:] if header_match else lines
+
+        # Drop raw markdown headings inside snippet body and prioritize lines matching the question.
+        cleaned_lines: list[tuple[int, str]] = []
+        for raw in body_lines:
+            if raw.startswith("#"):
+                continue
+            stripped = re.sub(r"^[-*•]\s+", "", raw).strip()
+            if not stripped or stripped in seen_lines:
+                continue
+            seen_lines.add(stripped)
+            words = set(re.findall(r"[a-z0-9]{3,}", stripped.lower()))
+            overlap = len(words & query_terms)
+            cleaned_lines.append((overlap, stripped))
+
+        cleaned_lines.sort(key=lambda pair: pair[0], reverse=True)
+        selected = [text for _, text in cleaned_lines[:4]]
+        if not selected:
+            continue
+
+        sections.append(f"**{header}**")
+        for point in selected:
+            sections.append(f"- {point}")
+        sections.append("")
+
+    if len(sections) <= 2:
+        return f"{response_prefix}\n\n{context.strip()}"
+    return "\n".join(sections).strip()
 
 
 class MockLLMProvider:
@@ -16,8 +63,7 @@ class MockLLMProvider:
     def generate(self, *, system_prompt: str, user_prompt: str, context: str) -> str:
         if not context.strip():
             return "Knowledge evidence was insufficient to answer this question. There is not enough information in the available documentation to answer that question."
-        lines = [self.response_prefix, "", context[:1200]]
-        return "\n".join(lines)
+        return _summarize_retrieved_context(context, user_prompt, response_prefix=self.response_prefix)
 
     def status(self) -> dict[str, object]:
         return {"name": "local", "available": True}
@@ -82,8 +128,9 @@ class GeminiLLMProvider:
 
         evidence = context.strip()
         instructions = (
-            "You are an evidence-only SmartLab Guardian maintenance assistant. "
-            "Use only the retrieved project documentation. "
+            "You are an evidence-only SmartLab Guardian assistant. "
+            "Use only the retrieved project documentation and verified evidence. "
+            "Format your response cleanly using Markdown headings and bullet points where helpful. "
             "Do not invent facts or claim real-time workstation state unless it is explicitly present in the retrieved evidence. "
             "If the evidence is insufficient, say so explicitly and do not speculate. "
             "Do not perform actions, modify policies, issue shutdown commands, or claim control over workstation or admin functions."

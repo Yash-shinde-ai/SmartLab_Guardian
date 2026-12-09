@@ -16,6 +16,7 @@ from ..models.models import (
     Lab,
     PCTelemetry,
     ShutdownEvent,
+    WorkstationHourlyUsage,
     WorkstationStateHistory,
 )
 from ..schemas.analytics import (
@@ -108,6 +109,7 @@ def _has_evidence(
     telemetry_times: list[datetime],
     active_intervals: list[tuple[datetime, datetime]],
     background_intervals: list[tuple[datetime, datetime]],
+    hourly_intervals: list[tuple[datetime, datetime]] | None = None,
 ) -> bool:
     if window_end <= window_start:
         return False
@@ -115,7 +117,7 @@ def _has_evidence(
         return True
     return any(
         max(start, window_start) < min(end, window_end)
-        for start, end in active_intervals + background_intervals
+        for start, end in active_intervals + background_intervals + (hourly_intervals or [])
     )
 
 
@@ -289,12 +291,17 @@ class EnergyAnalyticsService:
             raise HTTPException(status_code=403, detail="Insufficient role")
 
         accessible_lab_ids = list(accessible_lab_map.keys())
+        accessible_lab_name_map = {lab.name: lab.lab_id for lab in accessible_lab_map.values()}
+        accessible_lab_keys = list(dict.fromkeys([*accessible_lab_ids, *accessible_lab_name_map.keys()]))
 
         # 4. Fetch Devices
-        device_query = db.query(Device)
-        if accessible_lab_ids:
+        device_query = db.query(Device).filter(
+            Device.device_id != "WEB_DASHBOARD",
+            Device.decommissioned_at.is_(None),
+        )
+        if accessible_lab_keys:
             device_query = device_query.filter(
-                (Device.lab_id.in_(accessible_lab_ids)) | (Device.lab_name.in_(accessible_lab_ids))
+                (Device.lab_id.in_(accessible_lab_ids)) | (Device.lab_name.in_(accessible_lab_keys))
             )
         else:
             device_query = device_query.filter(False)
@@ -302,13 +309,17 @@ class EnergyAnalyticsService:
         all_devices = device_query.order_by(Device.lab_id, Device.pc_number).all()
         if device_id:
             target_device = db.get(Device, device_id)
-            if target_device is None:
+            if (
+                target_device is None
+                or target_device.device_id == "WEB_DASHBOARD"
+                or target_device.decommissioned_at is not None
+            ):
                 if session.role == "SUPER_ADMIN":
                     raise HTTPException(status_code=404, detail="Device not found")
                 raise HTTPException(status_code=403, detail="Laboratory access denied")
             target_lab_id = target_device.lab_id
             if target_lab_id is None:
-                resolved_lab = db.query(Lab).filter_by(name=target_device.lab_name).first()
+                resolved_lab = db.get(Lab, target_device.lab_name) or db.query(Lab).filter_by(name=target_device.lab_name).first()
                 target_lab_id = resolved_lab.lab_id if resolved_lab is not None else target_device.lab_name
             if session.role != "SUPER_ADMIN":
                 require_lab_access(
@@ -365,8 +376,48 @@ class EnergyAnalyticsService:
             else []
         )
         telemetry_by_dev: dict[str, list[datetime]] = {}
+        raw_telemetry_hours: set[tuple[str, datetime]] = set()
         for dev_id, ts in telemetry_rows:
-            telemetry_by_dev.setdefault(dev_id, []).append(_to_utc(ts))
+            ts_utc = _to_utc(ts)
+            telemetry_by_dev.setdefault(dev_id, []).append(ts_utc)
+            raw_telemetry_hours.add((dev_id, ts_utc.replace(minute=0, second=0, microsecond=0)))
+
+        hourly_query = (
+            db.query(WorkstationHourlyUsage)
+            .filter(
+                WorkstationHourlyUsage.device_id.in_(device_ids),
+                WorkstationHourlyUsage.hour_start <= resolved_end,
+            )
+        ) if device_ids else None
+        if hourly_query is not None and query_start is not None:
+            hourly_query = hourly_query.filter(
+                WorkstationHourlyUsage.hour_start >= query_start.replace(minute=0, second=0, microsecond=0)
+            )
+        hourly_rows = (
+            hourly_query.order_by(WorkstationHourlyUsage.hour_start).all()
+            if hourly_query is not None
+            else []
+        )
+        hourly_evidence_by_dev: dict[str, list[tuple[datetime, datetime]]] = {}
+        hourly_time_markers_by_dev: dict[str, list[datetime]] = {}
+        non_overlapping_hourly_rows: list[tuple[WorkstationHourlyUsage, datetime, datetime]] = []
+        for h_row in hourly_rows:
+            h_start = _to_utc(h_row.hour_start).replace(minute=0, second=0, microsecond=0)
+            if (h_row.device_id, h_start) in raw_telemetry_hours:
+                continue
+            if (h_row.telemetry_samples or 0) <= 0 and (h_row.activity_samples or 0) <= 0:
+                continue
+            h_end = min(h_start + timedelta(hours=1), resolved_end)
+            if h_end <= h_start:
+                h_end = h_start + timedelta(seconds=1)
+            hourly_evidence_by_dev.setdefault(h_row.device_id, []).append((h_start, h_end))
+            hourly_time_markers_by_dev.setdefault(h_row.device_id, []).append(h_start)
+            if (h_row.telemetry_samples or 0) > 0:
+                telemetry_by_dev.setdefault(h_row.device_id, []).append(h_start)
+            non_overlapping_hourly_rows.append((h_row, h_start, h_end))
+
+        for ts_list in telemetry_by_dev.values():
+            ts_list.sort()
 
         session_query = (
             db.query(DeviceSession.device_id, DeviceSession.started_at)
@@ -449,6 +500,19 @@ class EnergyAnalyticsService:
             start = _to_utc(started_at)
             end = _to_utc(ended_at) if ended_at is not None else resolved_end
             active_by_dev.setdefault(dev_id, []).append((start, end))
+
+        for h_row, h_start, h_end in non_overlapping_hourly_rows:
+            if (h_row.activity_samples or 0) <= 0 or (h_row.active_samples or 0) <= 0:
+                continue
+            existing_intervals = (
+                active_by_dev.get(h_row.device_id, []) + application_by_dev.get(h_row.device_id, [])
+            )
+            if _clip_intervals(existing_intervals, h_start, h_end):
+                continue
+            active_ratio = min(1.0, max(0.0, float(h_row.active_samples) / float(h_row.activity_samples)))
+            active_span = (h_end - h_start) * active_ratio
+            if active_span.total_seconds() > 0:
+                active_by_dev.setdefault(h_row.device_id, []).append((h_start, h_start + active_span))
 
         # 6. Calculate Saved Duration Per Device Using Interval Merging & Period Clipping
         device_analytics_list: list[DeviceEnergyAnalytics] = []
@@ -538,6 +602,7 @@ class EnergyAnalyticsService:
             evidence_times = (
                 dev_telemetry_times
                 + dev_session_times
+                + hourly_time_markers_by_dev.get(device.device_id, [])
                 + [start for start, _ in application_by_dev.get(device.device_id, [])]
                 + [end for _, end in application_by_dev.get(device.device_id, [])]
             )
@@ -562,6 +627,7 @@ class EnergyAnalyticsService:
                     dev_telemetry_times,
                     active_intervals,
                     background_intervals,
+                    hourly_intervals=hourly_evidence_by_dev.get(device.device_id, []),
                 ),
             )
             active_kwh = (active_wattage * active_seconds) / 3_600_000.0
@@ -593,10 +659,10 @@ class EnergyAnalyticsService:
             total_simulated_events_all += dev_simulated_count
             total_incomplete_events_all += dev_incomplete_count
 
-            dev_lab_id = device.lab_id or device.lab_name
+            dev_lab_id = device.lab_id or accessible_lab_name_map.get(device.lab_name, device.lab_name)
             dev_lab_name = (
-                accessible_lab_map[device.lab_id].name
-                if device.lab_id in accessible_lab_map
+                accessible_lab_map[dev_lab_id].name
+                if dev_lab_id in accessible_lab_map
                 else device.lab_name
             )
 
@@ -828,6 +894,7 @@ class EnergyAnalyticsService:
                         telemetry_by_dev.get(device.device_id, []),
                         active_by_dev.get(device.device_id, []),
                         application_by_dev.get(device.device_id, []),
+                        hourly_intervals=hourly_evidence_by_dev.get(device.device_id, []),
                     ),
                 )
                 bucket_active += a

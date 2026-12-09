@@ -28,6 +28,7 @@ from ..schemas.decision import (
     PolicyStatusUpdate,
     ScheduleCreate,
     ScheduleResponse,
+    ScheduleTeacherResponse,
     _as_utc,
 )
 from ..services.device_sessions import resolve_device_session_id
@@ -105,9 +106,17 @@ def _is_policy_archived(policy: MonitoringPolicy, now_utc: datetime) -> bool:
     return _as_utc(policy.effective_until) <= now_utc
 
 
-def _validate_schedule_context(db: Session, lab_id: str, payload: ScheduleCreate) -> None:
-    if payload.teacher_admin_id is not None:
-        teacher = db.get(AdminAccount, payload.teacher_admin_id)
+def _validate_schedule_context(
+    db: Session,
+    lab_id: str,
+    payload: ScheduleCreate,
+    *,
+    resolved_teacher_id: str | None = None,
+) -> AdminAccount | None:
+    teacher: AdminAccount | None = None
+    teacher_id = resolved_teacher_id if resolved_teacher_id is not None else payload.teacher_admin_id
+    if teacher_id is not None:
+        teacher = db.get(AdminAccount, teacher_id)
         if teacher is None or teacher.role != "SUBJECT_TEACHER" or not teacher.enabled:
             raise HTTPException(status_code=422, detail="teacher_admin_id must identify an enabled Subject Teacher")
         assignment = (
@@ -129,9 +138,27 @@ def _validate_schedule_context(db: Session, lab_id: str, payload: ScheduleCreate
                 status_code=422,
                 detail="Every scheduled workstation must be active and belong to the schedule laboratory",
             )
+    return teacher
 
 
-def _schedule_response(schedule: LabSchedule, context: LabScheduleContext | None) -> ScheduleResponse:
+def _teacher_names_for_contexts(db: Session, contexts: list[LabScheduleContext]) -> dict[str, str]:
+    teacher_ids = sorted({ctx.teacher_admin_id for ctx in contexts if ctx.teacher_admin_id})
+    if not teacher_ids:
+        return {}
+    rows = (
+        db.query(AdminAccount.admin_id, AdminAccount.username)
+        .filter(AdminAccount.admin_id.in_(teacher_ids))
+        .all()
+    )
+    return {admin_id: username for admin_id, username in rows}
+
+
+def _schedule_response(
+    schedule: LabSchedule,
+    context: LabScheduleContext | None,
+    *,
+    teacher_name: str | None = None,
+) -> ScheduleResponse:
     return ScheduleResponse(
         schedule_id=schedule.schedule_id,
         lab_id=schedule.lab_id,
@@ -149,11 +176,105 @@ def _schedule_response(schedule: LabSchedule, context: LabScheduleContext | None
         teacher_admin_id=context.teacher_admin_id if context else None,
         workstation_ids=context.workstation_ids if context else [],
         created_by=context.created_by if context else None,
+        teacher_name=teacher_name,
     )
 
 
+@router.get("/schedules/teachers", response_model=list[ScheduleTeacherResponse])
+def list_schedule_teachers(
+    lab_id: str | None = Query(default=None, max_length=100),
+    db: Session = Depends(get_db),
+    session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "SUBJECT_TEACHER", "LAB_ASSISTANT", "FACULTY")),
+) -> list[ScheduleTeacherResponse]:
+    """List enabled Subject Teachers assigned to the caller's authorized laboratory scope."""
+    if lab_id is not None:
+        lab = db.get(Lab, lab_id)
+        if lab is None or not lab.active:
+            raise HTTPException(status_code=404, detail="Laboratory not found")
+        _authorize_resource(db, session, lab_id, "SCHEDULE", lab_id)
+        allowed_lab_ids = {lab_id}
+    elif session.role == "SUPER_ADMIN":
+        allowed_lab_ids = {
+            row[0] for row in db.query(Lab.lab_id).filter(Lab.active.is_(True)).all()
+        }
+    else:
+        allowed_lab_ids = {
+            row[0]
+            for row in db.query(AdminLabAssignment.lab_id)
+            .filter_by(admin_id=session.admin_id, active=True)
+            .all()
+        }
+
+    if not allowed_lab_ids:
+        return []
+
+    if session.role == "SUBJECT_TEACHER":
+        caller = db.get(AdminAccount, session.admin_id)
+        if caller is None or not caller.enabled or caller.role != "SUBJECT_TEACHER":
+            return []
+        caller_labs = sorted(
+            lab
+            for (lab,) in db.query(AdminLabAssignment.lab_id)
+            .filter(
+                AdminLabAssignment.admin_id == caller.admin_id,
+                AdminLabAssignment.active.is_(True),
+                AdminLabAssignment.lab_id.in_(allowed_lab_ids),
+            )
+            .all()
+        )
+        if not caller_labs:
+            return []
+        return [
+            ScheduleTeacherResponse(
+                admin_id=caller.admin_id,
+                username=caller.username,
+                role=caller.role,
+                lab_ids=caller_labs,
+            )
+        ]
+
+    assignments = (
+        db.query(AdminLabAssignment.admin_id, AdminLabAssignment.lab_id)
+        .filter(
+            AdminLabAssignment.active.is_(True),
+            AdminLabAssignment.lab_id.in_(allowed_lab_ids),
+        )
+        .all()
+    )
+    labs_by_teacher: dict[str, set[str]] = {}
+    for admin_id, assigned_lab_id in assignments:
+        labs_by_teacher.setdefault(admin_id, set()).add(assigned_lab_id)
+    if not labs_by_teacher:
+        return []
+
+    teachers = (
+        db.query(AdminAccount)
+        .filter(
+            AdminAccount.admin_id.in_(labs_by_teacher.keys()),
+            AdminAccount.role == "SUBJECT_TEACHER",
+            AdminAccount.enabled.is_(True),
+        )
+        .order_by(AdminAccount.username.asc(), AdminAccount.admin_id.asc())
+        .all()
+    )
+    return [
+        ScheduleTeacherResponse(
+            admin_id=teacher.admin_id,
+            username=teacher.username,
+            role=teacher.role,
+            lab_ids=sorted(labs_by_teacher.get(teacher.admin_id, set())),
+        )
+        for teacher in teachers
+    ]
+
+
 @router.post("/labs/{lab_id}/schedules", response_model=ScheduleResponse)
-def create_schedule(lab_id: str, payload: ScheduleCreate, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN"))):
+def create_schedule(
+    lab_id: str,
+    payload: ScheduleCreate,
+    db: Session = Depends(get_db),
+    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "SUBJECT_TEACHER")),
+):
     if payload.lab_id != lab_id:
         raise HTTPException(status_code=400, detail="Lab path and payload do not match")
     lab = db.get(Lab, lab_id)
@@ -162,7 +283,15 @@ def create_schedule(lab_id: str, payload: ScheduleCreate, db: Session = Depends(
     _authorize_resource(db, _session, lab_id, "SCHEDULE", lab_id)
     if not lab.active:
         raise HTTPException(status_code=400, detail="Laboratory is inactive")
-    _validate_schedule_context(db, lab_id, payload)
+    effective_teacher_id = payload.teacher_admin_id
+    if _session.role == "SUBJECT_TEACHER":
+        if payload.teacher_admin_id is not None and payload.teacher_admin_id != _session.admin_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Subject Teachers can only create schedules assigned to themselves",
+            )
+        effective_teacher_id = _session.admin_id
+    teacher = _validate_schedule_context(db, lab_id, payload, resolved_teacher_id=effective_teacher_id)
     schedule_values = payload.model_dump(
         exclude={
             "subject_name",
@@ -183,7 +312,7 @@ def create_schedule(lab_id: str, payload: ScheduleCreate, db: Session = Depends(
         subject_ref=payload.subject_ref,
         batch_name=payload.batch_name,
         batch_ref=payload.batch_ref,
-        teacher_admin_id=payload.teacher_admin_id,
+        teacher_admin_id=effective_teacher_id,
         workstation_ids=payload.workstation_ids,
         created_by=_session.admin_id,
     )
@@ -192,7 +321,7 @@ def create_schedule(lab_id: str, payload: ScheduleCreate, db: Session = Depends(
     commit_with_rollback(db)
     db.refresh(schedule)
     db.refresh(context)
-    return _schedule_response(schedule, context)
+    return _schedule_response(schedule, context, teacher_name=teacher.username if teacher else None)
 
 
 @router.get("/labs/{lab_id}/schedules", response_model=list[ScheduleResponse])
@@ -224,11 +353,25 @@ def list_schedules(
         .filter(LabScheduleContext.schedule_id.in_([row.schedule_id for row in schedules]))
         .all()
     } if schedules else {}
-    return [_schedule_response(row, contexts.get(row.schedule_id)) for row in schedules]
+    teacher_names = _teacher_names_for_contexts(db, list(contexts.values()))
+    return [
+        _schedule_response(
+            row,
+            ctx,
+            teacher_name=teacher_names.get(ctx.teacher_admin_id) if ctx and ctx.teacher_admin_id else None,
+        )
+        for row in schedules
+        for ctx in (contexts.get(row.schedule_id),)
+    ]
 
 
 @router.put("/schedules/{schedule_id}", response_model=ScheduleResponse)
-def update_schedule(schedule_id: str, payload: ScheduleCreate, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN"))):
+def update_schedule(
+    schedule_id: str,
+    payload: ScheduleCreate,
+    db: Session = Depends(get_db),
+    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "SUBJECT_TEACHER")),
+):
     schedule = db.get(LabSchedule, schedule_id)
     if schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found")
@@ -238,7 +381,20 @@ def update_schedule(schedule_id: str, payload: ScheduleCreate, db: Session = Dep
     lab = db.get(Lab, schedule.lab_id)
     if lab is not None and not lab.active:
         raise HTTPException(status_code=400, detail="Laboratory is inactive")
-    _validate_schedule_context(db, schedule.lab_id, payload)
+    context = db.get(LabScheduleContext, schedule_id)
+    if _session.role == "SUBJECT_TEACHER":
+        if context is None or context.teacher_admin_id != _session.admin_id:
+            raise HTTPException(status_code=403, detail="Subject Teachers can only edit their own schedules")
+        if payload.teacher_admin_id is not None and payload.teacher_admin_id != _session.admin_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Subject Teachers cannot reassign schedules to another teacher",
+            )
+        effective_teacher_id: str | None = _session.admin_id
+    else:
+        effective_teacher_id = payload.teacher_admin_id
+
+    teacher = _validate_schedule_context(db, schedule.lab_id, payload, resolved_teacher_id=effective_teacher_id)
     values = payload.model_dump()
     context_values = {
         key: values.pop(key)
@@ -251,11 +407,11 @@ def update_schedule(schedule_id: str, payload: ScheduleCreate, db: Session = Dep
             "workstation_ids",
         )
     }
+    context_values["teacher_admin_id"] = effective_teacher_id
     for key, value in values.items():
         setattr(schedule, key, value)
-    context = db.get(LabScheduleContext, schedule_id)
     if context is None:
-        context = LabScheduleContext(schedule_id=schedule_id, **context_values)
+        context = LabScheduleContext(schedule_id=schedule_id, created_by=_session.admin_id, **context_values)
         db.add(context)
     else:
         for key, value in context_values.items():
@@ -264,16 +420,24 @@ def update_schedule(schedule_id: str, payload: ScheduleCreate, db: Session = Dep
     commit_with_rollback(db)
     db.refresh(schedule)
     db.refresh(context)
-    return _schedule_response(schedule, context)
+    return _schedule_response(schedule, context, teacher_name=teacher.username if teacher else None)
 
 
 @router.delete("/schedules/{schedule_id}")
-def delete_schedule(schedule_id: str, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN"))):
+def delete_schedule(
+    schedule_id: str,
+    db: Session = Depends(get_db),
+    _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "SUBJECT_TEACHER")),
+):
     schedule = db.get(LabSchedule, schedule_id)
     if schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found")
     _authorize_resource(db, _session, schedule.lab_id, "SCHEDULE", schedule_id)
-    # SQLite does not enforce ON DELETE CASCADE, so remove the class roster explicitly.
+    if _session.role == "SUBJECT_TEACHER":
+        context = db.get(LabScheduleContext, schedule_id)
+        if context is None or context.teacher_admin_id != _session.admin_id:
+            raise HTTPException(status_code=403, detail="Subject Teachers can only delete their own schedules")
+    # SQLite does not enforce ON DELETE CASCADE, so remove dependent roster explicitly; context cascades via ORM.
     db.query(RosterEntry).filter(RosterEntry.schedule_id == schedule_id).delete(synchronize_session=False)
     lab_id = schedule.lab_id
     db.delete(schedule)
@@ -294,6 +458,8 @@ def create_policy(payload: PolicyCreate, db: Session = Depends(get_db), session=
     _authorize_resource(db, session, lab_id, "POLICY", payload.policy_name)
     if not lab.active:
         raise HTTPException(status_code=400, detail="Laboratory is inactive")
+    if payload.effective_until is not None and _as_utc(payload.effective_until) <= payload.effective_from:
+        raise HTTPException(status_code=400, detail="effective_until must be later than effective_from")
     latest = _latest_policy_version(db, lab_id, payload.policy_name)
     if latest is not None and (latest.effective_until is None or _as_utc(latest.effective_until) > payload.effective_from):
         latest.effective_until = payload.effective_from
@@ -304,8 +470,13 @@ def create_policy(payload: PolicyCreate, db: Session = Depends(get_db), session=
         protected_workloads=",".join(sorted(set(payload.protected_workloads))),
         restricted_applications=",".join(payload.restricted_applications),
         restricted_domains=",".join(payload.restricted_domains),
+        privacy_excluded_domains=",".join(payload.privacy_excluded_domains),
         lab_id=lab_id,
-        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "restricted_applications", "restricted_domains", "lab_id"}},
+        **{
+            key: value
+            for key, value in payload.model_dump().items()
+            if key not in {"protected_workloads", "restricted_applications", "restricted_domains", "privacy_excluded_domains", "lab_id"}
+        },
     )
     db.add(policy)
     _record_audit_event(db, session.admin_id, "POLICY", policy.policy_id, lab_id)
@@ -333,6 +504,10 @@ def revise_policy(policy_id: str, payload: PolicyCreate, db: Session = Depends(g
         raise HTTPException(status_code=400, detail="Laboratory is inactive")
     if payload.policy_name != previous.policy_name:
         raise HTTPException(status_code=400, detail="Policy name cannot be changed when creating a revision")
+    if payload.effective_from < _as_utc(previous.effective_from):
+        raise HTTPException(status_code=400, detail="Revised policy effective_from cannot precede the current version's effective_from")
+    if payload.effective_until is not None and _as_utc(payload.effective_until) <= payload.effective_from:
+        raise HTTPException(status_code=400, detail="effective_until must be later than effective_from")
     previous.effective_until = payload.effective_from
     policy = MonitoringPolicy(
         policy_id=str(uuid4()),
@@ -341,8 +516,13 @@ def revise_policy(policy_id: str, payload: PolicyCreate, db: Session = Depends(g
         protected_workloads=",".join(sorted(set(payload.protected_workloads))),
         restricted_applications=",".join(payload.restricted_applications),
         restricted_domains=",".join(payload.restricted_domains),
+        privacy_excluded_domains=",".join(payload.privacy_excluded_domains),
         lab_id=previous.lab_id,
-        **{key: value for key, value in payload.model_dump().items() if key not in {"protected_workloads", "restricted_applications", "restricted_domains", "lab_id"}},
+        **{
+            key: value
+            for key, value in payload.model_dump().items()
+            if key not in {"protected_workloads", "restricted_applications", "restricted_domains", "privacy_excluded_domains", "lab_id"}
+        },
     )
     db.add(policy)
     _record_audit_event(db, session.admin_id, "POLICY", policy.policy_id, previous.lab_id)
@@ -398,6 +578,10 @@ def update_policy_status(
         restricted_applications=target.restricted_applications,
         restricted_domains=target.restricted_domains,
         enforce_restrictions=target.enforce_restrictions,
+        capture_full_url=getattr(target, "capture_full_url", True),
+        privacy_excluded_domains=getattr(target, "privacy_excluded_domains", ""),
+        web_retention_days=getattr(target, "web_retention_days", 30),
+        file_retention_days=getattr(target, "file_retention_days", 30),
         presence_required=target.presence_required,
         enabled=payload.enabled,
         created_by=session.admin_id,
@@ -808,7 +992,17 @@ def current_state(device_id: str, db: Session = Depends(get_db), _session=Depend
     telemetry = db.query(PCTelemetry).filter_by(device_id=device.device_id).order_by(PCTelemetry.collected_at.desc()).first()
     activity = select_latest_fresh_activity(db, device.device_id, now_utc) or get_latest_activity(db, device.device_id)
     application = db.query(ApplicationUsage).filter_by(device_id=device.device_id).order_by(ApplicationUsage.started_at.desc()).first()
-    override = db.query(WorkstationOverride).filter_by(device_id=device.device_id, status="ACTIVE").first()
+    override = (
+        db.query(WorkstationOverride)
+        .filter(
+            WorkstationOverride.device_id == device.device_id,
+            WorkstationOverride.status == "ACTIVE",
+            WorkstationOverride.started_at <= now_utc,
+            WorkstationOverride.expires_at > now_utc,
+        )
+        .order_by(WorkstationOverride.expires_at.desc())
+        .first()
+    )
     policy = select_active_monitoring_policy(db, device, now_utc)
     schedule = db.query(LabSchedule).filter_by(lab_id=device.lab_id, enabled=True).first() if device.lab_id else None
 

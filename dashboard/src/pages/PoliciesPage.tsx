@@ -32,6 +32,7 @@ import type {
   Lab,
   MonitoringPolicy,
   MonitoringPolicyCreate,
+  WorkstationOverride,
 } from '../types/models';
 
 type DerivedPolicyStatus = 'ACTIVE' | 'DISABLED' | 'SCHEDULED' | 'EXPIRED' | 'ARCHIVED';
@@ -99,6 +100,60 @@ const POLICY_AUDIT_RESOURCE_TYPES = [
   'POLICY_ARCHIVE',
 ] as const;
 
+function getComplianceSummary(
+  family: PolicyFamily,
+  exceptionsCount: number,
+): { label: string; detail: string; badgeClass: string } {
+  const p = family.latest;
+  if (family.derivedStatus === 'ARCHIVED' || family.derivedStatus === 'EXPIRED') {
+    return {
+      label: 'Configured (Retired)',
+      detail: 'Historical configuration only; not enforced.',
+      badgeClass: 'policy-badge policy-badge--archived',
+    };
+  }
+  if (family.derivedStatus === 'DISABLED') {
+    return {
+      label: 'Configured (Disabled)',
+      detail: 'Saved policy disabled; awaiting activation.',
+      badgeClass: 'policy-badge policy-badge--disabled',
+    };
+  }
+  if (family.derivedStatus === 'SCHEDULED') {
+    return {
+      label: 'Pending Window',
+      detail: `Configured to start ${formatDateTime(p.effective_from)}; not yet active.`,
+      badgeClass: 'policy-badge policy-badge--scheduled',
+    };
+  }
+  const activeTelemetryCount = family.governedDevices.filter(
+    (d) => (d.state || '').toUpperCase() !== 'OFFLINE',
+  ).length;
+  if (p.enforce_restrictions && activeTelemetryCount > 0) {
+    return {
+      label: `Observed (${activeTelemetryCount} PC${activeTelemetryCount === 1 ? '' : 's'})`,
+      detail: `Assigned to lab and observed via telemetry.${exceptionsCount > 0 ? ` ${exceptionsCount} active keep-on exception(s).` : ''}`,
+      badgeClass: 'policy-badge policy-badge--active',
+    };
+  }
+  if (family.isAuthoritativeForLab && family.governedDevices.length > 0) {
+    return {
+      label: `Assigned (${family.governedDevices.length} PC${family.governedDevices.length === 1 ? '' : 's'})`,
+      detail: p.enforce_restrictions
+        ? 'Restriction enforcement requested; OS-level enforcement proof is not reported separately by backend.'
+        : 'Audit & idle rules assigned; enforcement flags off.',
+      badgeClass: 'policy-badge policy-badge--authoritative',
+    };
+  }
+  return {
+    label: family.isAuthoritativeForLab ? 'Assigned (Pending Telemetry)' : 'Configured Only',
+    detail: family.isAuthoritativeForLab
+      ? 'Assigned as effective lab policy, awaiting workstation telemetry confirmation.'
+      : 'Saved configuration; superseded or not currently assigned as active lab policy.',
+    badgeClass: 'policy-badge policy-badge--disabled',
+  };
+}
+
 function canManagePolicies(role: string | null): boolean {
   return role === 'SUPER_ADMIN' || role === 'LAB_ADMIN';
 }
@@ -143,12 +198,12 @@ function toLocalDateTimeInput(raw: string | null | undefined): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function parseWorkloadList(raw: string | null | undefined): string[] {
+function parseWorkloadList(raw: string | string[] | null | undefined): string[] {
   if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : raw.split(',');
   return Array.from(
     new Set(
-      raw
-        .split(',')
+      items
         .map((item) => item.trim())
         .filter(Boolean),
     ),
@@ -291,6 +346,9 @@ function exportPoliciesCsv(families: PolicyFamily[]): void {
     'Allowed Shutdown Start (UTC)',
     'Allowed Shutdown End (UTC)',
     'Protected Workloads',
+    'Restricted Applications',
+    'Restricted Domains',
+    'Enforce Restrictions',
     'Governed Workstations',
     'Effective From',
     'Effective Until',
@@ -311,6 +369,9 @@ function exportPoliciesCsv(families: PolicyFamily[]): void {
       p.allowed_shutdown_start ?? '',
       p.allowed_shutdown_end ?? '',
       p.protected_workloads || 'Built-in defaults',
+      (p.restricted_applications ?? '') || 'None',
+      (p.restricted_domains ?? '') || 'None',
+      p.enforce_restrictions ? 'Enforced' : 'Monitor Only',
       family.governedDevices.length,
       p.effective_from,
       p.effective_until ?? '',
@@ -1105,9 +1166,9 @@ function ConfirmPolicyActionModal({
             style={
               isArchive
                 ? {
-                    borderColor: 'rgba(248, 113, 113, 0.45)',
-                    background: 'rgba(127, 29, 29, 0.35)',
-                    color: '#fecaca',
+                    borderColor: 'rgba(220, 38, 38, 0.3)',
+                    background: '#FEE2E2',
+                    color: '#DC2626',
                   }
                 : undefined
             }
@@ -1144,6 +1205,8 @@ function PolicyDetailDrawer({
 }) {
   const policy = family.latest;
   const workloads = parseWorkloadList(policy.protected_workloads);
+  const restrictedApps = parseWorkloadList(policy.restricted_applications ?? '');
+  const restrictedDomains = parseWorkloadList(policy.restricted_domains ?? '');
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1229,6 +1292,16 @@ function PolicyDetailDrawer({
             Effective Until{' '}
             <b>{policy.effective_until ? formatDateTime(policy.effective_until) : 'No expiry'}</b>
           </span>
+          <span>
+            Restriction Mode{' '}
+            <b>
+              {policy.enforce_restrictions
+                ? family.governedDevices.length > 0
+                  ? `Enforcement Requested (${family.governedDevices.length} PC${family.governedDevices.length === 1 ? '' : 's'} reporting policy)`
+                  : 'Configured (No Live Enforcement Proof)'
+                : 'Audit / Alert Only'}
+            </b>
+          </span>
         </div>
 
         <div className="drawer-workflow">
@@ -1245,6 +1318,32 @@ function PolicyDetailDrawer({
             <span style={{ justifyContent: 'flex-start' }}>
               Using backend defaults (python.exe, matlab.exe, blender.exe, gcc.exe, code.exe…)
             </span>
+          )}
+
+          <strong>Restricted Applications ({restrictedApps.length || 'None'})</strong>
+          {restrictedApps.length > 0 ? (
+            <div className="policy-chip-row" style={{ marginTop: 0 }}>
+              {restrictedApps.map((appName) => (
+                <span className="policy-chip" key={appName}>
+                  {appName}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span style={{ justifyContent: 'flex-start' }}>No application blocklist on this policy.</span>
+          )}
+
+          <strong>Restricted Websites / Domains ({restrictedDomains.length || 'None'})</strong>
+          {restrictedDomains.length > 0 ? (
+            <div className="policy-chip-row" style={{ marginTop: 0 }}>
+              {restrictedDomains.map((dom) => (
+                <span className="policy-chip" key={dom}>
+                  {dom}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span style={{ justifyContent: 'flex-start' }}>No domain restrictions on this policy.</span>
           )}
 
           <strong>Governed Workstations ({family.governedDevices.length})</strong>
@@ -1276,9 +1375,9 @@ function PolicyDetailDrawer({
                   <strong>
                     v{ver.version} · {ver.enabled ? 'Enabled' : 'Disabled'}
                   </strong>
-                  <small style={{ color: '#8195a8' }}>{formatDateTime(ver.effective_from)}</small>
+                  <small style={{ color: '#64748B' }}>{formatDateTime(ver.effective_from)}</small>
                 </div>
-                <span style={{ color: '#94a3b8', fontSize: 10 }}>
+                <span style={{ color: '#64748B', fontSize: 10 }}>
                   Idle {ver.idle_threshold_seconds}s · Grace {ver.warning_duration_seconds}s ·{' '}
                   {ver.presence_required ? 'Presence required' : 'Presence optional'}
                   {ver.effective_until ? ` · Ended ${formatDateTime(ver.effective_until)}` : ''}
@@ -1298,7 +1397,7 @@ function PolicyDetailDrawer({
             >
               Revise to v{policy.version + 1}
             </button>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 className="drawer-secondary"
@@ -1312,8 +1411,8 @@ function PolicyDetailDrawer({
                 className="drawer-secondary"
                 style={{
                   marginTop: 0,
-                  borderColor: 'rgba(248, 113, 113, 0.3)',
-                  color: '#fca5a5',
+                  borderColor: 'rgba(220, 38, 38, 0.3)',
+                  color: '#DC2626',
                 }}
                 onClick={() => onRequestArchive(family)}
               >
@@ -1336,6 +1435,7 @@ export default function PoliciesPage() {
   const [devices, setDevices] = useState<DashboardDevice[]>([]);
   const [effectiveByLab, setEffectiveByLab] = useState<Record<string, MonitoringPolicy | null>>({});
   const [auditEvents, setAuditEvents] = useState<AuditLogItem[]>([]);
+  const [activeOverrides, setActiveOverrides] = useState<WorkstationOverride[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -1346,6 +1446,7 @@ export default function PoliciesPage() {
 
   const [labFilter, setLabFilter] = useState<string>(ALL_LABS);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('Active & Disabled');
+  const [sortBy, setSortBy] = useState<'status' | 'name' | 'version' | 'governed'>('status');
   const [search, setSearch] = useState('');
 
   const [editorTarget, setEditorTarget] = useState<{
@@ -1417,6 +1518,31 @@ export default function PoliciesPage() {
       setDevices(loadedDevices);
       setAuditEvents(loadedAudits);
       setEffectiveByLab(resolvedEffective);
+
+      // Load active workstation keep-on overrides as real approved exceptions (non-blocking)
+      if (typeof ApiClient.getDeviceOverrides === 'function' && loadedDevices.length > 0) {
+        const candidateDevices = loadedDevices
+          .filter((d) => d.device_id !== 'WEB_DASHBOARD')
+          .slice(0, 40);
+        const ovResults = await Promise.allSettled(
+          candidateDevices.map((d) => ApiClient.getDeviceOverrides(d.device_id)),
+        );
+        const nowMs = Date.now();
+        const liveOverrides: WorkstationOverride[] = [];
+        ovResults.forEach((res) => {
+          if (res.status === 'fulfilled' && Array.isArray(res.value)) {
+            res.value.forEach((ov) => {
+              const expMs = Date.parse(ov.expires_at);
+              if ((ov.status || '').toUpperCase() === 'ACTIVE' && Number.isFinite(expMs) && expMs > nowMs) {
+                liveOverrides.push(ov);
+              }
+            });
+          }
+        });
+        setActiveOverrides(liveOverrides);
+      } else {
+        setActiveOverrides([]);
+      }
       if (warnings.length > 0) {
         setPartialWarning(`Partial data loaded (${warnings.join('; ')}).`);
       }
@@ -1531,7 +1657,7 @@ export default function PoliciesPage() {
 
   const filteredFamilies = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return policyFamilies.filter((family) => {
+    const list = policyFamilies.filter((family) => {
       if (labFilter === GLOBAL_SCOPE && family.labId !== null) return false;
       if (labFilter !== ALL_LABS && labFilter !== GLOBAL_SCOPE && family.labId !== labFilter) {
         return false;
@@ -1560,7 +1686,26 @@ export default function PoliciesPage() {
 
       return true;
     });
-  }, [labFilter, policyFamilies, search, statusFilter]);
+    if (sortBy === 'status') return list;
+    return [...list].sort((a, b) => {
+      if (sortBy === 'name') return a.policyName.localeCompare(b.policyName);
+      if (sortBy === 'version') return b.latest.version - a.latest.version;
+      return b.governedDevices.length - a.governedDevices.length;
+    });
+  }, [labFilter, policyFamilies, search, sortBy, statusFilter]);
+
+  const activeExceptionsByLab = useMemo(() => {
+    const devLabMap: Record<string, string> = {};
+    devices.forEach((d) => {
+      if (d.lab_id) devLabMap[d.device_id] = d.lab_id;
+    });
+    const counts: Record<string, number> = {};
+    activeOverrides.forEach((ov) => {
+      const lid = devLabMap[ov.device_id];
+      if (lid) counts[lid] = (counts[lid] ?? 0) + 1;
+    });
+    return counts;
+  }, [activeOverrides, devices]);
 
   const selectedFamily = useMemo(
     () => policyFamilies.find((f) => f.key === selectedFamilyKey) ?? null,
@@ -1764,12 +1909,12 @@ export default function PoliciesPage() {
           <Loader2
             size={28}
             className="spin"
-            style={{ color: '#60a5fa', margin: '0 auto 12px' }}
+            style={{ color: '#4338E8', margin: '0 auto 12px' }}
           />
-          <div style={{ color: '#e2e8f0', fontSize: 14, fontWeight: 700 }}>
+          <div style={{ color: '#172033', fontSize: 14, fontWeight: 700 }}>
             Loading Laboratory Monitoring Policies…
           </div>
-          <p style={{ color: '#8195a8', fontSize: 12, marginTop: 6 }}>
+          <p style={{ color: '#64748B', fontSize: 12, marginTop: 6 }}>
             Synchronizing policy versions, effective lab assignments, and decision audits.
           </p>
         </section>
@@ -1830,7 +1975,7 @@ export default function PoliciesPage() {
 
           {/* Search & Filters */}
           <div className="policies-controls">
-            <div style={{ minWidth: 200 }}>
+            <div style={{ minWidth: 'min(200px, 100%)', flex: '1 1 200px' }}>
               <SelectControl
                 ariaLabel="Filter policies by laboratory"
                 value={labFilter}
@@ -1839,12 +1984,26 @@ export default function PoliciesPage() {
               />
             </div>
 
-            <div style={{ minWidth: 190 }}>
+            <div style={{ minWidth: 'min(190px, 100%)', flex: '1 1 190px' }}>
               <SelectControl
                 ariaLabel="Filter policies by status"
                 value={statusFilter}
                 options={[...STATUS_FILTER_OPTIONS]}
                 onChange={(val) => setStatusFilter(val as StatusFilter)}
+              />
+            </div>
+
+            <div style={{ minWidth: 'min(170px, 100%)', flex: '1 1 170px' }}>
+              <SelectControl
+                ariaLabel="Sort policies"
+                value={sortBy}
+                options={[
+                  { value: 'status', label: 'Sort: Lifecycle Status' },
+                  { value: 'name', label: 'Sort: Policy Name' },
+                  { value: 'version', label: 'Sort: Highest Version' },
+                  { value: 'governed', label: 'Sort: Most Governed PCs' },
+                ]}
+                onChange={(val) => setSortBy(val as 'status' | 'name' | 'version' | 'governed')}
               />
             </div>
 
@@ -1860,6 +2019,7 @@ export default function PoliciesPage() {
 
             {(labFilter !== ALL_LABS ||
               statusFilter !== 'Active & Disabled' ||
+              sortBy !== 'status' ||
               search.trim() !== '') && (
               <button
                 type="button"
@@ -1867,6 +2027,7 @@ export default function PoliciesPage() {
                 onClick={() => {
                   setLabFilter(ALL_LABS);
                   setStatusFilter('Active & Disabled');
+                  setSortBy('status');
                   setSearch('');
                 }}
               >
@@ -1932,6 +2093,8 @@ export default function PoliciesPage() {
                     {filteredFamilies.map((family) => {
                       const p = family.latest;
                       const workloads = parseWorkloadList(p.protected_workloads);
+                      const rApps = parseWorkloadList(p.restricted_applications ?? '');
+                      const rDomains = parseWorkloadList(p.restricted_domains ?? '');
                       const isArchived = family.derivedStatus === 'ARCHIVED';
                       return (
                         <tr
@@ -1941,21 +2104,21 @@ export default function PoliciesPage() {
                           <td>
                             <strong>
                               {family.policyName}{' '}
-                              <span style={{ color: '#7dd3fc', fontWeight: 700 }}>v{p.version}</span>
+                              <span style={{ color: '#4338E8', fontWeight: 700 }}>v{p.version}</span>
                             </strong>
                             <small>{p.policy_id.slice(0, 8)}…</small>
                           </td>
                           <td>
-                            <strong style={{ color: '#e2e8f0' }}>{family.labName}</strong>
-                            <small style={{ color: '#8195a8' }}>
+                            <strong style={{ color: '#172033' }}>{family.labName}</strong>
+                            <small style={{ color: '#64748B' }}>
                               {family.governedDevices.length} governed · {family.labDeviceCount} PCs
                             </small>
                           </td>
                           <td>
                             <div>
-                              Idle: <strong style={{ color: '#eef6ff' }}>{formatDurationSeconds(p.idle_threshold_seconds)}</strong>
+                              Idle: <strong style={{ color: '#172033' }}>{formatDurationSeconds(p.idle_threshold_seconds)}</strong>
                             </div>
-                            <div style={{ color: '#94a3b8', marginTop: 3 }}>
+                            <div style={{ color: '#64748B', marginTop: 3 }}>
                               Warning: {formatDurationSeconds(p.warning_duration_seconds)}
                             </div>
                           </td>
@@ -1966,7 +2129,7 @@ export default function PoliciesPage() {
                                 {formatTime(p.allowed_shutdown_end)} UTC
                               </span>
                             ) : (
-                              <span style={{ color: '#8195a8' }}>Unrestricted</span>
+                              <span style={{ color: '#64748B' }}>Unrestricted</span>
                             )}
                           </td>
                           <td>
@@ -1984,7 +2147,7 @@ export default function PoliciesPage() {
                                   </span>
                                 ))
                               ) : (
-                                <span style={{ color: '#8195a8', fontSize: 10 }}>
+                                <span style={{ color: '#64748B', fontSize: 10 }}>
                                   Built-in defaults
                                 </span>
                               )}
@@ -1992,20 +2155,47 @@ export default function PoliciesPage() {
                                 <span className="policy-chip">+{workloads.length - 3}</span>
                               )}
                             </div>
+                            {(rApps.length > 0 || rDomains.length > 0 || p.enforce_restrictions) && (
+                              <div style={{ color: '#64748B', fontSize: 11, marginTop: 4 }}>
+                                {p.enforce_restrictions
+                                  ? family.governedDevices.length > 0
+                                    ? 'Configured + Observed Rules'
+                                    : 'Configured (Unconfirmed)'
+                                  : 'Alert / Audit Only'}
+                                : {rApps.length} app{rApps.length === 1 ? '' : 's'} · {rDomains.length} site{rDomains.length === 1 ? '' : 's'}
+                              </div>
+                            )}
                           </td>
                           <td>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 5, alignItems: 'flex-start' }}>
-                              <StatusBadge status={family.derivedStatus} />
-                              {family.isAuthoritativeForLab && (
-                                <span className="policy-badge policy-badge--authoritative">
-                                  Active for Lab
-                                </span>
-                              )}
-                            </div>
+                            {(() => {
+                              const labExceptions = family.labId ? (activeExceptionsByLab[family.labId] ?? 0) : 0;
+                              const compliance = getComplianceSummary(family, labExceptions);
+                              return (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 5, alignItems: 'flex-start' }}>
+                                  <StatusBadge status={family.derivedStatus} />
+                                  {family.isAuthoritativeForLab && (
+                                    <span className="policy-badge policy-badge--authoritative">
+                                      Active for Lab
+                                    </span>
+                                  )}
+                                  <span
+                                    className={compliance.badgeClass}
+                                    title={compliance.detail}
+                                  >
+                                    {compliance.label}
+                                  </span>
+                                  {labExceptions > 0 && (
+                                    <span className="policy-badge policy-badge--scheduled">
+                                      {labExceptions} Approved Exception{labExceptions === 1 ? '' : 's'}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </td>
                           <td>
                             <div>{formatDateTime(family.lastUpdatedAt)}</div>
-                            <small style={{ color: '#8195a8' }}>{family.lastUpdatedBy}</small>
+                            <small style={{ color: '#64748B' }}>{family.lastUpdatedBy}</small>
                           </td>
                           <td onClick={(e) => e.stopPropagation()} style={{ textAlign: 'right' }}>
                             <div className="policy-row-actions">
@@ -2083,11 +2273,11 @@ export default function PoliciesPage() {
                   laboratory
                 </p>
               </div>
-              <ShieldCheck size={18} style={{ color: '#4ade80' }} />
+              <ShieldCheck size={18} style={{ color: '#16A34A' }} />
             </div>
 
             {labs.length === 0 ? (
-              <p style={{ color: '#8195a8', fontSize: 12, margin: 0 }}>
+              <p style={{ color: '#64748B', fontSize: 12, margin: 0 }}>
                 No active laboratories assigned to this account.
               </p>
             ) : (
@@ -2132,6 +2322,12 @@ export default function PoliciesPage() {
                                 : 'Unrestricted'}
                             </strong>
                           </span>
+                          {(activeExceptionsByLab[lab.lab_id] ?? 0) > 0 && (
+                            <span style={{ color: '#3730A3' }}>
+                              Approved Exceptions:{' '}
+                              <strong>{activeExceptionsByLab[lab.lab_id]} keep-on override(s) active</strong>
+                            </span>
+                          )}
                         </div>
                       ) : (
                         <div className="schedule-policy-meta">
@@ -2175,7 +2371,7 @@ export default function PoliciesPage() {
                   <h2>Deterministic Engine Guardrails</h2>
                   <p>Authoritative safety invariants enforced regardless of policy configuration</p>
                 </div>
-                <ShieldAlert size={18} style={{ color: '#60a5fa' }} />
+                <ShieldAlert size={18} style={{ color: '#2563EB' }} />
               </div>
               <div>
                 <span>
@@ -2211,11 +2407,11 @@ export default function PoliciesPage() {
                   <h2>Policy Authorization Audit Events</h2>
                   <p>Real backend audit trail for policy mutations and access checks</p>
                 </div>
-                <History size={18} style={{ color: '#a78bfa' }} />
+                <History size={18} style={{ color: '#4338E8' }} />
               </div>
 
               {auditEvents.length === 0 ? (
-                <p style={{ color: '#8195a8', fontSize: 12, margin: 0 }}>
+                <p style={{ color: '#64748B', fontSize: 12, margin: 0 }}>
                   No policy authorization events recorded yet.
                 </p>
               ) : (
@@ -2234,7 +2430,7 @@ export default function PoliciesPage() {
                         <span
                           className="activity-marker"
                           style={{
-                            background: ev.result === 'DENIED' ? '#f87171' : '#4ade80',
+                            background: ev.result === 'DENIED' ? '#DC2626' : '#16A34A',
                           }}
                         />
                         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>

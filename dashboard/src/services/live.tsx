@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { Overview } from '../types/live';
 import { hasOperationalAccess } from '../utils/roles';
@@ -13,6 +13,7 @@ type OverviewState = {
 
 type OverviewContextValue = OverviewState & {
   activate: () => void;
+  refresh: () => void;
 };
 
 const OverviewContext = createContext<OverviewContextValue | null>(null);
@@ -42,6 +43,10 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
   const [active, setActive] = useState(false);
   const [state, setState] = useState<OverviewState>({ snapshot: null, transport: 'connecting', error: '' });
   const activate = useCallback(() => setActive(true), []);
+  const pollRef = useRef<(() => Promise<void>) | null>(null);
+  const refresh = useCallback(() => {
+    void pollRef.current?.();
+  }, []);
 
   useEffect(() => {
     if (!token || !active || !canUseOverview) return;
@@ -62,12 +67,12 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
       }));
     }
 
-    async function poll() {
+    async function poll(force = false) {
       if (initialRequest) return;
       initialRequest = true;
       try {
         const snapshot = await ApiClient.overview(requests.signal);
-        if (!lastSocketMessage) update(snapshot, 'polling');
+        if (force || !lastSocketMessage) update(snapshot, lastSocketMessage ? 'live' : 'polling');
       } catch (cause) {
         if (!requests.signal.aborted && !lastSocketMessage) {
           setState(current => ({
@@ -79,6 +84,7 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
         initialRequest = false;
       }
     }
+    pollRef.current = () => poll(true);
 
     function connect() {
       if (requests.signal.aborted || socket || !token) return;
@@ -109,7 +115,7 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
         socket = undefined;
         lastSocketMessage = 0;
         if (requests.signal.aborted) return;
-        if (event.code === 1008 || event.code === 4401 || event.code === 4403) {
+        if (event.code === 1008 || event.code === 4401) {
           ApiClient.expireToken(token);
           return;
         }
@@ -129,12 +135,13 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
       if (!socket && Date.now() >= retryAt) connect();
     }, 5000);
     return () => {
+      pollRef.current = null;
       requests.abort();
       window.clearInterval(interval);
       socket?.close();
     };
   }, [token, active, canUseOverview]);
 
-  const value = useMemo(() => ({ ...state, activate }), [state, activate]);
+  const value = useMemo(() => ({ ...state, activate, refresh }), [state, activate, refresh]);
   return <OverviewContext.Provider value={value}>{children}</OverviewContext.Provider>;
 }

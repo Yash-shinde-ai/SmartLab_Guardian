@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from ..core.agent_auth import has_device_credential
 from ..core.database import get_db
 from ..models.models import AdminSession, Device, Lab
 from ..schemas.schemas import DeviceTokenActionResponse, DeviceTokenStatusResponse
@@ -68,7 +69,7 @@ def authorize_device_registration(
     """Enforce enrollment authorization and protect already-enrolled devices from takeover."""
     admin_session = resolve_optional_admin_session(authorization, db) if authorization is not None else None
 
-    if device is not None and device.device_token_hash is not None:
+    if has_device_credential(device):
         if x_device_token:
             authenticate_device_token(x_device_token, db, device_id)
             if device.lab_id is not None and (existing_lab is None or existing_lab.lab_id != device.lab_id):
@@ -126,8 +127,8 @@ def get_device_token_status(
     device = _authorized_device_for_admin(db, device_id, session, "DEVICE_TOKEN_STATUS")
     return DeviceTokenStatusResponse(
         device_id=device.device_id,
-        enrolled=device.device_token_hash is not None,
-        device_token_created_at=device.device_token_created_at,
+        enrolled=has_device_credential(device),
+        device_token_created_at=device.device_token_created_at or device.enrolled_at,
     )
 
 

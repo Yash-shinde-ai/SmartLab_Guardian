@@ -1,97 +1,242 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Navigate } from 'react-router-dom';
-import { DataTable, Notice, Page, Panel, Paginator, Pill, StatusPill, timestamp, useAction, useResource } from '../components/LiveUi';
+import { CheckCircle2, Eye, History, RefreshCw, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react';
+import { DataTable, Notice, Page, Panel, Paginator, Pill, StatCard, Stats, StatusPill, timestamp, useAction, useResource } from '../components/LiveUi';
 import { roleLabels } from '../layouts/DashboardLayout';
 import { ApiClient } from '../services/api';
 import { useOverview } from '../services/live';
 import { useSession } from '../services/session';
-import type { AccountRole, LiveLab } from '../types/live';
+import type { AccountRole, AuditEvent, LiveLab } from '../types/live';
 
 const roles: AccountRole[] = ['SUPER_ADMIN', 'LAB_ADMIN', 'LAB_ASSISTANT', 'SUBJECT_TEACHER', 'FACULTY', 'STUDENT'];
-const cancellable = new Set(['CANDIDATE', 'WARNING', 'COUNTDOWN']);
 
 export function AuditPage() {
   const [draft, setDraft] = useState('');
   const [query, setQuery] = useState('');
+  const [resultFilter, setResultFilter] = useState<'ALL' | 'ALLOWED' | 'DENIED'>('ALL');
+  const [resourceFilter, setResourceFilter] = useState('');
+  const [actorFilter, setActorFilter] = useState('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [offset, setOffset] = useState(0);
+  const [selectedEntry, setSelectedEntry] = useState<AuditEvent | null>(null);
   const limit = 15;
   const load = useCallback((signal: AbortSignal) => ApiClient.auditEvents(query, offset, limit, signal), [query, offset]);
   const feed = useResource(load, 10000);
+
+  useEffect(() => {
+    if (!selectedEntry) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSelectedEntry(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedEntry]);
+
+  const items = feed.data?.items ?? [];
+  const resourceTypes = useMemo(() => {
+    const set = new Set<string>();
+    items.forEach((item) => {
+      if (item.resource_type) set.add(item.resource_type);
+    });
+    return Array.from(set).sort();
+  }, [items]);
+
+  const filteredItems = useMemo(() => {
+    const actorNeedle = actorFilter.trim().toLowerCase();
+    return items.filter((item) => {
+      if (resultFilter !== 'ALL' && item.result.toUpperCase() !== resultFilter) return false;
+      if (resourceFilter && item.resource_type !== resourceFilter) return false;
+      if (actorNeedle && !item.actor.toLowerCase().includes(actorNeedle)) return false;
+      if (startDate) {
+        const startMs = Date.parse(`${startDate}T00:00:00Z`);
+        const recMs = Date.parse(item.recorded_at);
+        if (Number.isFinite(startMs) && Number.isFinite(recMs) && recMs < startMs) return false;
+      }
+      if (endDate) {
+        const endMs = Date.parse(`${endDate}T23:59:59.999Z`);
+        const recMs = Date.parse(item.recorded_at);
+        if (Number.isFinite(endMs) && Number.isFinite(recMs) && recMs > endMs) return false;
+      }
+      return true;
+    });
+  }, [items, resultFilter, resourceFilter, actorFilter, startDate, endDate]);
+
+  const summary = useMemo(() => {
+    let allowed = 0;
+    let denied = 0;
+    const distinctActors = new Set<string>();
+    filteredItems.forEach((item) => {
+      distinctActors.add(item.actor);
+      if (item.result.toUpperCase() === 'DENIED') denied += 1;
+      else allowed += 1;
+    });
+    return {
+      total: feed.data?.total ?? filteredItems.length,
+      allowed,
+      denied,
+      actors: distinctActors.size,
+    };
+  }, [feed.data?.total, filteredItems]);
+
+  const hasLocalFilters = Boolean(resultFilter !== 'ALL' || resourceFilter || actorFilter || startDate || endDate || query);
+
+  const resetFilters = () => {
+    setDraft('');
+    setQuery('');
+    setResultFilter('ALL');
+    setResourceFilter('');
+    setActorFilter('');
+    setStartDate('');
+    setEndDate('');
+    setOffset(0);
+  };
+
   return (
-    <Page section="Security" title="Audit Logs" detail="Search recorded authorization events by actor, resource, or result.">
-      <Panel title="Authorization records">
+    <Page
+      section="Security"
+      title="Audit Logs"
+      detail="Read-only authorization audit trail recorded by backend RBAC and resource guards."
+      actions={(
+        <button type="button" onClick={() => feed.refresh()} aria-label="Refresh audit logs">
+          <RefreshCw size={14} aria-hidden="true" /> Refresh
+        </button>
+      )}
+    >
+      <div className="schedule-readonly-banner" role="note" style={{ marginBottom: 16 }}>
+        <ShieldCheck size={16} aria-hidden="true" />
+        <span>
+          <strong>Read-only audit evidence:</strong> Entries are append-only authorization checks recorded on the server. Audit logs cannot be modified or deleted from the dashboard.
+        </span>
+      </div>
+
+      {feed.data && (
+        <Stats>
+          <StatCard icon={History} label="Total Audit Records" value={summary.total} hint="Authorized lab scope" tone="blue" />
+          <StatCard icon={CheckCircle2} label="Allowed (Page)" value={summary.allowed} hint="Permitted operations" tone="green" />
+          <StatCard icon={ShieldAlert} label="Denied (Page)" value={summary.denied} hint="Blocked unauthorized requests" tone="red" />
+          <StatCard icon={Users} label="Actors (Page)" value={summary.actors} hint="Distinct administrators" tone="violet" />
+        </Stats>
+      )}
+
+      <Panel title="Authorization records" subtitle={feed.data ? `Showing ${filteredItems.length} of ${feed.data.total} recorded authorization events` : undefined}>
         <form className="live-toolbar" onSubmit={event => { event.preventDefault(); setQuery(draft.trim()); setOffset(0); }}>
-          <label>Search audit records<input type="search" value={draft} onChange={event => setDraft(event.target.value)} /></label>
+          <label>Search audit records<input type="search" value={draft} placeholder="actor, resource, lab, or result" onChange={event => setDraft(event.target.value)} /></label>
+          <label>
+            Result
+            <select aria-label="Filter by result" value={resultFilter} onChange={event => setResultFilter(event.target.value as 'ALL' | 'ALLOWED' | 'DENIED')}>
+              <option value="ALL">All Results</option>
+              <option value="ALLOWED">ALLOWED</option>
+              <option value="DENIED">DENIED</option>
+            </select>
+          </label>
+          <label>
+            Resource type
+            <select aria-label="Filter by resource type" value={resourceFilter} onChange={event => setResourceFilter(event.target.value)}>
+              <option value="">All Resource Types</option>
+              {resourceTypes.map(type => <option key={type} value={type}>{type}</option>)}
+            </select>
+          </label>
+          <label>
+            Actor
+            <input
+              type="search"
+              aria-label="Filter by actor"
+              value={actorFilter}
+              placeholder="Filter actor..."
+              onChange={event => setActorFilter(event.target.value)}
+            />
+          </label>
+          <label>From date<input type="date" aria-label="From date" value={startDate} onChange={event => setStartDate(event.target.value)} /></label>
+          <label>To date<input type="date" aria-label="To date" value={endDate} onChange={event => setEndDate(event.target.value)} /></label>
           <button type="submit">Search</button>
+          {hasLocalFilters && (
+            <button type="button" onClick={resetFilters}>Reset</button>
+          )}
         </form>
         <Notice error={feed.error} waiting={!feed.data} />
         {feed.data && (
           <>
             <DataTable
-              headers={['Actor', 'Resource', 'Laboratory', 'Result', 'Recorded']}
+              headers={['Actor', 'Resource', 'Laboratory', 'Result', 'Recorded', 'Inspect']}
               empty="No audit records match your search."
-              rows={feed.data.items.map(item => ({
+              rows={filteredItems.map(item => ({
                 key: item.event_id,
-                cells: [<strong>{item.actor}</strong>, `${item.resource_type}: ${item.resource_id}`, item.lab_id ?? '—', <StatusPill status={item.result} />, timestamp(item.recorded_at)],
+                cells: [
+                  <strong>{item.actor}</strong>,
+                  `${item.resource_type}: ${item.resource_id}`,
+                  item.lab_id ?? '—',
+                  <StatusPill status={item.result} />,
+                  timestamp(item.recorded_at),
+                  <button
+                    type="button"
+                    aria-label={`Inspect audit record ${item.event_id}`}
+                    onClick={() => setSelectedEntry(item)}
+                  >
+                    <Eye size={13} aria-hidden="true" /> Details
+                  </button>,
+                ],
               }))}
             />
             <Paginator offset={feed.data.offset} limit={feed.data.limit} total={feed.data.total} onChange={setOffset} />
           </>
         )}
       </Panel>
+
+      {selectedEntry && (
+        <div className="alert-drawer-backdrop" onClick={() => setSelectedEntry(null)}>
+          <aside
+            className="alert-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="audit-detail-title"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="alert-drawer-close"
+              aria-label="Close audit details"
+              onClick={() => setSelectedEntry(null)}
+            >
+              <X size={18} />
+            </button>
+            <div className="policy-eyebrow">Authorization Audit Record</div>
+            <h2 id="audit-detail-title">{selectedEntry.resource_type}</h2>
+            <p className="alert-drawer-description">
+              Read-only server-recorded authorization decision for resource <strong>{selectedEntry.resource_id}</strong>.
+            </p>
+            <div className="drawer-badge-row">
+              <StatusPill status={selectedEntry.result} />
+            </div>
+            <div className="alert-detail-grid">
+              <div><span>Event ID</span><b>{selectedEntry.event_id}</b></div>
+              <div><span>Actor</span><b>{selectedEntry.actor}</b></div>
+              <div><span>Action / Resource Type</span><b>{selectedEntry.resource_type}</b></div>
+              <div><span>Target Resource</span><b>{selectedEntry.resource_id}</b></div>
+              <div><span>Laboratory Scope</span><b>{selectedEntry.lab_id ?? 'Global / System'}</b></div>
+              <div><span>Result</span><b>{selectedEntry.result}</b></div>
+              <div><span>Recorded Timestamp</span><b>{timestamp(selectedEntry.recorded_at)}</b></div>
+              <div><span>Raw UTC Timestamp</span><b>{selectedEntry.recorded_at}</b></div>
+            </div>
+            <div className="alert-drawer-actions">
+              <button
+                type="button"
+                className="drawer-btn-close"
+                style={{ gridColumn: '1 / -1' }}
+                onClick={() => setSelectedEntry(null)}
+              >
+                Close Details
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
     </Page>
   );
 }
 
-export function ShutdownPage() {
-  const session = useSession();
-  const feed = useResource(ApiClient.shutdownEvents, 5000);
-  const action = useAction(feed.refresh);
-  const [pending, setPending] = useState('');
-  const [reason, setReason] = useState('');
-  const canCancel = session.role === 'SUPER_ADMIN' || session.role === 'LAB_ADMIN';
-  const latest = new Set<string>();
-  return (
-    <Page section="Control" title="Shutdown" detail="Review recorded shutdown events and cancel pending warnings for your laboratories.">
-      <Panel title="Shutdown history">
-        <Notice error={feed.error} waiting={!feed.data} />
-        <Notice error={action.error} />
-        {pending && (
-          <form className="live-toolbar" onSubmit={async event => {
-            event.preventDefault();
-            if (!reason.trim()) return;
-            if (await action.submit(() => ApiClient.cancelShutdown(pending, reason.trim()))) {
-              setPending('');
-              setReason('');
-            }
-          }}>
-            <label>Reason for cancelling {pending}<input required value={reason} maxLength={200} onChange={event => setReason(event.target.value)} /></label>
-            <button type="submit" disabled={action.busy || !reason.trim()}>Confirm cancellation</button>
-            <button type="button" onClick={() => setPending('')}>Keep event</button>
-          </form>
-        )}
-        {feed.data && <DataTable
-          headers={['Workstation', 'Status', 'Reason', 'Recorded', 'Action']}
-          empty="No shutdown events have been recorded."
-          rows={feed.data.map(event => {
-            const active = !latest.has(event.device_id) && cancellable.has(event.status);
-            latest.add(event.device_id);
-            return {
-              key: event.event_id,
-              cells: [
-                <strong>{event.device_id}</strong>, <StatusPill status={event.status} />, event.cancellation_reason || event.reason, timestamp(event.created_at),
-                canCancel && active
-                  ? <button type="button" disabled={action.busy} onClick={() => { setPending(event.device_id); setReason(''); }}>Cancel shutdown</button>
-                  : '—',
-              ],
-            };
-          })}
-        />}
-      </Panel>
-    </Page>
-  );
-}
+export { ShutdownPage } from './ShutdownPage';
 
 export function UsersPage() {
   const session = useSession();

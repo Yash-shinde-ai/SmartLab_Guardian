@@ -113,17 +113,17 @@ const GRANULARITY_OPTIONS: Array<{ value: ReportGranularity; label: string }> = 
 ];
 
 const BREAKDOWN_COLORS: Record<string, string> = {
-  green: '#4ade80',
-  amber: '#fbbf24',
-  cyan: '#22d3ee',
-  red: '#f87171',
-  purple: '#a78bfa',
-  slate: '#94a3b8',
-  blue: '#60a5fa',
+  green: '#16A34A',
+  amber: '#D97706',
+  cyan: '#0D9488',
+  red: '#DC2626',
+  purple: '#4338E8',
+  slate: '#64748B',
+  blue: '#2563EB',
 };
 
 function canAccessReportsRole(role: string | null): boolean {
-  return role !== 'STUDENT' && role !== 'USER';
+  return role === 'SUPER_ADMIN' || role === 'LAB_ADMIN' || role === 'FACULTY';
 }
 
 function canViewAdminAuditRole(role: string | null): boolean {
@@ -162,6 +162,8 @@ function formatCurrencyAmount(amount: number | null | undefined, currency = 'INR
 
 function categoryIcon(category: ReportCategory) {
   switch (category) {
+    case 'OVERVIEW':
+      return <FileText size={18} />;
     case 'WORKSTATION_ACTIVITY':
       return <Monitor size={18} />;
     case 'ENERGY_USAGE':
@@ -177,6 +179,7 @@ function categoryIcon(category: ReportCategory) {
 
 function statusOptionsForCategory(category: ReportCategory): Array<{ value: string; label: string }> {
   switch (category) {
+    case 'OVERVIEW':
     case 'WORKSTATION_ACTIVITY':
     case 'IDLE_UTILIZATION':
       return [
@@ -439,6 +442,11 @@ export default function ReportsPage() {
         setLoading(false);
         return;
       }
+      if (startParsed.getTime() > Date.now()) {
+        setValidationError('Invalid custom reporting period: start date cannot be in the future.');
+        setLoading(false);
+        return;
+      }
     }
 
     setValidationError(null);
@@ -456,7 +464,7 @@ export default function ReportsPage() {
             : undefined,
         end_time:
           timeRange === 'custom'
-            ? new Date(`${customEndDate}T23:59:59.999`).toISOString()
+            ? new Date(Math.min(Date.now(), new Date(`${customEndDate}T23:59:59.999`).getTime())).toISOString()
             : undefined,
         lab_id: selectedLabId !== 'ALL' ? selectedLabId : undefined,
         device_id: selectedDeviceId !== 'ALL' ? selectedDeviceId : undefined,
@@ -591,8 +599,8 @@ export default function ReportsPage() {
   }
 
   const activeCategoryMeta = REPORT_CATEGORIES.find((c) => c.category === category) || REPORT_CATEGORIES[0];
-  const hasTrendData = Boolean(report && report.trend_series.length > 0);
-  const breakdownTotal = report ? report.breakdown_series.reduce((sum, item) => sum + item.value, 0) : 0;
+  const hasTrendData = Boolean(report && (report.trend_series ?? []).length > 0);
+  const breakdownTotal = report ? (report.breakdown_series ?? []).reduce((sum, item) => sum + item.value, 0) : 0;
 
   return (
     <div className="reports-page">
@@ -670,7 +678,7 @@ export default function ReportsPage() {
           <div className="reports-stat-card">
             <div className="reports-stat-top">
               <span>Total Generated Reports</span>
-              <span className="reports-stat-icon" style={{ color: '#60a5fa', borderColor: '#60a5fa' }}>
+              <span className="reports-stat-icon" style={{ color: '#4338E8', borderColor: '#4338E8' }}>
                 <FileText size={16} />
               </span>
             </div>
@@ -685,7 +693,7 @@ export default function ReportsPage() {
           <div className="reports-stat-card">
             <div className="reports-stat-top">
               <span>Workstation Utilization</span>
-              <span className="reports-stat-icon" style={{ color: '#4ade80', borderColor: '#4ade80' }}>
+              <span className="reports-stat-icon" style={{ color: '#16A34A', borderColor: '#16A34A' }}>
                 <Monitor size={16} />
               </span>
             </div>
@@ -701,7 +709,7 @@ export default function ReportsPage() {
           <div className="reports-stat-card">
             <div className="reports-stat-top">
               <span>Energy Summary (Estimated)</span>
-              <span className="reports-stat-icon" style={{ color: '#fbbf24', borderColor: '#fbbf24' }}>
+              <span className="reports-stat-icon" style={{ color: '#D97706', borderColor: '#D97706' }}>
                 <Zap size={16} />
               </span>
             </div>
@@ -717,7 +725,7 @@ export default function ReportsPage() {
           <div className="reports-stat-card">
             <div className="reports-stat-top">
               <span>Idle & Unused Workstations</span>
-              <span className="reports-stat-icon" style={{ color: '#22d3ee', borderColor: '#22d3ee' }}>
+              <span className="reports-stat-icon" style={{ color: '#0D9488', borderColor: '#0D9488' }}>
                 <Clock size={16} />
               </span>
             </div>
@@ -732,7 +740,7 @@ export default function ReportsPage() {
           <div className="reports-stat-card">
             <div className="reports-stat-top">
               <span>Alerts & Shutdown Events</span>
-              <span className="reports-stat-icon" style={{ color: '#f87171', borderColor: '#f87171' }}>
+              <span className="reports-stat-icon" style={{ color: '#DC2626', borderColor: '#DC2626' }}>
                 <AlertTriangle size={16} />
               </span>
             </div>
@@ -747,7 +755,7 @@ export default function ReportsPage() {
           <div className="reports-stat-card">
             <div className="reports-stat-top">
               <span>Data Coverage & Freshness</span>
-              <span className="reports-stat-icon" style={{ color: '#a78bfa', borderColor: '#a78bfa' }}>
+              <span className="reports-stat-icon" style={{ color: '#2563EB', borderColor: '#2563EB' }}>
                 <BarChart3 size={16} />
               </span>
             </div>
@@ -781,7 +789,7 @@ export default function ReportsPage() {
             >
               <div className="report-category-card__top">
                 <span className="report-category-card__title">{item.shortLabel}</span>
-                {locked ? <Lock size={15} color="#fbbf24" /> : categoryIcon(item.category)}
+                {locked ? <Lock size={15} color="#D97706" /> : categoryIcon(item.category)}
               </div>
               <p className="report-category-card__desc">{item.description}</p>
               {locked && (
@@ -1024,20 +1032,20 @@ export default function ReportsPage() {
                     <div style={{ width: '100%', height: 220 }}>
                       <ResponsiveContainer width="100%" height={220}>
                         <BarChart data={report.trend_series}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="#1b3347" vertical={false} />
-                          <XAxis dataKey="label" tick={{ fill: '#94a3b8', fontSize: 11 }} />
-                          <YAxis tick={{ fill: '#94a3b8', fontSize: 11 }} allowDecimals={false} />
-                          <Tooltip />
+                          <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                          <XAxis dataKey="label" tick={{ fill: '#64748B', fontSize: 11 }} />
+                          <YAxis tick={{ fill: '#64748B', fontSize: 11 }} allowDecimals={false} />
+                          <Tooltip contentStyle={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 12, color: '#172033' }} />
                           <Bar
                             dataKey="primary_value"
                             name={category === 'ALERTS_INCIDENTS' ? 'Total Alerts' : 'Allowed Events'}
-                            fill="#60a5fa"
+                            fill="#4338E8"
                             radius={[4, 4, 0, 0]}
                           />
                           <Bar
                             dataKey="secondary_value"
                             name={category === 'ALERTS_INCIDENTS' ? 'Critical Alerts' : 'Denied Events'}
-                            fill="#f87171"
+                            fill="#DC2626"
                             radius={[4, 4, 0, 0]}
                           />
                         </BarChart>
@@ -1047,15 +1055,15 @@ export default function ReportsPage() {
                     <div style={{ width: '100%', height: 220 }}>
                       <ResponsiveContainer width="100%" height={220}>
                         <LineChart data={report.trend_series}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="#1b3347" vertical={false} />
-                          <XAxis dataKey="label" tick={{ fill: '#94a3b8', fontSize: 11 }} />
-                          <YAxis tick={{ fill: '#94a3b8', fontSize: 11 }} />
-                          <Tooltip />
+                          <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                          <XAxis dataKey="label" tick={{ fill: '#64748B', fontSize: 11 }} />
+                          <YAxis tick={{ fill: '#64748B', fontSize: 11 }} />
+                          <Tooltip contentStyle={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 12, color: '#172033' }} />
                           <Line
                             type="monotone"
                             dataKey="primary_value"
                             name={category === 'ENERGY_USAGE' ? 'Estimated kWh' : 'Active Hours'}
-                            stroke="#4ade80"
+                            stroke="#0D9488"
                             strokeWidth={2}
                           />
                           {category !== 'ENERGY_USAGE' && (
@@ -1063,7 +1071,7 @@ export default function ReportsPage() {
                               type="monotone"
                               dataKey="secondary_value"
                               name="Idle Hours"
-                              stroke="#fbbf24"
+                              stroke="#D97706"
                               strokeWidth={2}
                             />
                           )}
@@ -1100,11 +1108,11 @@ export default function ReportsPage() {
                                 .map((entry) => (
                                   <Cell
                                     key={entry.name}
-                                    fill={BREAKDOWN_COLORS[entry.tone] || '#60a5fa'}
+                                    fill={BREAKDOWN_COLORS[entry.tone] || '#4338E8'}
                                   />
                                 ))}
                             </Pie>
-                            <Tooltip />
+                            <Tooltip contentStyle={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 12, color: '#172033' }} />
                           </PieChart>
                         </ResponsiveContainer>
                       </div>
@@ -1113,7 +1121,7 @@ export default function ReportsPage() {
                           <span key={entry.name}>
                             <span
                               className="reports-breakdown-dot"
-                              style={{ backgroundColor: BREAKDOWN_COLORS[entry.tone] || '#60a5fa' }}
+                              style={{ backgroundColor: BREAKDOWN_COLORS[entry.tone] || '#4338E8' }}
                             />
                             {entry.name}: <strong>{entry.value}</strong>
                           </span>

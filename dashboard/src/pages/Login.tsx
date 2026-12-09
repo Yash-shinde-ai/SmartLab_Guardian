@@ -192,18 +192,7 @@ export default function Login() {
                 </div>
               </div>
 
-              <div className="form-options">
-                <label className="remember-row">
-                  <input
-                    type="checkbox"
-                    onChange={(e) => {
-                      if (e.target.checked) {
-                        setSupportNotice('Browser sessions expire automatically on the server schedule for lab security.');
-                      }
-                    }}
-                  />
-                  <span>Remember me</span>
-                </label>
+              <div className="form-options" style={{ justifyContent: 'flex-end' }}>
                 <button
                   type="button"
                   className="text-button"
@@ -215,7 +204,7 @@ export default function Login() {
                 </button>
               </div>
 
-              {supportNotice && <div className="login-error" role="status" style={{ background: 'rgba(59,130,246,0.12)', borderColor: 'rgba(96,165,250,0.35)', color: '#dbeafe' }}>{supportNotice}</div>}
+              {supportNotice && <div className="login-error" role="status" style={{ background: '#DBEAFE', borderColor: 'rgba(37, 99, 235, 0.35)', color: '#1D4ED8' }}>{supportNotice}</div>}
               {error && <div className="login-error">{error}</div>}
 
               <button type="submit" className="primary-button" disabled={loading || !username || !password}>
@@ -232,13 +221,6 @@ export default function Login() {
                   </>
                 )}
               </button>
-
-              <div className="auth-divider"><span>OR</span></div>
-
-              <button type="button" className="google-button" disabled>
-                <span className="google-icon">G</span>
-                Sign in with Google
-              </button>
             </form>
 
             <div className="contact-row">
@@ -247,7 +229,7 @@ export default function Login() {
                 type="button"
                 className="text-button text-button--inline"
                 onClick={() =>
-                  setSupportNotice('Accounts are provisioned by a Super Administrator under Users (Ctrl+K -> Users) or the server admin CLI.')
+                  setSupportNotice('Accounts are provisioned by a Super Administrator under Users after sign-in, or via scripts/create_local_admin.py on the server.')
                 }
               >
                 Contact Administrator

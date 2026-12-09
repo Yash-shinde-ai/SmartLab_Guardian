@@ -85,4 +85,53 @@ describe('AuditPage (LiveOperations)', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Search' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Permission denied');
   });
+
+  it('supports filtering by result and opening read-only audit record details', async () => {
+    const user = userEvent.setup();
+    auditEventsMock.mockResolvedValue({
+      items: [
+        {
+          event_id: 'aud-allow',
+          actor: 'chief_admin',
+          resource_type: 'POLICY',
+          resource_id: 'POL-01',
+          lab_id: 'LAB-101',
+          result: 'ALLOWED',
+          recorded_at: '2026-12-09T10:00:00Z',
+        },
+        {
+          event_id: 'aud-deny',
+          actor: 'faculty_user',
+          resource_type: 'OVERRIDE',
+          resource_id: 'OVR-99',
+          lab_id: 'LAB-101',
+          result: 'DENIED',
+          recorded_at: '2026-12-09T10:05:00Z',
+        },
+      ],
+      total: 2,
+      offset: 0,
+      limit: 15,
+    });
+
+    render(
+      <MemoryRouter>
+        <AuditPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('POLICY: POL-01')).toBeInTheDocument();
+    expect(screen.getByText('OVERRIDE: OVR-99')).toBeInTheDocument();
+    expect(screen.getByText(/Read-only audit evidence/i)).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Filter by result'), 'DENIED');
+    expect(screen.queryByText('POLICY: POL-01')).toBeNull();
+    expect(screen.getByText('OVERRIDE: OVR-99')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Inspect audit record aud-deny' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent('Authorization Audit Record');
+    expect(dialog).toHaveTextContent('aud-deny');
+    expect(dialog).toHaveTextContent('faculty_user');
+  });
 });

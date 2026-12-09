@@ -115,10 +115,11 @@ class IPCServer:
 
     def stop(self) -> None:
         self._stop_event.set()
-        # Unblock the accept loop with a dummy connection
+        # Unblock the accept loop with a quick self-connection and never treat it as an error
         if _HAS_WIN32:
             try:
                 handle = win32file.CreateFile(PIPE_NAME, PIPE_CLIENT_ACCESS, 0, None, win32file.OPEN_EXISTING, 0, None)
+                win32file.WriteFile(handle, (json.dumps({"cmd": str(IPCCommand.GET_STATUS)}) + "\n").encode("utf-8"))
                 handle.Close()
             except Exception:
                 pass
@@ -130,8 +131,9 @@ class IPCServer:
                         pass
             except OSError:
                 pass
-        if self._thread:
+        if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
+        self._thread = None
 
     # ------------------------------------------------------------------
     # Named pipe transport (Windows)
@@ -141,6 +143,7 @@ class IPCServer:
         PIPE_BUFFER = 64 * 1024
         DACL = _build_pipe_dacl()
         while not self._stop_event.is_set():
+            handle = None
             try:
                 sa = win32security.SECURITY_ATTRIBUTES()
                 sa.SECURITY_DESCRIPTOR = DACL
@@ -155,9 +158,20 @@ class IPCServer:
                 )
                 win32pipe.ConnectNamedPipe(handle, None)
             except Exception as exc:
+                if handle is not None:
+                    try:
+                        win32file.CloseHandle(handle)
+                    except Exception:
+                        pass
                 if not self._stop_event.is_set():
                     logger.error("Named pipe accept error: %s", exc)
                 continue
+            if self._stop_event.is_set():
+                try:
+                    win32file.CloseHandle(handle)
+                except Exception:
+                    pass
+                break
             conn_id = id(handle)
             threading.Thread(
                 target=self._handle_pipe_connection,
@@ -191,28 +205,33 @@ class IPCServer:
     # ------------------------------------------------------------------
 
     def _serve_socket(self) -> None:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", 0))
-            srv.listen(5)
-            srv.settimeout(1.0)
-            port = srv.getsockname()[1]
-            _write_socket_port(port)
-            logger.info("IPC socket listening on 127.0.0.1:%d", port)
-            while not self._stop_event.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                conn_id = id(conn)
-                threading.Thread(
-                    target=self._handle_socket_connection,
-                    args=(conn, conn_id),
-                    daemon=True,
-                ).start()
-        _clear_socket_port()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(5)
+                srv.settimeout(1.0)
+                port = srv.getsockname()[1]
+                _write_socket_port(port)
+                logger.info("IPC socket listening on 127.0.0.1:%d", port)
+                while not self._stop_event.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if self._stop_event.is_set():
+                        conn.close()
+                        break
+                    conn_id = id(conn)
+                    threading.Thread(
+                        target=self._handle_socket_connection,
+                        args=(conn, conn_id),
+                        daemon=True,
+                    ).start()
+        finally:
+            _clear_socket_port()
 
     def _handle_socket_connection(self, conn: socket.socket, conn_id: int) -> None:
         try:

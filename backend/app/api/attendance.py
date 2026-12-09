@@ -104,9 +104,8 @@ def class_window(schedule: LabSchedule, day: date) -> tuple[datetime, datetime]:
         raise HTTPException(409, "This class does not meet on that date.")
     if schedule.schedule_date is None and schedule.weekday is not None and schedule.weekday != day.weekday():
         raise HTTPException(409, "This class does not meet on that weekday.")
-    local = datetime.now().astimezone().tzinfo
-    start = datetime.combine(day, schedule.start_time, local).astimezone(timezone.utc)
-    end = datetime.combine(day, schedule.end_time, local).astimezone(timezone.utc)
+    start = datetime.combine(day, schedule.start_time).astimezone().astimezone(timezone.utc)
+    end = datetime.combine(day, schedule.end_time).astimezone().astimezone(timezone.utc)
     return start, end
 
 
@@ -181,9 +180,12 @@ def attendance_report(db: Session, schedule: LabSchedule, day: date) -> dict:
             status = "LATE" if record["first_seen"] > late_after else "PRESENT"
         students.append({
             "windows_user": user, "display_name": roster.get(user), "status": status,
-            "on_roster": user in roster, **(record or {"first_seen": None, "seat": None, "device_id": None, "seats": []}),
+            "on_roster": user in roster, **(record or {"first_seen": None, "last_seen": None, "signed_in_at": None, "seat": None, "device_id": None, "seats": []}),
         })
     counts = {key: sum(1 for s in students if s["status"] == key) for key in ("PRESENT", "LATE", "ABSENT", "UNEXPECTED")}
+    not_started_count = sum(1 for s in students if s["status"] == "NOT_STARTED")
+    if not_started_count > 0 or now < start:
+        counts["NOT_STARTED"] = not_started_count
     return {
         "schedule_id": schedule.schedule_id, "schedule_name": schedule.schedule_name, "lab_id": schedule.lab_id,
         "date": day.isoformat(), "starts_at": start, "ends_at": end, "in_progress": start <= now < end,

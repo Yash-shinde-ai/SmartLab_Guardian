@@ -1,6 +1,6 @@
 from datetime import date, datetime, time
 
-from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Integer, JSON, String, Time, UniqueConstraint, func, true
+from sqlalchemy import BigInteger, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, Time, UniqueConstraint, func, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..core.database import Base
@@ -101,18 +101,43 @@ class WorkstationStateHistory(Base):
 
 class WebActivity(Base):
     __tablename__ = "web_activity"
+    __table_args__ = (
+        Index("ix_web_activity_device_ts", "device_id", "timestamp"),
+        Index("ix_web_activity_domain_ts", "domain", "timestamp"),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     event_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    visit_id: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, nullable=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
-    device_session_id: Mapped[str] = mapped_column(ForeignKey("device_sessions.session_id"), index=True)
+    device_session_id: Mapped[str | None] = mapped_column(ForeignKey("device_sessions.session_id"), index=True, nullable=True)
     browser: Mapped[str] = mapped_column(String(50), nullable=False)
     domain: Mapped[str | None] = mapped_column(String(255))
     url_path: Mapped[str | None] = mapped_column(String(2048))
+    full_url: Mapped[str | None] = mapped_column(String(2048))
+    page_title: Mapped[str | None] = mapped_column(String(512))
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, default="PAGE_VISIT", server_default="PAGE_VISIT")
+    visit_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    active_duration_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0")
+    inactive_duration_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0")
+    idle_duration_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0")
+    total_duration_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default="0")
+    classification: Mapped[str] = mapped_column(String(32), nullable=False, default="NEUTRAL", server_default="NEUTRAL")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="RECORDED", server_default="RECORDED")
+    subject_username: Mapped[str | None] = mapped_column(String(120))
+    tab_id: Mapped[int | None] = mapped_column(Integer)
+    window_id: Mapped[int | None] = mapped_column(Integer)
+    collector: Mapped[str] = mapped_column(String(32), nullable=False, default="agent_process", server_default="agent_process")
     timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class FileActivity(Base):
     __tablename__ = "file_activity"
+    __table_args__ = (
+        Index("ix_file_activity_device_ts", "device_id", "timestamp"),
+        Index("ix_file_activity_op_ts", "operation", "timestamp"),
+    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     event_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("devices.device_id"), index=True)
@@ -123,6 +148,10 @@ class FileActivity(Base):
     file_extension: Mapped[str] = mapped_column(String(50), nullable=False)
     directory: Mapped[str] = mapped_column(String(2048), nullable=False)
     process_name: Mapped[str | None] = mapped_column(String(255))
+    previous_file_name: Mapped[str | None] = mapped_column(String(255))
+    previous_directory: Mapped[str | None] = mapped_column(String(2048))
+    subject_username: Mapped[str | None] = mapped_column(String(120))
+    source_mechanism: Mapped[str] = mapped_column(String(32), nullable=False, default="watchdog_rdcw", server_default="watchdog_rdcw")
 
 
 class AdminAccount(Base):
@@ -265,6 +294,10 @@ class MonitoringPolicy(Base):
     restricted_applications: Mapped[str] = mapped_column(String(2000), nullable=False, default="")
     restricted_domains: Mapped[str] = mapped_column(String(2000), nullable=False, default="")
     enforce_restrictions: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    capture_full_url: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+    privacy_excluded_domains: Mapped[str] = mapped_column(String(2000), nullable=False, default="", server_default="")
+    web_retention_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30, server_default="30")
+    file_retention_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30, server_default="30")
     presence_required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_by: Mapped[str] = mapped_column(String(36), ForeignKey("admin_accounts.admin_id"), nullable=False)
@@ -516,3 +549,57 @@ class WorkstationVisionState(Base):
     model: Mapped[str | None] = mapped_column(String(80))
     present_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     absent_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class CopilotConversation(Base):
+    """Persistent administrator Copilot conversation scoped to a single owner account."""
+
+    __tablename__ = "copilot_conversations"
+
+    conversation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    admin_id: Mapped[str] = mapped_column(
+        ForeignKey("admin_accounts.admin_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False, default="New conversation")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+        index=True,
+    )
+
+    messages: Mapped[list["CopilotMessage"]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="CopilotMessage.sequence_index",
+    )
+
+
+class CopilotMessage(Base):
+    """Individual ordered turn inside a persistent Copilot conversation."""
+
+    __tablename__ = "copilot_messages"
+
+    message_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("copilot_conversations.conversation_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    sequence_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    role: Mapped[str] = mapped_column(String(20), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    actions_json: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False, default=list)
+    sources_json: Mapped[list[dict[str, object]]] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+
+    conversation: Mapped["CopilotConversation"] = relationship(back_populates="messages")

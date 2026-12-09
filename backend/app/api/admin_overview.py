@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 from starlette.concurrency import run_in_threadpool
 
+from ..core.config import resolve_allowed_origins
 from ..core.database import SessionLocal, require_current_schema
 from ..models.models import (
     AdminAccessEvent, AdminAccount, AdminLabAssignment, AdminNotificationAcknowledgement, AdminSession,
@@ -99,7 +100,7 @@ def overview(db: Session, session: AdminSession) -> dict:
             } if activity else None),
             "latest_decision": ({
                 "state": decision.state, "decision": decision.decision, "recorded_at": utc(decision.recorded_at),
-            } if decision and online and utc(decision.recorded_at) >= now - ONLINE_FOR else None),
+            } if decision and online and utc(decision.recorded_at) >= now - timedelta(seconds=360) else None),
         })
     labs = [
         {"lab_id": lab.lab_id, "name": lab.name, "active": lab.active, "exam_mode": bool(lab.exam_mode),
@@ -145,7 +146,9 @@ def origin_allowed(websocket: WebSocket) -> bool:
     origin = websocket.headers.get("origin")
     if origin is None:
         return True  # Non-browser clients still have to authenticate.
-    allowed = {value.strip() for value in os.getenv("SMARTLAB_DASHBOARD_ORIGINS", "").split(",")}
+    configured = resolve_allowed_origins()
+    extra = {value.strip() for value in os.getenv("SMARTLAB_DASHBOARD_ORIGINS", "").split(",") if value.strip()}
+    allowed = {*configured, *extra}
     parsed = urlsplit(origin)
     host = websocket.headers.get("host", "")
     return (

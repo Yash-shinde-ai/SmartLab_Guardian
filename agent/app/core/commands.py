@@ -46,9 +46,33 @@ class CommandRelay:
     message: Callable[[str], bool] = show_message
     _seen: set[str] = field(default_factory=set)
     _queued: dict[str, dict] = field(default_factory=dict)
+    _pending_reports: dict[str, tuple[str, str]] = field(default_factory=dict)
     _mutex: threading.Lock = field(default_factory=threading.Lock)
 
+    def _deliver_report(self, command_id: str, status: str, result: str) -> bool:
+        try:
+            acknowledged = self.report(command_id, status, result)
+        except Exception:
+            acknowledged = False
+        if acknowledged is False:
+            with self._mutex:
+                self._pending_reports[command_id] = (status, result)
+            return False
+        with self._mutex:
+            self._pending_reports.pop(command_id, None)
+        return True
+
+    def flush_reports(self) -> int:
+        with self._mutex:
+            pending = list(self._pending_reports.items())
+        flushed = 0
+        for command_id, (status, result) in pending:
+            if self._deliver_report(command_id, status, result):
+                flushed += 1
+        return flushed
+
     def receive(self, commands: Any) -> None:
+        self.flush_reports()
         if not isinstance(commands, list):
             return
         for command in commands:
@@ -73,7 +97,7 @@ class CommandRelay:
         except OSError:
             ok = False
         result = ("Screen locked" if kind == "LOCK_SCREEN" else "Shown on screen") if ok else "Not supported on this PC"
-        self.report(command_id, "COMPLETED" if ok else "FAILED", result)
+        self._deliver_report(command_id, "COMPLETED" if ok else "FAILED", result)
 
     def pending(self) -> list[dict]:
         """Hand queued commands to the student UI. They stay queued until the UI reports a result."""
@@ -86,5 +110,5 @@ class CommandRelay:
         with self._mutex:
             if self._queued.pop(command_id, None) is None:
                 return False
-        self.report(command_id, status, result[:255])
+        self._deliver_report(command_id, status, result[:255])
         return True

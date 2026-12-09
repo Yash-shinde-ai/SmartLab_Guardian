@@ -1020,4 +1020,54 @@ describe('ApiClient operational reports', () => {
             expect.objectContaining({ headers: expect.any(Headers) }),
         );
     });
+
+    it('calls fleet and per-device maintenance endpoints cleanly', async () => {
+        const fetchMock = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => [],
+        });
+        vi.stubGlobal('fetch', fetchMock);
+
+        await ApiClient.getMaintenanceRecords({
+            lab_id: 'LAB-1',
+            device_id: 'PC-1',
+            resolution_status: 'OPEN',
+        });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/maintenance?lab_id=LAB-1&device_id=PC-1&resolution_status=OPEN',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+
+        await ApiClient.getDeviceMaintenanceHistory('PC-1', { limit: 20, offset: 0 });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/devices/PC-1/maintenance?limit=20&offset=0',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+
+        await ApiClient.getLatestMaintenance('PC-1');
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/devices/PC-1/maintenance/latest',
+            expect.objectContaining({ headers: expect.any(Headers) }),
+        );
+
+        await ApiClient.createMaintenanceRecord('PC-1', {
+            issue_description: 'Fan',
+            maintenance_date: '2026-12-01T10:00:00Z',
+            action_taken: 'Cleaned',
+            technician_identifier: 'tech-1',
+            resolution_status: 'OPEN',
+        });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/devices/PC-1/maintenance',
+            expect.objectContaining({ method: 'POST' }),
+        );
+
+        await ApiClient.updateMaintenanceRecord('rec-1', { resolution_status: 'RESOLVED' });
+        expect(fetchMock).toHaveBeenLastCalledWith(
+            '/api/v1/maintenance/rec-1',
+            expect.objectContaining({ method: 'PATCH' }),
+        );
+    });
 });

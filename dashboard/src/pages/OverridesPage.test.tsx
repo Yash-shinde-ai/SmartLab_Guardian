@@ -175,6 +175,7 @@ describe('OverridesPage', () => {
 
     const dialog = screen.getByRole('dialog');
     expect(dialog).toHaveTextContent('Confirm Temporary Keep-On Override');
+    expect(dialog).toHaveTextContent(/Action Impact:/i);
     expect(dialog).toHaveTextContent('Deep learning run');
 
     fireEvent.click(within(dialog).getByRole('button', { name: /confirm override/i }));
@@ -217,6 +218,7 @@ describe('OverridesPage', () => {
 
     const dialog = screen.getByRole('dialog');
     expect(dialog).toHaveTextContent('Extend Active Override');
+    expect(dialog).toHaveTextContent(/Action Impact:/i);
     fireEvent.change(within(dialog).getByLabelText(/updated reason/i), {
       target: { value: 'Exam prep extended' },
     });
@@ -309,7 +311,7 @@ describe('OverridesPage', () => {
     expect(screen.getByRole('menuitem', { name: /view details/i })).toBeInTheDocument();
   });
 
-  it('shows real audit history, expired/revoked lifecycle rows, and honest scheduled capability notice', async () => {
+  it('shows real audit history and expired/revoked lifecycle rows without a placeholder scheduled tab', async () => {
     const expired = makeOverride({
       override_id: 'ovr-exp',
       reason: 'Completed lab',
@@ -346,12 +348,7 @@ describe('OverridesPage', () => {
     render(<OverridesPage />);
     await waitFor(() => screen.getByText('No active overrides'));
 
-    // Scheduled tab shows explicit unsupported-capability notice instead of fake data
-    fireEvent.click(screen.getByRole('tab', { name: /scheduled overrides/i }));
-    expect(
-      screen.getByText(/future-start scheduled overrides not supported by current backend/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText('No scheduled overrides')).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /scheduled overrides/i })).toBeNull();
 
     // Audit & History tab shows real override lifecycle + authorization audit events
     fireEvent.click(screen.getByRole('tab', { name: /history & audit log/i }));
@@ -363,5 +360,37 @@ describe('OverridesPage', () => {
     expect(screen.getByText('ALLOWED')).toBeInTheDocument();
     expect(screen.getByText('DENIED')).toBeInTheDocument();
     expect(screen.queryByText('AUD-001')).toBeNull();
+  });
+
+  it('filters and sorts active overrides by search query, laboratory, and expiry order', async () => {
+    const ov1 = makeOverride({
+      override_id: 'ovr-filter-1',
+      device_id: 'PC-01',
+      reason: 'GPU calibration',
+      expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+    });
+    const ov2 = makeOverride({
+      override_id: 'ovr-filter-2',
+      device_id: 'PC-02',
+      reason: 'Database backup',
+      expires_at: new Date(Date.now() + 120 * 60_000).toISOString(),
+    });
+    getDeviceOverridesMock.mockResolvedValueOnce([ov1]).mockResolvedValueOnce([ov2]);
+
+    render(<OverridesPage />);
+    await waitFor(() => screen.getByText('GPU calibration'));
+    expect(screen.getByText('Database backup')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Sort active overrides'), {
+      target: { value: 'expiry_desc' },
+    });
+    const rowsAfterSort = within(screen.getByRole('table')).getAllByRole('row');
+    expect(rowsAfterSort[1]).toHaveTextContent('Database backup');
+
+    fireEvent.change(screen.getByLabelText('Filter active overrides'), {
+      target: { value: 'calibration' },
+    });
+    expect(screen.getByText('GPU calibration')).toBeInTheDocument();
+    expect(screen.queryByText('Database backup')).toBeNull();
   });
 });

@@ -32,7 +32,10 @@ GET_VISION_CONFIG / VISION_REPORT → webcam sampling handed to the UI in servic
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -64,8 +67,9 @@ from ..monitoring.applications import ApplicationMonitor, RestrictedApplicationM
 from ..monitoring.file_activity import FileActivityMonitor
 from ..monitoring.sessions import ApplicationSessionManager
 from ..monitoring.telemetry import SystemTelemetry, TelemetrySnapshot
-from ..monitoring.web_activity import WebActivityMonitor
-from ..monitoring.windows_sessions import SessionWatcher
+from ..monitoring.browser_bridge import BrowserExtensionBridge
+from ..monitoring.web_activity import BrowserSessionReconciler, WebActivityMonitor, domain_matches
+from ..monitoring.windows_sessions import SessionWatcher, workstation_locked
 from ..monitoring.presence import (
     PresenceProvider,
     PresenceProviderType,
@@ -152,9 +156,12 @@ class AgentCore:
             self.client,
             presence_provider=self.presence_provider,
             device_session_id=self.device_session_id,
+            interactive_session=interactive_session,
         )
         self._last_decision = None
-        self._last_control: dict[str, Any] | None = None
+        self._last_control: dict[str, Any] | None = (
+            self.client.cached_control_snapshot() if hasattr(self.client, "cached_control_snapshot") else None
+        )
         self.session_watcher = SessionWatcher(watch_lock=interactive_session)
         self.content_guard = ContentGuard(config.enforcement_enabled)
         self.commands = CommandRelay(
@@ -175,6 +182,21 @@ class AgentCore:
             else ReportedVision(config.vision_enabled, interval=config.vision_interval)
         )
         self._last_decision_at = 0.0
+        self._active_session_path = config.buffer_path.with_name("active_device_session.json")
+        self._last_session_touch_mono = 0.0
+        self._applications_helper = ApplicationMonitor()
+        self._user_activity_helper = UserActivityMonitor()
+        self.browser_reconciler = BrowserSessionReconciler(
+            device_id=self.identity.device_id,
+            state_path=config.buffer_path.with_name("browser_sessions.json"),
+            emit_event=self._emit_extension_web_event,
+            get_session_id=lambda: self.device_session_id,
+            get_username=self._current_windows_username,
+            get_idle_seconds=self._current_idle_seconds,
+            is_locked=lambda: bool(workstation_locked()) if self.interactive_session else False,
+            get_policy=self._current_browser_policy,
+        )
+        self.browser_bridge: BrowserExtensionBridge | None = None
         self.file_activity: FileActivityMonitor | None = None
         self.ipc_server = IPCServer(self._build_ipc_handlers())
 
@@ -499,10 +521,153 @@ class AgentCore:
             self._device_registered = False
             self._device_session_confirmed = False
 
-    def _send_file_activity(self, event: Any) -> None:
-        if not self._is_backend_authenticated():
+    def _current_windows_username(self) -> str | None:
+        if not self.interactive_session:
+            return None
+        try:
+            return self._applications_helper.active_session_username()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _current_idle_seconds(self) -> float | None:
+        if not self.interactive_session:
+            return None
+        try:
+            return getattr(self._user_activity_helper.current_state(), "idle_seconds", None)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _current_browser_policy(self) -> dict[str, Any]:
+        control = self._last_control
+        if not isinstance(control, dict) and hasattr(self.client, "cached_control_snapshot"):
+            control = self.client.cached_control_snapshot()
+        control = control if isinstance(control, dict) else {}
+        rules = control.get("restrictions") if isinstance(control.get("restrictions"), dict) else {}
+        policy = control.get("policy") if isinstance(control.get("policy"), dict) else {}
+        raw_domains = rules.get("domains") if rules.get("domains") is not None else policy.get("restricted_domains")
+        restricted_domains = [str(item).strip().lower() for item in (raw_domains or []) if str(item).strip()]
+        raw_excluded = policy.get("privacy_excluded_domains")
+        excluded_domains = [str(item).strip().lower() for item in (raw_excluded or []) if str(item).strip()]
+        return {
+            "restricted_domains": restricted_domains,
+            "enforce": bool(rules.get("enforce")),
+            "exam_mode": bool(control.get("exam_mode")),
+            "policy_version": policy.get("version"),
+            "capture_full_url": policy.get("capture_full_url", True) is not False,
+            "privacy_excluded_domains": excluded_domains,
+            "web_monitor_enabled": bool(self.config.web_monitor_enabled),
+            "device_id": self.identity.device_id,
+        }
+
+    def _browser_bridge_status(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "agent_version": AGENT_VERSION,
+            "device_id": self.identity.device_id,
+            "lab_name": self.identity.lab_name,
+            "device_session_id": self.device_session_id if self._device_session_confirmed else None,
+            "authenticated": self._is_backend_authenticated(),
+            "mode_state": str(self.mode_manager.state),
+            "web_monitor_enabled": bool(self.config.web_monitor_enabled),
+        }
+
+    def _emit_extension_web_event(self, payload: dict[str, Any]) -> None:
+        if getattr(self.client, "is_auth_blocked", False):
             return
-        self.client.send_file_activity(event.as_dict())
+        if self._is_backend_authenticated():
+            self.client.send_web_activity(payload)
+            self._sync_auth_from_client()
+        elif bool(getattr(self.client, "has_device_token", False)) and hasattr(self.client, "buffer"):
+            self.client.buffer.append("web_activity", payload)
+
+    def _handle_extension_violation(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.mode_manager.state is ModeState.ADMIN_ACTIVE:
+            return {"status": "suppressed_admin_mode"}
+        domain = str(payload.get("domain") or "").strip().lower().rstrip(".")
+        blocked = bool(payload.get("blocked", False))
+        event_id = str(payload.get("event_id") or uuid.uuid4())
+        policy = self._current_browser_policy()
+        if not domain_matches(domain, policy.get("restricted_domains") or ()):
+            return {"status": "not_restricted"}
+        if getattr(self.client, "is_auth_blocked", False):
+            return {"status": "auth_blocked"}
+        detail_prefix = "During exam - " if policy.get("exam_mode") else ""
+        detail_suffix = " (blocked)" if blocked else ""
+        event_payload = {
+            "event_id": event_id,
+            "device_id": self.identity.device_id,
+            "kind": "RESTRICTED_WEBSITE",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "detail": f"{detail_prefix}Restricted website: {domain}{detail_suffix}",
+            "subject": domain,
+            "action_taken": "BLOCKED" if blocked else "NONE",
+            "severity": "HIGH" if policy.get("exam_mode") else "WARNING",
+            "windows_user": self._current_windows_username(),
+        }
+        if self._is_backend_authenticated():
+            self.client.send_security_event(event_payload)
+            self._sync_auth_from_client()
+        elif bool(getattr(self.client, "has_device_token", False)) and hasattr(self.client, "buffer"):
+            self.client.buffer.append("workstation_security_event", event_payload)
+        return {"status": "accepted", "event_id": event_id}
+
+    def _persist_active_device_session(self) -> None:
+        if not self._device_session_confirmed:
+            return
+        now_ts = time.time()
+        self._last_session_touch_mono = time.monotonic()
+        tmp_path = self._active_session_path.with_name(
+            f"{self._active_session_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            self._active_session_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(
+                json.dumps({"session_id": self.device_session_id, "last_seen_at": now_ts}, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self._active_session_path)
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _clear_active_device_session(self) -> None:
+        try:
+            self._active_session_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _reconcile_interrupted_device_session(self) -> None:
+        try:
+            raw = json.loads(self._active_session_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return
+        self._clear_active_device_session()
+        if not isinstance(raw, dict):
+            return
+        prev_session_id = str(raw.get("session_id") or "").strip()
+        if not prev_session_id or prev_session_id == self.device_session_id:
+            return
+        try:
+            ended_at = float(raw.get("last_seen_at") or time.time())
+        except (TypeError, ValueError):
+            ended_at = time.time()
+        if hasattr(self.client, "buffer"):
+            self.client.buffer.append(
+                "device_session_end",
+                {"session_id": prev_session_id, "ended_at": ended_at, "status": "interrupted"},
+            )
+
+    def _send_file_activity(self, event: Any) -> None:
+        if getattr(self.client, "is_auth_blocked", False):
+            return
+        payload = event.as_dict()
+        if self._is_backend_authenticated():
+            self.client.send_file_activity(payload)
+            self._sync_auth_from_client()
+        elif bool(getattr(self.client, "has_device_token", False)) and hasattr(self.client, "buffer"):
+            self.client.buffer.append("file_activity", payload)
 
     def _ensure_backend_session(self) -> None:
         import logging
@@ -547,9 +712,11 @@ class AgentCore:
                 self._device_session_confirmed = True
                 self._session_retry_failures = 0
                 self._next_session_retry_at = 0.0
+                self._persist_active_device_session()
             elif not isinstance(self.client, BackendClient):
                 # Test doubles may not return a session string
                 self._device_session_confirmed = True
+                self._persist_active_device_session()
             else:
                 failures = getattr(self, "_session_retry_failures", 0)
                 delay = 0.0 if failures == 0 else min(60.0, 5.0 * (2 ** (failures - 1)))
@@ -564,6 +731,8 @@ class AgentCore:
             current_state=str(self.mode_manager.state),
             agent_mode=str(self.mode_manager.agent_mode),
         )
+        self._reconcile_interrupted_device_session()
+        self.browser_reconciler.reconcile_interrupted()
         self._ensure_backend_session()
         if self._is_backend_authenticated() and hasattr(self.client, "send_heartbeat"):
             self.client.send_heartbeat({
@@ -573,15 +742,36 @@ class AgentCore:
                 "timestamp": time.time(),
             })
             self._sync_auth_from_client()
+        combined_excludes = (
+            tuple(dict.fromkeys([*self.config.file_monitor_excludes, *FileActivityMonitor.DEFAULT_NOISE_EXCLUDES]))
+            if self.config.file_monitor_paths
+            else self.config.file_monitor_excludes
+        )
         self.file_activity = FileActivityMonitor(
             self.config.file_monitor_enabled,
             self.config.file_monitor_paths,
-            self.config.file_monitor_excludes,
+            combined_excludes,
             self.identity.device_id,
             self.device_session_id,
             self._send_file_activity,
+            session_id_provider=lambda: self.device_session_id,
+            username_provider=self._current_windows_username,
         )
         self.file_activity.start()
+        if getattr(self.config, "browser_bridge_enabled", True):
+            bridge = BrowserExtensionBridge(
+                port=int(getattr(self.config, "browser_bridge_port", 8765)),
+                reconciler=self.browser_reconciler,
+                get_status=self._browser_bridge_status,
+                get_policy=self._current_browser_policy,
+                on_violation=self._handle_extension_violation,
+            )
+            try:
+                bridge.start()
+                self.browser_bridge = bridge
+            except OSError as exc:
+                core_logger = logging.getLogger("agent.core")
+                core_logger.warning("Could not bind browser extension bridge on loopback: %s", exc)
         self.ipc_server.start()
         if hasattr(self.presence_provider, "start"):
             try:
@@ -597,7 +787,7 @@ class AgentCore:
         activity = UserActivityMonitor()
         applications = ApplicationMonitor()
         web_activity = WebActivityMonitor(self.config.web_monitor_enabled)
-        restricted_policy_refresh_at = 0.0
+        restricted_policy_refresh_at: float | None = None
         try:
             self.start()
             while not self.stop_event.is_set():
@@ -655,11 +845,18 @@ class AgentCore:
                     if closed and self._is_backend_authenticated():
                         self._send_application_session(closed)
                         self._sync_auth_from_client()
-                    if self._device_session_confirmed and self._is_backend_authenticated():
+                    if (
+                        self._device_session_confirmed
+                        and self._is_backend_authenticated()
+                        and not self.browser_reconciler.has_recent_extension_activity()
+                        and self.browser_reconciler.active_visit_count == 0
+                    ):
                         web_event = web_activity.collect(self.identity.device_id, self.device_session_id)
                         if web_event:
                             self.client.send_web_activity(web_event.as_dict())
                             self._sync_auth_from_client()
+                    if self._device_session_confirmed and time.monotonic() - self._last_session_touch_mono >= 60.0:
+                        self._persist_active_device_session()
                 except Exception as e:
                     core_logger.warning("Application/web activity tracking failed: %s", e)
 
@@ -673,7 +870,7 @@ class AgentCore:
                     )
                     if can_monitor_restricted_apps:
                         now_monotonic = time.monotonic()
-                        if now_monotonic - restricted_policy_refresh_at >= 300:
+                        if restricted_policy_refresh_at is None or now_monotonic - restricted_policy_refresh_at >= 300:
                             try:
                                 policies = self.client.fetch_restricted_applications()
                                 if policies is not None:
@@ -684,12 +881,15 @@ class AgentCore:
                                 restricted_policy_refresh_at = now_monotonic
                         if self.mode_manager.state is ModeState.USER:
                             try:
+                                control_apps = self._control_restricted_app_names()
                                 violations = self.restricted_application_monitor.collect_violations(
                                     applications.running_processes(),
                                     applications.active_session_username(),
                                     student_mode=True,
                                 )
                                 for violation in violations:
+                                    if violation["process_name"].strip().lower() in control_apps:
+                                        continue
                                     self.client.send_security_event({
                                         "event_id": str(uuid.uuid4()),
                                         "event_type": "APP_VIOLATION",
@@ -737,6 +937,8 @@ class AgentCore:
                         "cpu_percent": snapshot.cpu_percent if snapshot else None,
                         "memory_percent": snapshot.memory_percent if snapshot else None,
                         "disk_percent": snapshot.disk_percent if snapshot else None,
+                        "online": False,
+                        "policy_known": False,
                     }
                     try:
                         context = WorkstationContext(**context_kwargs)
@@ -910,12 +1112,22 @@ class AgentCore:
             "recorded_at": datetime.now(timezone.utc).isoformat(), **fields,
         })
 
+    def _control_restricted_app_names(self) -> set[str]:
+        control = self._last_control or {}
+        rules = control.get("restrictions")
+        raw_apps = rules.get("applications") if isinstance(rules, dict) else None
+        if raw_apps is None and isinstance(control.get("policy"), dict):
+            raw_apps = control["policy"].get("restricted_applications")
+        return {str(name).strip().casefold() for name in (raw_apps or []) if str(name).strip()}
+
     def check_security(self) -> None:
         """Report sign-in changes and restricted applications. Never raises into the main loop."""
         try:
             if self.config.session_monitor_enabled:
                 for event in self.session_watcher.poll():
                     self._security_event(event.kind, windows_user=event.windows_user)
+            if self.mode_manager.state is not ModeState.USER:
+                return
             control = self._last_control or {}
             rules = control.get("restrictions")
             if isinstance(rules, dict):
@@ -951,6 +1163,16 @@ class AgentCore:
             except Exception as e:
                 import logging
                 logging.getLogger("agent.core").debug(f"Exception stopping presence provider: {e}")
+        if self.browser_bridge is not None:
+            try:
+                self.browser_bridge.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Exception stopping browser bridge: %s", exc)
+            self.browser_bridge = None
+        try:
+            self.browser_reconciler.close_all_active()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Exception closing active browser visits: %s", exc)
         if self.file_activity:
             self.file_activity.stop()
         closed = self.sessions.finish(time.time())
@@ -961,6 +1183,7 @@ class AgentCore:
                 self.device_session_id,
                 {"ended_at": datetime.now(timezone.utc).timestamp(), "status": "stopped"},
             )
+        self._clear_active_device_session()
         if self._is_backend_authenticated():
             self.client.flush(max_attempts=1)
         self.client.close()

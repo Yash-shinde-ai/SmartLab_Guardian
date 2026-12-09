@@ -77,6 +77,12 @@ def _diagnostic_endpoint(path: str) -> str:
         return "/api/v1/device-sessions/{session_id}/end"
     if path.startswith("/api/v1/admin/access-attempt/") and path.endswith("/cancel"):
         return "/api/v1/admin/access-attempt/{event_id}/cancel"
+    if path.startswith("/api/v1/agent/"):
+        if "/commands/" in path and path.endswith("/result"):
+            return "/api/v1/agent/{device_id}/commands/{command_id}/result"
+        suffix = path.rsplit("/", 1)[-1]
+        if suffix in {"shutdown", "security-events", "control"}:
+            return f"/api/v1/agent/{{device_id}}/{suffix}"
     if path.startswith("/api/v1/workstation-enrollments/"):
         suffix = path.rsplit("/", 1)[-1]
         if suffix in {"exchange", "confirm", "retry"}:
@@ -105,6 +111,7 @@ class BackendClient:
         self.buffer = buffer
         self.restricted_applications_cache_path = buffer.path.with_name("restricted-applications.json")
         self.restricted_applications_debounce_path = buffer.path.with_name("restricted-applications-debounce.json")
+        self.control_snapshot_cache_path = buffer.path.with_name("control-snapshot.json")
         self._restricted_applications_cache = self._read_restricted_applications_cache()
         self.timeout = timeout
         self._agent_token = agent_token.strip()
@@ -581,6 +588,7 @@ class BackendClient:
             if (
                 buffer_on_failure
                 and e.response.status_code not in _PERMANENT_CLIENT_ERRORS
+                and not (e.response.status_code == 409 and event_type in {"shutdown_event", "command_result"})
                 and not self.buffer.append(event_type, payload)
             ):
                 logger.error("Event buffer is full", extra={"event_type": event_type})
@@ -780,11 +788,54 @@ class BackendClient:
                 params={"event_id": event_id} if event_id else None,
                 headers=self._device_headers(),
             )
+            self._last_status_code = response.status_code
             response.raise_for_status()
             result = response.json()
-            return result if isinstance(result, dict) else None
-        except (httpx.HTTPError, OSError, ValueError):
+            if not isinstance(result, dict):
+                return None
+            self._write_control_snapshot_cache(result)
+            self._record_recoverable_success(device_authenticated=True)
+            return result
+        except httpx.HTTPStatusError as exc:
+            self._last_status_code = exc.response.status_code
+            self._log_delivery_failure("GET", path, exc.response.status_code, exc.response)
+            if exc.response.status_code in _AUTH_REJECTION_CODES:
+                self._latch_auth_failure(
+                    f"Device authentication failed (HTTP {exc.response.status_code}) on control snapshot; stopping protected requests.",
+                    status_code=exc.response.status_code,
+                    token=self._device_token,
+                )
+            elif exc.response.status_code in {408, 425, 429} or exc.response.status_code >= 500:
+                self._record_recoverable_failure("Backend unavailable during control snapshot fetch; retrying.")
             return None
+        except (httpx.HTTPError, OSError, ValueError):
+            self._log_delivery_failure("GET", path, None)
+            self._record_recoverable_failure("Backend unavailable during control snapshot fetch; retrying.")
+            return None
+
+    def cached_control_snapshot(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self.control_snapshot_cache_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _write_control_snapshot_cache(self, control: dict[str, Any]) -> None:
+        sanitized = {
+            "restrictions": control.get("restrictions"),
+            "policy": control.get("policy"),
+            "exam_mode": bool(control.get("exam_mode")),
+        }
+        tmp_path = self.control_snapshot_cache_path.with_suffix(".tmp")
+        try:
+            self.control_snapshot_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json.dumps(sanitized, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp_path, self.control_snapshot_cache_path)
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _agent_call(self, method: str, device_id: str, suffix: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Direct, unbuffered call: interactive features need an answer now or a clear failure."""
@@ -804,9 +855,24 @@ class BackendClient:
         except (httpx.HTTPError, OSError, ValueError):
             return None
 
+    @property
+    def last_status_code(self) -> int | None:
+        return self._last_status_code
+
     def command_result(self, device_id: str, command_id: str, status: str, result: str | None = None) -> bool:
         suffix = f"/commands/{quote(command_id, safe='')}/result"
-        return self._agent_call("POST", device_id, suffix, {"status": status, "result": (result or "")[:255] or None}) is not None
+        path = f"/api/v1/agent/{quote(device_id, safe='')}{suffix}"
+        wire_payload = {"status": status, "result": (result or "")[:255] or None}
+        if self._post(path, wire_payload, "command_result", buffer_on_failure=False, include_event_id=False):
+            return True
+        if (
+            self._last_status_code not in _PERMANENT_CLIENT_ERRORS
+            and self._last_status_code not in {404, 409}
+        ):
+            buffered_payload = {"device_id": device_id, "command_id": command_id, **wire_payload}
+            if not self.buffer.append("command_result", buffered_payload):
+                logger.error("Event buffer is full", extra={"event_type": "command_result"})
+        return False
 
     def raise_hand(self, device_id: str, windows_user: str | None, message: str | None) -> dict[str, Any] | None:
         return self._agent_call("POST", device_id, "/help-requests", {"windows_user": windows_user, "message": message})
@@ -890,6 +956,13 @@ class BackendClient:
         return self._post(f"/api/v1/device-sessions/{session_id}/end", {"session_id": session_id, **payload}, "device_session_end")
 
     def send_shutdown_event(self, payload: dict[str, Any]) -> bool:
+        device_id = str(payload.get("device_id") or "").strip()
+        if device_id:
+            return self._post(
+                f"/api/v1/agent/{quote(device_id, safe='')}/shutdown",
+                payload,
+                "shutdown_event",
+            )
         return self._post("/api/v1/shutdown-events", payload, "shutdown_event")
 
     def send_decision(self, payload: dict[str, Any]) -> bool:
@@ -936,6 +1009,7 @@ class BackendClient:
             if (
                 buffer_on_failure
                 and e.response.status_code not in _PERMANENT_CLIENT_ERRORS
+                and not (e.response.status_code == 409 and event_type in {"shutdown_event", "command_result"})
                 and not self.buffer.append(event_type, payload)
             ):
                 logger.error("Event buffer is full", extra={"event_type": event_type})
@@ -976,6 +1050,15 @@ class BackendClient:
             }.get(event_type)
             if event_type == "device_session_end":
                 path = f"/api/v1/device-sessions/{event['payload']['session_id']}/end"
+            if event_type == "command_result" and isinstance(event.get("payload"), dict):
+                cmd_device = str(event["payload"].get("device_id") or "").strip()
+                cmd_id = str(event["payload"].get("command_id") or "").strip()
+                if cmd_device and cmd_id:
+                    path = f"/api/v1/agent/{quote(cmd_device, safe='')}/commands/{quote(cmd_id, safe='')}/result"
+            if event_type == "shutdown_event" and isinstance(event.get("payload"), dict):
+                device_id = str(event["payload"].get("device_id") or "").strip()
+                if device_id:
+                    path = f"/api/v1/agent/{quote(device_id, safe='')}/shutdown"
             if event_type == "workstation_security_event" or (
                 event_type == "security_event"
                 and isinstance(event.get("payload"), dict)
@@ -991,10 +1074,18 @@ class BackendClient:
                     payload["replayed"] = True
                 if event_type == "device_session_end":
                     payload = {key: value for key, value in payload.items() if key != "session_id"}
+                if event_type == "command_result":
+                    payload = {"status": payload.get("status"), "result": payload.get("result")}
                 if event_type == "device_session_start":
                     success = self._request("POST", path, payload, event_type, buffer_on_failure=False) is not None
                 else:
-                    success = self._post(path, payload, event_type, buffer_on_failure=False)
+                    success = self._post(
+                        path,
+                        payload,
+                        event_type,
+                        buffer_on_failure=False,
+                        include_event_id=(event_type != "command_result"),
+                    )
                 if success:
                     sent += 1
                     self.buffer.remove(event.get("event_id", ""))
@@ -1005,12 +1096,15 @@ class BackendClient:
                     # Do not delete buffered events or replay further on 401/403; wait for valid re-enrollment.
                     return sent
                 session_ref = event.get("payload", {}).get("device_session_id") or event.get("payload", {}).get("session_id")
+                unrecoverable_conflict = self._last_status_code == 409
                 unrecoverable_404 = (
                     self._last_status_code == 404
-                    and event_type in {"web_activity", "file_activity", "device_session_end"}
-                    and session_ref not in pending_session_starts
+                    and (
+                        (event_type in {"web_activity", "file_activity", "device_session_end"} and session_ref not in pending_session_starts)
+                        or event_type in {"command_result", "shutdown_event"}
+                    )
                 )
-                if self._last_status_code in _PERMANENT_CLIENT_ERRORS or unrecoverable_404:
+                if self._last_status_code in _PERMANENT_CLIENT_ERRORS or unrecoverable_conflict or unrecoverable_404:
                     logger.warning(
                         "Dropping permanently rejected buffered %s event %s (status=%d)",
                         event_type,

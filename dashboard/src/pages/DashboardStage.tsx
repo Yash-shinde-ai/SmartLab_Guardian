@@ -75,8 +75,8 @@ function Tile({ icon: Icon, label, value, tone = 'glass' }: {
 
 const pills = [
   { to: '/computers', icon: Monitor, label: 'Workstations' },
-  { to: '/lab-view', icon: Building2, label: 'Lab View' },
-  { to: '/command-center', icon: RadioTower, label: 'Command Center' },
+  { to: '/labs', icon: Building2, label: 'Labs & Seat Map' },
+  { to: '/labs?tab=command', icon: RadioTower, label: 'Command Center' },
   { to: '/attendance', icon: ClipboardCheck, label: 'Attendance' },
   { to: '/schedules', icon: CalendarDays, label: 'Schedules' },
 ];
@@ -187,7 +187,7 @@ export function DashboardStage() {
                       <td><span className={`sg-dot-label ${deviceState(device).replace(' ', '-').toLowerCase()}`}>{deviceState(device)}</span></td>
                       <td>{device.latest_telemetry && device.online ? `${device.latest_telemetry.cpu_percent.toFixed(1)}%` : '—'}</td>
                       <td>{device.latest_telemetry && device.online ? `${device.latest_telemetry.memory_percent.toFixed(0)}%` : '—'}</td>
-                      <td>{device.latest_telemetry ? `${device.latest_telemetry.disk_percent.toFixed(0)}%` : '—'}</td>
+                      <td>{device.latest_telemetry && device.online ? `${device.latest_telemetry.disk_percent.toFixed(0)}%` : '—'}</td>
                       <td>{relative(device.last_seen_at)}</td>
                     </tr>
                   ))}
@@ -220,7 +220,7 @@ export function DashboardStage() {
                 </Link>
               )) : <p className="sg-feed-empty">No hands raised right now.</p>)}
               {tab === 'offline' && (devices.some(d => !d.online) ? devices.filter(d => !d.online).slice(0, 10).map(device => (
-                <Link key={device.device_id} to="/computers" className="sg-feed-card off">
+                <Link key={device.device_id} to={`/computers?lab=${encodeURIComponent(device.lab_id || device.lab_name)}`} className="sg-feed-card off">
                   <div className="sg-feed-icon"><MonitorOff size={22} /></div>
                   <div><small>Last seen {relative(device.last_seen_at)}</small><strong>{device.pc_number}</strong><span>{device.lab_name}</span></div>
                   <em>OFF</em>

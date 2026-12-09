@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
-  Ban, Camera, CameraOff, Check, ClipboardCheck, Clock, Copy, Download, GraduationCap, Hand, KeyRound, Lock, Megaphone,
-  Monitor, RefreshCw, Send, ShieldCheck, Timer, UserCheck, UserPlus, Users, UserX,
+  Camera, CameraOff, Check, ClipboardCheck, Clock, Download, GraduationCap, Hand, Lock, Megaphone,
+  Monitor, Send, ShieldCheck, Timer, UserCheck, Users, UserX,
 } from 'lucide-react';
 import {
   DataTable, Notice, OverviewNotice, Page, Panel, Pill, StatCard, Stats, StatusPill, relative, timestamp, useAction,
@@ -12,7 +12,7 @@ import { ApiClient } from '../services/api';
 import { useOverview } from '../services/live';
 import { useSession } from '../services/session';
 import { hasOperationalAccess } from '../utils/roles';
-import type { AttendanceReport, CommandKind, HelpRequest, IssuedCredential, LiveDevice, LiveLab, RosterEntry, Schedule, VisionSignal } from '../types/live';
+import type { AttendanceReport, CommandKind, HelpRequest, LiveDevice, LiveLab, RosterEntry, Schedule, VisionSignal } from '../types/live';
 
 function canManage(role: string) {
   return role === 'SUPER_ADMIN' || role === 'LAB_ADMIN';
@@ -181,7 +181,7 @@ export function CommandCenterPage() {
             </div>
             <div className="sg-form-actions">
               <button type="submit" className="sg-btn primary" disabled={send.busy || !lab || !message.trim()}><Megaphone size={16} />Send message</button>
-              <button type="button" className="sg-btn danger" disabled={send.busy || !lab} onClick={() => void dispatch('LOCK_SCREEN')}><Lock size={16} />Lock screens</button>
+              <button type="button" className="sg-btn danger" disabled={send.busy || !lab || (!whole && selected.size === 0)} onClick={() => void dispatch('LOCK_SCREEN')}><Lock size={16} />Lock screens</button>
             </div>
           </form>
           <Notice error={send.error} />
@@ -212,6 +212,9 @@ export function CommandCenterPage() {
           {!manage && <p className="sg-muted">Only lab administrators can start or end an exam.</p>}
           {examDraft && (
             <form className="sg-form" style={{ marginTop: 16 }} onSubmit={saveExam}>
+              <div className="wide" style={{ fontWeight: 600 }}>
+                Configure Exam Mode for {labs.find(item => item.lab_id === examDraft.lab)?.name ?? examDraft.lab}
+              </div>
               <label className="wide">Block these applications (process names)<textarea rows={2} value={examDraft.apps} placeholder="chrome.exe, discord.exe, whatsapp.exe"
                 onChange={event => setExamDraft({ ...examDraft, apps: event.target.value })} /></label>
               <label className="wide">Block these websites<textarea rows={2} value={examDraft.sites} placeholder="chat.openai.com, gemini.google.com, web.whatsapp.com"
@@ -260,13 +263,18 @@ export function CommandCenterPage() {
 /* Raise Hand help queue                                              */
 /* ------------------------------------------------------------------ */
 
+function parseUtcTimestamp(iso: string): number {
+  const normalized = /(?:Z|[+-]\d{2}:\d{2})$/.test(iso) ? iso : `${iso}Z`;
+  return Date.parse(normalized);
+}
+
 function HelpCard({ item, busy, onStep }: { item: HelpRequest; busy: boolean; onStep: (step: 'acknowledge' | 'resolve') => void }) {
   const [, tick] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(() => tick(value => value + 1), 1000);
     return () => window.clearInterval(timer);
   }, []);
-  const seconds = Math.round((Date.now() - new Date(item.created_at).getTime()) / 1000);
+  const seconds = Math.round((Date.now() - parseUtcTimestamp(item.created_at)) / 1000);
   const urgent = item.status === 'OPEN' && seconds > 300;
   return (
     <article className={`sg-help-card${item.status === 'ACKNOWLEDGED' ? ' ack' : ''}${urgent ? ' urgent' : ''}`}>
@@ -287,7 +295,7 @@ function HelpCard({ item, busy, onStep }: { item: HelpRequest; busy: boolean; on
 export function HelpQueuePage() {
   const session = useSession();
   const operational = hasOperationalAccess(session.role);
-  const { snapshot } = useOverview(operational);
+  const { snapshot, refresh: refreshOverview } = useOverview(operational);
   const loadOpen = useCallback(
     (signal: AbortSignal) => operational ? Promise.resolve(null as HelpRequest[] | null) : ApiClient.helpRequests('open', signal),
     [operational],
@@ -295,7 +303,7 @@ export function HelpQueuePage() {
   const loadHistory = useCallback((signal: AbortSignal) => ApiClient.helpRequests('all', signal), []);
   const openFeed = useResource(loadOpen, 5000);
   const history = useResource(loadHistory, 15000);
-  const action = useAction(() => { openFeed.refresh(); history.refresh(); });
+  const action = useAction(() => { openFeed.refresh(); history.refresh(); refreshOverview(); });
   const queue = operational ? (snapshot?.help_queue ?? []) : (openFeed.data ?? []);
   const waitingNow = queue.filter(item => item.status === 'OPEN');
   const resolved = (history.data ?? []).filter(item => item.status === 'RESOLVED' && item.acknowledged_at);
@@ -304,7 +312,7 @@ export function HelpQueuePage() {
     : null;
   return (
     <Page section="Classroom" title="Help Queue"
-      detail="Students press Raise hand on their PC. Requests appear here live, oldest first, and the seat glows on the Lab View.">
+      detail="Students press Raise hand on their PC. Requests appear here live, oldest first, and the seat glows on Labs & Seat Map.">
       <OverviewNotice />
       <Stats>
         <StatCard icon={Hand} tone="amber" label="Waiting" value={waitingNow.length} />
@@ -480,6 +488,7 @@ export function VisionPage() {
   const manage = canManage(session.role);
   const data = vision.data;
   const signals = (data?.devices ?? []).map(device => device.vision).filter((signal): signal is VisionSignal => Boolean(signal?.fresh));
+  const reportingCameras = signals.filter(s => s.camera_status !== 'UNAVAILABLE' && s.camera_status !== 'BLOCKED');
   return (
     <Page section="Classroom" title="Webcam Vision"
       detail="Seat presence from each PC's webcam, analysed on the PC itself. No images or video ever leave the workstation.">
@@ -488,7 +497,7 @@ export function VisionPage() {
         (seat occupied, people count, camera covered), and students see a "camera active" notice while it runs.
       </p>
       <Stats>
-        <StatCard icon={Camera} tone="blue" label="Cameras reporting" value={signals.length} />
+        <StatCard icon={Camera} tone="blue" label="Cameras reporting" value={reportingCameras.length} />
         <StatCard icon={UserCheck} tone="green" label="Seats occupied" value={signals.filter(s => s.person_present).length} />
         <StatCard icon={Users} tone="red" label="Crowded seats" value={signals.filter(s => (s.people_count ?? 0) > 1).length} />
         <StatCard icon={CameraOff} tone="amber" label="Cameras covered" value={signals.filter(s => s.camera_status === 'BLOCKED').length} />
@@ -534,121 +543,8 @@ export function VisionPage() {
           <p>Each PC runs a detector on its own camera frames. The built-in detector is OpenCV face detection, a baseline.
             To use your own model, install it on the PC and set <code>SMARTLAB_VISION_DETECTOR=package.module:ClassName</code>.
             The class receives a frame and returns whether a person is present, how many people, and a confidence.</p>
-          <p className="sg-muted">Empty seats during an exam alert after {data ? Math.round(data.absence_limit_seconds / 60 * 10) / 10 : 2} minutes. See docs/VISION.md for the model interface.</p>
+          <p className="sg-muted">Empty seats during an exam alert after {data ? Math.round(data.absence_limit_seconds / 60 * 10) / 10 : 2} minutes.</p>
         </div>
-      </Panel>
-    </Page>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* Workstation enrollment                                             */
-/* ------------------------------------------------------------------ */
-
-function CredentialPanel({ issued, onClose }: { issued: IssuedCredential; onClose: () => void }) {
-  const [copied, setCopied] = useState('');
-  const env = Object.entries(issued.agent_config).map(([key, value]) => `${key}=${value}`).join('\n');
-  async function copy(label: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(label);
-    } catch {
-      setCopied('');
-    }
-  }
-  return (
-    <Panel title={`Credential for ${issued.device.pc_number} · ${issued.device.lab_name}`} subtitle={issued.notice}
-      actions={<button type="button" className="sg-btn sm" onClick={onClose}>Done</button>}>
-      <p className="sg-notice warn" role="alert"><KeyRound size={18} />This is the only time the credential is shown. Copy it into the PC's agent configuration now.</p>
-      <pre className="sg-code">{env}</pre>
-      <div className="sg-form-actions">
-        <button type="button" className="sg-btn primary" onClick={() => void copy('config', env)}><Copy size={15} />{copied === 'config' ? 'Copied' : 'Copy agent config'}</button>
-        <button type="button" className="sg-btn" onClick={() => void copy('token', issued.token)}><Copy size={15} />{copied === 'token' ? 'Copied' : 'Copy token only'}</button>
-      </div>
-      <p className="sg-muted" style={{ marginTop: 12 }}>On the PC, run as Administrator: <code>scripts\install-agent.ps1 -ConfigFile agent.env</code> with this config saved as agent.env.</p>
-    </Panel>
-  );
-}
-
-export function EnrollmentPage() {
-  const { labs, lab, setLab } = useLabChoice();
-  const devices = useResource(ApiClient.managedDevices, 10000);
-  const action = useAction(devices.refresh);
-  const [form, setForm] = useState({ device_id: '', pc_number: '', device_name: '' });
-  const [issued, setIssued] = useState<IssuedCredential | null>(null);
-  const [filter, setFilter] = useState('');
-
-  async function enroll(event: FormEvent) {
-    event.preventDefault();
-    let result: IssuedCredential | undefined;
-    const ok = await action.submit(async () => { result = await ApiClient.enrollDevice({ ...form, lab_id: lab }); });
-    if (ok && result) {
-      setIssued(result);
-      setForm({ device_id: '', pc_number: '', device_name: '' });
-    }
-  }
-
-  const rows = (devices.data ?? []).filter(device => !filter || device.lab_id === filter);
-  const enrolled = (devices.data ?? []).filter(device => device.enrolled && !device.decommissioned_at).length;
-  const legacy = (devices.data ?? []).filter(device => !device.enrolled && !device.decommissioned_at).length;
-  return (
-    <Page section="Administration" title="Enroll Workstations"
-      detail="Add PCs to a lab with their own credential. Only a hash is stored; rotate or decommission a PC at any time.">
-      <Stats>
-        <StatCard icon={ShieldCheck} tone="green" label="Enrolled PCs" value={enrolled} />
-        <StatCard icon={KeyRound} tone="amber" label="Using shared config tokens" value={legacy} hint="Enroll them to give each PC its own credential" />
-        <StatCard icon={Monitor} tone="blue" label="Online now" value={(devices.data ?? []).filter(d => d.online).length} />
-        <StatCard icon={Ban} tone="cyan" label="Decommissioned" value={(devices.data ?? []).filter(d => d.decommissioned_at).length} />
-      </Stats>
-      {issued && <CredentialPanel issued={issued} onClose={() => setIssued(null)} />}
-      <Panel title="Enroll a PC">
-        <form className="sg-form" onSubmit={enroll}>
-          <label>Laboratory<select value={lab} onChange={event => setLab(event.target.value)}>
-            {labs.map(item => <option key={item.lab_id} value={item.lab_id}>{item.name}</option>)}
-          </select></label>
-          <label>Device ID<input required maxLength={100} pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" placeholder="LAB1-PC07" value={form.device_id}
-            onChange={event => setForm({ ...form, device_id: event.target.value })} /></label>
-          <label>Seat number<input required maxLength={100} placeholder="07" value={form.pc_number}
-            onChange={event => setForm({ ...form, pc_number: event.target.value })} /></label>
-          <label>Computer name<input required maxLength={255} placeholder="LAB1-PC07 (Windows name)" value={form.device_name}
-            onChange={event => setForm({ ...form, device_name: event.target.value })} /></label>
-          <div className="sg-form-actions"><button type="submit" className="sg-btn primary" disabled={action.busy || !lab}><UserPlus size={16} />Enroll and issue credential</button></div>
-        </form>
-        <Notice error={action.error} />
-      </Panel>
-      <Panel title="Workstations" actions={
-        <select className="sg-select" value={filter} onChange={event => setFilter(event.target.value)} aria-label="Filter by laboratory">
-          <option value="">All laboratories</option>
-          {labs.map(item => <option key={item.lab_id} value={item.lab_id}>{item.name}</option>)}
-        </select>}>
-        <Notice error={devices.error} waiting={!devices.data} />
-        {devices.data && <DataTable
-          headers={['Workstation', 'Credential', 'Agent', 'Last seen', 'Manage']}
-          empty="No workstations yet. Enroll the first PC above."
-          rows={rows.map(device => ({
-            key: device.device_id,
-            cells: [
-              <div className="live-cell-detail"><strong>{device.pc_number} · {device.lab_name}</strong><span>{device.device_id} · {device.device_name}</span></div>,
-              device.decommissioned_at ? <StatusPill status="Decommissioned" />
-                : device.enrolled ? <Pill tone="green" dot>Enrolled {device.enrolled_at ? relative(device.enrolled_at) : ''}</Pill>
-                : <Pill tone="amber" dot>Shared token</Pill>,
-              device.agent_version ? `v${device.agent_version}` : '—',
-              device.online ? <Pill tone="green" dot>Online</Pill> : relative(device.last_seen_at),
-              device.decommissioned_at ? '—' : <span className="live-toolbar">
-                <button type="button" className="sg-btn sm" disabled={action.busy} onClick={() => {
-                  if (window.confirm(`Issue a new credential for ${device.pc_number}? The old one stops working immediately.`)) {
-                    void action.submit(async () => setIssued(await ApiClient.rotateCredential(device.device_id)));
-                  }
-                }}><RefreshCw size={14} />{device.enrolled ? 'Rotate' : 'Issue credential'}</button>
-                <button type="button" className="sg-btn sm danger" disabled={action.busy} onClick={() => {
-                  if (window.confirm(`Decommission ${device.pc_number}? It will be refused permanently.`)) {
-                    void action.submit(() => ApiClient.decommission(device.device_id));
-                  }
-                }}><Ban size={14} />Decommission</button>
-              </span>,
-            ],
-          }))}
-        />}
       </Panel>
     </Page>
   );

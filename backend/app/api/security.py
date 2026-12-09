@@ -1,4 +1,5 @@
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Annotated
 from uuid import uuid4
@@ -33,6 +34,7 @@ from ..schemas.security import (
 from ..services.alert_service import AlertDeviceNotFound, AlertLabMismatch, AlertLabNotFound, AlertService
 from ..services.activity_attribution import attribute_activity
 from ..services.device_auth import require_device
+from .agent_control import current_policy, split_list
 from .auth import require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1/security", tags=["security"])
@@ -170,6 +172,39 @@ def get_effective_restricted_applications(
             row.process_name,
             EffectiveRestrictedApplication(policy_id=row.id, process_name=row.process_name),
         )
+    monitoring_policy = current_policy(db, lab.lab_id, datetime.now(timezone.utc))
+    if monitoring_policy is not None:
+        for app_name in split_list(monitoring_policy.restricted_applications):
+            normalized = app_name.strip().lower()
+            if normalized:
+                items.setdefault(
+                    normalized,
+                    EffectiveRestrictedApplication(
+                        policy_id=f"policy:{monitoring_policy.policy_id}",
+                        process_name=normalized,
+                    ),
+                )
+    if lab.exam_mode:
+        for app_name in split_list(lab.exam_restricted_applications):
+            normalized = app_name.strip().lower()
+            if normalized:
+                items.setdefault(
+                    normalized,
+                    EffectiveRestrictedApplication(
+                        policy_id=f"exam:{lab.lab_id}",
+                        process_name=normalized,
+                    ),
+                )
+    for app_name in os.getenv("SMARTLAB_RESTRICTED_APPS", "").split(","):
+        normalized = app_name.strip().lower()
+        if normalized:
+            items.setdefault(
+                normalized,
+                EffectiveRestrictedApplication(
+                    policy_id="env:restricted_apps",
+                    process_name=normalized,
+                ),
+            )
     response.headers["Cache-Control"] = "no-store, private"
     return EffectiveRestrictedApplicationResponse(lab_id=lab.lab_id, items=list(items.values()))
 
@@ -353,14 +388,31 @@ async def receive_security_event(
     lab = _canonical_device_lab(db, device)
     if lab is None:
         raise HTTPException(status_code=409, detail="Workstation laboratory is unavailable")
-    policy = db.get(RestrictedApplication, payload.details.policy_id)
-    if (
-        policy is None
-        or policy.process_name != payload.details.process_name
-        or policy.lab_id not in {None, lab.lab_id}
-    ):
-        raise HTTPException(status_code=422, detail="Violation does not match a policy for this workstation")
     now = datetime.now(timezone.utc)
+    policy = db.get(RestrictedApplication, payload.details.policy_id)
+    policy_valid = bool(
+        policy is not None
+        and policy.process_name == payload.details.process_name
+        and policy.lab_id in {None, lab.lab_id}
+    )
+    if not policy_valid:
+        pid = payload.details.policy_id
+        pname = payload.details.process_name
+        if pid == f"exam:{lab.lab_id}" and lab.exam_mode:
+            policy_valid = pname in {item.strip().lower() for item in split_list(lab.exam_restricted_applications)}
+        elif pid.startswith("policy:"):
+            monitoring_policy = current_policy(db, lab.lab_id, now)
+            policy_valid = bool(
+                monitoring_policy is not None
+                and pid == f"policy:{monitoring_policy.policy_id}"
+                and pname in {item.strip().lower() for item in split_list(monitoring_policy.restricted_applications)}
+            )
+        elif pid == "env:restricted_apps":
+            policy_valid = pname in {
+                item.strip().lower() for item in os.getenv("SMARTLAB_RESTRICTED_APPS", "").split(",") if item.strip()
+            }
+    if not policy_valid:
+        raise HTTPException(status_code=422, detail="Violation does not match a policy for this workstation")
     event = SecurityEvent(
         id=event_id,
         device_id=device.device_id,
@@ -434,7 +486,9 @@ def list_security_events(
     db: Session = Depends(get_db),
     session: AdminSession = Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY")),
 ) -> SecurityEventListResponse:
-    if start_time and end_time and start_time > end_time:
+    normalized_start = start_time.replace(tzinfo=timezone.utc) if (start_time and start_time.tzinfo is None) else (start_time.astimezone(timezone.utc) if start_time else None)
+    normalized_end = end_time.replace(tzinfo=timezone.utc) if (end_time and end_time.tzinfo is None) else (end_time.astimezone(timezone.utc) if end_time else None)
+    if normalized_start and normalized_end and normalized_start > normalized_end:
         raise HTTPException(status_code=400, detail="start_time must be earlier than or equal to end_time")
 
     query = db.query(SecurityEvent)
@@ -469,10 +523,10 @@ def list_security_events(
 
     if event_type is not None:
         query = query.filter(SecurityEvent.event_type == event_type)
-    if start_time is not None:
-        query = query.filter(SecurityEvent.occurred_at >= start_time)
-    if end_time is not None:
-        query = query.filter(SecurityEvent.occurred_at <= end_time)
+    if normalized_start is not None:
+        query = query.filter(SecurityEvent.occurred_at >= normalized_start)
+    if normalized_end is not None:
+        query = query.filter(SecurityEvent.occurred_at <= normalized_end)
 
     total = query.with_entities(func.count(SecurityEvent.id)).scalar() or 0
     rows = (

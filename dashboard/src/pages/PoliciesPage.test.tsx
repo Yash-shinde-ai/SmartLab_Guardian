@@ -15,6 +15,7 @@ vi.mock('../services/api', () => ({
     getPolicies: vi.fn(),
     getLabs: vi.fn(),
     getDevices: vi.fn(),
+    getDeviceOverrides: vi.fn(),
     getLabEffectivePolicy: vi.fn(),
     getAuditLogs: vi.fn(),
     createPolicy: vi.fn(),
@@ -28,6 +29,7 @@ const getCurrentRoleMock = vi.mocked(ApiClient.getCurrentRole);
 const getPoliciesMock = vi.mocked(ApiClient.getPolicies);
 const getLabsMock = vi.mocked(ApiClient.getLabs);
 const getDevicesMock = vi.mocked(ApiClient.getDevices);
+const getDeviceOverridesMock = vi.mocked(ApiClient.getDeviceOverrides);
 const getLabEffectivePolicyMock = vi.mocked(ApiClient.getLabEffectivePolicy);
 const getAuditLogsMock = vi.mocked(ApiClient.getAuditLogs);
 const createPolicyMock = vi.mocked(ApiClient.createPolicy);
@@ -157,6 +159,7 @@ describe('PoliciesPage', () => {
     getLabsMock.mockResolvedValue([LAB_A, LAB_B]);
     getPoliciesMock.mockResolvedValue([POLICY_A_V2, POLICY_A_V1, POLICY_B_DISABLED]);
     getDevicesMock.mockResolvedValue(DEVICES);
+    getDeviceOverridesMock.mockResolvedValue([]);
     getLabEffectivePolicyMock.mockImplementation(async (labId: string) =>
       labId === 'LAB-01' ? POLICY_A_V2 : null,
     );
@@ -343,5 +346,38 @@ describe('PoliciesPage', () => {
         idle_threshold_seconds: 1500,
       }),
     );
+  });
+
+  it('distinguishes configured, assigned, unconfirmed enforcement, and active override exceptions without inventing enforcement', async () => {
+    const restrictedUnobserved: MonitoringPolicy = {
+      ...POLICY_A_V2,
+      policy_id: 'pol-enforce-req',
+      policy_name: 'Strict Lab Guard',
+      lab_id: 'LAB-02',
+      enforce_restrictions: true,
+      restricted_applications: 'discord.exe',
+    };
+    getPoliciesMock.mockResolvedValueOnce([POLICY_A_V2, restrictedUnobserved]);
+    getLabEffectivePolicyMock.mockImplementation(async (labId: string) =>
+      labId === 'LAB-01' ? POLICY_A_V2 : restrictedUnobserved,
+    );
+    getDeviceOverridesMock.mockResolvedValue([
+      {
+        override_id: 'ovr-1',
+        device_id: 'PC-01',
+        admin_session_id: 'adm-1',
+        reason: 'Special session',
+        started_at: '2026-12-09T09:00:00Z',
+        expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        status: 'ACTIVE',
+      },
+    ]);
+
+    render(<PoliciesPage />);
+    expect((await screen.findAllByText('Strict Lab Guard')).length).toBeGreaterThan(0);
+    // Unobserved enforce_restrictions=true must NOT claim Enforced
+    expect(screen.getByText(/Configured \(Unconfirmed\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Assigned \(Pending Telemetry\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/1 Approved Exception/i)).toBeInTheDocument();
   });
 });

@@ -31,7 +31,10 @@ from ..app.core.config import AgentConfig, validate_dashboard_login_url
 from ..app.core.commands import lock_workstation
 from ..app.ipc.client import IPCClient
 from ..app.ipc.protocol import ServiceUnavailableError
+from . import ensure_tcl_tk_env
 from .startup_logging import log_startup_event, log_startup_failure
+
+ensure_tcl_tk_env()
 
 _TIMEOUT = max(1.0, float(os.getenv("SMARTLAB_MODE_SELECTION_TIMEOUT", "15")))
 _POLL_INTERVAL_MS = 5000  # 5 s admin session poll
@@ -82,6 +85,9 @@ class SmartLabGuardianUI:
         self._legacy_logout_retryable = False
         self._exit_logged = False
         self._shown_commands: set[str] = set()
+        self._shutdown_popup: tk.Toplevel | None = None
+        self._shutdown_countdown_lbl: tk.Label | None = None
+        self._active_shutdown_event_id: str | None = None
         self._vision_stop = threading.Event()
         self._vision_thread: threading.Thread | None = None
         self._student: dict[str, Any] = {}
@@ -539,7 +545,7 @@ class SmartLabGuardianUI:
         self._btn(
             self.root,
             "I UNDERSTAND",
-            lambda: self._close_ui("student_acknowledged"),
+            self._acknowledge_student_notice,
             BTN_USER,
             BTN_HOVER_U,
         )
@@ -596,6 +602,16 @@ class SmartLabGuardianUI:
         except ServiceUnavailableError:
             self._render_hand(None)
 
+    def _acknowledge_student_notice(self) -> None:
+        """Keep the interactive UI alive in the background so IPC notices/shutdown warnings continue."""
+        try:
+            self.client.request_user_mode()
+        except ServiceUnavailableError:
+            self._show_service_unavailable()
+            return
+        log_startup_event("student_acknowledged")
+        self.root.iconify()
+
     def _start_notices(self) -> None:
         if self._notice_job is None:
             self._poll_notices()
@@ -616,8 +632,98 @@ class SmartLabGuardianUI:
             widgets["camera"].configure(text="● Camera active - seat presence only, no video is recorded" if data.get("camera_active") else "")
             if widgets.get("raised"):
                 self._refresh_hand()
+        self._sync_shutdown_warning()
         self._sync_vision()
         self._notice_job = self.root.after(_NOTICE_POLL_MS, self._poll_notices)
+
+    def _sync_shutdown_warning(self) -> None:
+        try:
+            warning_data = self._data(self.client.get_shutdown_warning()) or {}
+        except ServiceUnavailableError:
+            return
+        status = str(warning_data.get("status") or "").upper()
+        event_id = warning_data.get("event_id")
+        if status in {"WARNING", "COUNTDOWN"} and isinstance(event_id, str) and event_id:
+            remaining = int(warning_data.get("remaining_seconds") or 0)
+            if self._active_shutdown_event_id != event_id:
+                self._active_shutdown_event_id = event_id
+                try:
+                    self.client.acknowledge_shutdown_warning(event_id)
+                except ServiceUnavailableError:
+                    pass
+                self._show_ipc_shutdown_popup(event_id, remaining)
+            elif self._shutdown_countdown_lbl is not None and self._shutdown_countdown_lbl.winfo_exists():
+                self._shutdown_countdown_lbl.configure(text=f"Shutting down in {remaining} seconds")
+        else:
+            self._close_ipc_shutdown_popup()
+
+    def _show_ipc_shutdown_popup(self, event_id: str, remaining: int) -> None:
+        self._close_ipc_shutdown_popup()
+        self.root.deiconify()
+        popup = tk.Toplevel(self.root)
+        popup.title("SmartLab Guardian — Inactivity Warning")
+        popup.configure(bg=DARK_BG)
+        popup.attributes("-topmost", True)
+        popup.resizable(False, False)
+        tk.Label(
+            popup,
+            text="WORKSTATION INACTIVITY WARNING",
+            font=self._font_btn,
+            bg=DARK_BG,
+            fg=ACCENT_WARN,
+        ).pack(padx=24, pady=(18, 6))
+        tk.Label(
+            popup,
+            text="This workstation appears inactive and will shut down automatically.",
+            font=self._font_body,
+            bg=DARK_BG,
+            fg=TEXT_LIGHT,
+            wraplength=360,
+            justify="center",
+        ).pack(padx=24, pady=4)
+        countdown_lbl = tk.Label(
+            popup,
+            text=f"Shutting down in {remaining} seconds",
+            font=self._font_title,
+            bg=DARK_BG,
+            fg=ACCENT_GREEN,
+        )
+        countdown_lbl.pack(pady=10)
+
+        def _cancel() -> None:
+            try:
+                self.client.cancel_shutdown(event_id)
+            except ServiceUnavailableError:
+                pass
+            self._close_ipc_shutdown_popup()
+
+        tk.Button(
+            popup,
+            text="CANCEL SHUTDOWN",
+            font=self._font_btn,
+            bg=BTN_USER,
+            fg=TEXT_LIGHT,
+            relief="flat",
+            padx=18,
+            pady=6,
+            command=_cancel,
+        ).pack(pady=(4, 18))
+        popup.protocol("WM_DELETE_WINDOW", _cancel)
+        popup.bind("<Any-KeyPress>", lambda _e: _cancel())
+        popup.bell()
+        self._shutdown_popup = popup
+        self._shutdown_countdown_lbl = countdown_lbl
+
+    def _close_ipc_shutdown_popup(self) -> None:
+        self._active_shutdown_event_id = None
+        self._shutdown_countdown_lbl = None
+        if self._shutdown_popup is not None:
+            try:
+                if self._shutdown_popup.winfo_exists():
+                    self._shutdown_popup.destroy()
+            except Exception:
+                pass
+            self._shutdown_popup = None
 
     def _run_command(self, command: dict[str, Any]) -> None:
         command_id = command["command_id"]

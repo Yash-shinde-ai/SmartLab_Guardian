@@ -51,6 +51,7 @@ describe('SystemHealthPage (LiveFleet)', () => {
       transport: 'live',
       error: '',
       activate: vi.fn(),
+      refresh: vi.fn(),
     });
 
     render(
@@ -73,6 +74,7 @@ describe('SystemHealthPage (LiveFleet)', () => {
       transport: 'stale',
       error: 'Overview stream disconnected',
       activate: vi.fn(),
+      refresh: vi.fn(),
     });
 
     render(

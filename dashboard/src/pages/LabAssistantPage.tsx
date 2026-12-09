@@ -166,6 +166,9 @@ export default function LabAssistantPage() {
   const [telemetryLoading, setTelemetryLoading] = useState(false);
   const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [activityDisplayLimit, setActivityDisplayLimit] = useState(25);
+  const [telemetryDisplayLimit, setTelemetryDisplayLimit] = useState(10);
+  const [alertsDisplayLimit, setAlertsDisplayLimit] = useState(12);
 
   const requestSeqRef = useRef(0);
   const telemetrySeqRef = useRef(0);
@@ -752,7 +755,7 @@ export default function LabAssistantPage() {
           {canTriageAlerts
             ? 'Full operational view: backend-attributed activity, today timetable, live workstation feed, Windows usernames, and alert triage enabled.'
             : role === 'LAB_ASSISTANT'
-              ? 'Lab Assistant report view via /api/v1/activity/reports with redacted usernames. Live workstation telemetry (/devices), full schedule CRUD (/labs/*/schedules), and alert mutation (/alerts/*) are currently restricted to LAB_ADMIN/SUPER_ADMIN on the backend.'
+              ? 'Lab Assistant activity & help triage view via /api/v1/activity/reports with student Windows usernames redacted.'
               : 'Read-only supervision mode: Windows usernames and alert acknowledge/resolve actions are restricted to LAB_ADMIN and SUPER_ADMIN.'}
         </span>
       </div>
@@ -783,12 +786,12 @@ export default function LabAssistantPage() {
           <Loader2
             size={28}
             className="spin"
-            style={{ color: '#60a5fa', margin: '0 auto 12px' }}
+            style={{ color: '#4338E8', margin: '0 auto 12px' }}
           />
-          <div style={{ color: '#e2e8f0', fontSize: 14, fontWeight: 700 }}>
+          <div style={{ color: '#172033', fontSize: 14, fontWeight: 700 }}>
             Loading Lab Assistant Console…
           </div>
-          <p style={{ color: '#8195a8', fontSize: 12, marginTop: 6 }}>
+          <p style={{ color: '#64748B', fontSize: 12, marginTop: 6 }}>
             Querying backend activity attributions, schedule context, and alerts.
           </p>
         </section>
@@ -807,10 +810,7 @@ export default function LabAssistantPage() {
 
       {!loading && !loadError && (
         <>
-          <div
-            className="policy-stats"
-            style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}
-          >
+          <div className="policy-stats policy-stats--four">
             <div className="policy-stat policy-stat--green">
               <div>
                 <span>Active Practical Now</span>
@@ -838,7 +838,7 @@ export default function LabAssistantPage() {
             <div className="policy-stat">
               <div>
                 <span>{canFetchSchedules ? "Today's Schedules" : 'Attributed Events'}</span>
-                <i style={{ color: '#60a5fa' }}>
+                <i style={{ color: '#4338E8' }}>
                   <Clock size={15} />
                 </i>
               </div>
@@ -1005,7 +1005,7 @@ export default function LabAssistantPage() {
                   gap: 10,
                 }}
               >
-                <div className="schedule-field" style={{ minWidth: 220 }}>
+                <div className="schedule-field flex-1 min-w-[min(220px,100%)]">
                   <label htmlFor="la-start-time">Start Date &amp; Time</label>
                   <input
                     id="la-start-time"
@@ -1014,7 +1014,7 @@ export default function LabAssistantPage() {
                     onChange={(e) => setCustomStartLocal(e.target.value)}
                   />
                 </div>
-                <div className="schedule-field" style={{ minWidth: 220 }}>
+                <div className="schedule-field flex-1 min-w-[min(220px,100%)]">
                   <label htmlFor="la-end-time">End Date &amp; Time</label>
                   <input
                     id="la-end-time"
@@ -1039,7 +1039,7 @@ export default function LabAssistantPage() {
                       : 'Practical sessions and batches attributed in current window'}
                   </p>
                 </div>
-                <CalendarClock size={17} style={{ color: '#4ade80' }} />
+                <CalendarClock size={17} style={{ color: '#16A34A' }} />
               </div>
 
               {canFetchSchedules ? (
@@ -1068,8 +1068,8 @@ export default function LabAssistantPage() {
                           style={{
                             padding: 12,
                             borderRadius: 10,
-                            border: '1px solid rgba(74, 222, 128, 0.25)',
-                            background: 'rgba(20, 83, 45, 0.16)',
+                            border: '1px solid rgba(22, 163, 74, 0.28)',
+                            background: '#DCFCE7',
                             display: 'flex',
                             justifyContent: 'space-between',
                             alignItems: 'center',
@@ -1079,16 +1079,16 @@ export default function LabAssistantPage() {
                           <div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               <span className="policy-badge policy-badge--active">Live Now</span>
-                              <strong style={{ color: '#f8fbff', fontSize: 13 }}>
+                              <strong style={{ color: '#172033', fontSize: 13 }}>
                                 {schedule.schedule_name}
                               </strong>
                             </div>
-                            <div style={{ color: '#91a4b7', fontSize: 11, marginTop: 4 }}>
+                            <div style={{ color: '#64748B', fontSize: 11, marginTop: 4 }}>
                               {lab?.name ?? schedule.lab_id} ·{' '}
                               {formatScheduleTime(schedule.start_time)}–
                               {formatScheduleTime(schedule.end_time)}
                             </div>
-                            <div style={{ color: '#7dd3fc', fontSize: 11, marginTop: 2 }}>
+                            <div style={{ color: '#0D9488', fontSize: 11, marginTop: 2 }}>
                               {meta || 'Lab-wide schedule (no subject/batch metadata attached)'}
                             </div>
                           </div>
@@ -1100,6 +1100,17 @@ export default function LabAssistantPage() {
                         </div>
                       );
                     })}
+                    {filteredAlerts.length > alertsDisplayLimit && (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
+                        <button
+                          type="button"
+                          className="policy-action-btn"
+                          onClick={() => setAlertsDisplayLimit((prev) => prev + 12)}
+                        >
+                          Show more alerts ({filteredAlerts.length - alertsDisplayLimit} remaining)
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )
               ) : observedPracticalsFromReports.length === 0 ? (
@@ -1127,8 +1138,8 @@ export default function LabAssistantPage() {
                       }}
                     >
                       <div>
-                        <strong style={{ color: '#f8fbff', fontSize: 13 }}>{item.scheduleName}</strong>
-                        <div style={{ color: '#91a4b7', fontSize: 11, marginTop: 3 }}>
+                        <strong style={{ color: '#172033', fontSize: 13 }}>{item.scheduleName}</strong>
+                        <div style={{ color: '#64748B', fontSize: 11, marginTop: 3 }}>
                           Lab {item.labId ?? 'Unmapped'} ·{' '}
                           {[item.subjectLabel, item.batchLabel].filter(Boolean).join(' · ') ||
                             'No subject/batch tag'}
@@ -1147,7 +1158,7 @@ export default function LabAssistantPage() {
                   <h2>Today&apos;s Practical Schedule</h2>
                   <p>Chronological timetable for today across accessible laboratories</p>
                 </div>
-                <Clock size={17} style={{ color: '#7dd3fc' }} />
+                <Clock size={17} style={{ color: '#0D9488' }} />
               </div>
 
               {!canFetchSchedules ? (
@@ -1239,7 +1250,7 @@ export default function LabAssistantPage() {
 
             {activityItems.length === 0 ? (
               <div className="policy-empty-state">
-                <CheckCircle2 size={24} style={{ color: '#4ade80', margin: '0 auto 8px' }} />
+                <CheckCircle2 size={24} style={{ color: '#16A34A', margin: '0 auto 8px' }} />
                 <strong>No activity recorded in this filter</strong>
                 <p>Adjust your lab, workstation, subject, batch, mode, or time window filters.</p>
               </div>
@@ -1257,7 +1268,7 @@ export default function LabAssistantPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {activityItems.slice(0, 25).map((item) => {
+                    {activityItems.slice(0, activityDisplayLimit).map((item) => {
                       const dev = deviceMap[item.device_id];
                       const processName =
                         typeof item.details?.process_name === 'string'
@@ -1311,7 +1322,7 @@ export default function LabAssistantPage() {
                             {canSeeUsernames ? (
                               <strong>{item.subject_username || 'Not reported'}</strong>
                             ) : (
-                              <span style={{ color: '#8195a8', fontStyle: 'italic' }}>
+                              <span style={{ color: '#64748B', fontStyle: 'italic' }}>
                                 Username hidden for your role
                               </span>
                             )}
@@ -1333,7 +1344,7 @@ export default function LabAssistantPage() {
                                 </span>
                               )
                             ) : (
-                              <span style={{ color: '#8195a8', fontSize: 11 }}>No alert</span>
+                              <span style={{ color: '#64748B', fontSize: 11 }}>No alert</span>
                             )}
                           </td>
                         </tr>
@@ -1341,6 +1352,20 @@ export default function LabAssistantPage() {
                     })}
                   </tbody>
                 </table>
+                {activityItems.length > activityDisplayLimit && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 }}>
+                    <span style={{ fontSize: 12, color: '#64748B' }}>
+                      Showing {Math.min(activityDisplayLimit, activityItems.length)} of {activityItems.length} loaded events
+                    </span>
+                    <button
+                      type="button"
+                      className="policy-action-btn"
+                      onClick={() => setActivityDisplayLimit((prev) => prev + 25)}
+                    >
+                      Show more activity
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -1359,7 +1384,7 @@ export default function LabAssistantPage() {
                       : 'Per-workstation live inspection requires Faculty or Lab Admin endpoint permission'}
                   </p>
                 </div>
-                <Activity size={17} style={{ color: '#60a5fa' }} />
+                <Activity size={17} style={{ color: '#4338E8' }} />
               </div>
 
               {!canFetchLabsDevices ? (
@@ -1400,11 +1425,11 @@ export default function LabAssistantPage() {
                         gap: 8,
                         marginBottom: 12,
                         fontSize: 11,
-                        color: '#91a4b7',
+                        color: '#64748B',
                       }}
                     >
                       <span>
-                        State: <strong style={{ color: '#e2e8f0' }}>{inspectedDevice.state}</strong>
+                        State: <strong style={{ color: '#172033' }}>{inspectedDevice.state}</strong>
                       </span>
                       <span>Idle: {formatIdleSeconds(inspectedDevice.activity?.idle_seconds)}</span>
                       <span>
@@ -1434,7 +1459,7 @@ export default function LabAssistantPage() {
                   </div>
 
                   {telemetryLoading ? (
-                    <div style={{ padding: 18, color: '#91a4b7', fontSize: 12 }}>
+                    <div style={{ padding: 18, color: '#64748B', fontSize: 12 }}>
                       Loading {telemetryTab.toLowerCase()}…
                     </div>
                   ) : telemetryError ? (
@@ -1458,7 +1483,7 @@ export default function LabAssistantPage() {
                             </tr>
                           </thead>
                           <tbody>
-                            {filteredApps.slice(0, 10).map((item) => (
+                            {filteredApps.slice(0, telemetryDisplayLimit).map((item) => (
                               <tr key={item.event_id}>
                                 <td>
                                   <code>{item.process_name}</code>
@@ -1491,7 +1516,7 @@ export default function LabAssistantPage() {
                             </tr>
                           </thead>
                           <tbody>
-                            {filteredWeb.slice(0, 10).map((item) => (
+                            {filteredWeb.slice(0, telemetryDisplayLimit).map((item) => (
                               <tr key={item.event_id}>
                                 <td>{item.browser}</td>
                                 <td>{item.domain || 'Not reported'}</td>
@@ -1517,7 +1542,7 @@ export default function LabAssistantPage() {
                           </tr>
                         </thead>
                         <tbody>
-                          {filteredFiles.slice(0, 10).map((item) => (
+                          {filteredFiles.slice(0, telemetryDisplayLimit).map((item) => (
                             <tr key={item.event_id}>
                               <td>{item.operation}</td>
                               <td>{item.process_name || 'Not reported'}</td>
@@ -1526,6 +1551,19 @@ export default function LabAssistantPage() {
                           ))}
                         </tbody>
                       </table>
+                    </div>
+                  )}
+                  {((telemetryTab === 'Applications' && filteredApps.length > telemetryDisplayLimit) ||
+                    (telemetryTab === 'Web Activity' && filteredWeb.length > telemetryDisplayLimit) ||
+                    (telemetryTab === 'File Activity' && filteredFiles.length > telemetryDisplayLimit)) && (
+                    <div style={{ marginTop: 10, display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="policy-action-btn"
+                        onClick={() => setTelemetryDisplayLimit((prev) => prev + 15)}
+                      >
+                        Show more telemetry rows
+                      </button>
                     </div>
                   )}
                 </>
@@ -1542,19 +1580,19 @@ export default function LabAssistantPage() {
                       : 'Security alerts correlated from backend activity report items'}
                   </p>
                 </div>
-                <ShieldCheck size={17} style={{ color: '#fbbf24' }} />
+                <ShieldCheck size={17} style={{ color: '#D97706' }} />
               </div>
 
               {alertsLoaded ? (
                 filteredAlerts.length === 0 ? (
                   <div className="policy-empty-state">
-                    <CheckCircle2 size={24} style={{ color: '#4ade80', margin: '0 auto 8px' }} />
+                    <CheckCircle2 size={24} style={{ color: '#16A34A', margin: '0 auto 8px' }} />
                     <strong>No security alerts in this filter</strong>
                     <p>All clear across the selected laboratory and time window.</p>
                   </div>
                 ) : (
                   <div style={{ display: 'grid', gap: 10 }}>
-                    {filteredAlerts.slice(0, 12).map((alert) => {
+                    {filteredAlerts.slice(0, alertsDisplayLimit).map((alert) => {
                       const statusUpper = alert.status.toUpperCase();
                       const isBusy = busyAlertId === alert.alert_id;
                       const safeDescription = sanitizeAlertDescription(alert);
@@ -1564,8 +1602,8 @@ export default function LabAssistantPage() {
                           style={{
                             padding: 12,
                             borderRadius: 10,
-                            border: '1px solid rgba(148, 163, 184, 0.16)',
-                            background: 'rgba(15, 23, 42, 0.55)',
+                            border: '1px solid #E2E8F0',
+                            background: '#F8FAFC',
                           }}
                         >
                           <div
@@ -1577,7 +1615,7 @@ export default function LabAssistantPage() {
                               flexWrap: 'wrap',
                             }}
                           >
-                            <strong style={{ color: '#f8fbff', fontSize: 13 }}>{alert.title}</strong>
+                            <strong style={{ color: '#172033', fontSize: 13 }}>{alert.title}</strong>
                             <div style={{ display: 'flex', gap: 6 }}>
                               <span className={alertSeverityBadgeClass(alert.severity)}>
                                 {alert.severity}
@@ -1587,7 +1625,7 @@ export default function LabAssistantPage() {
                               </span>
                             </div>
                           </div>
-                          <p style={{ color: '#a9bbce', fontSize: 12, margin: '6px 0' }}>
+                          <p style={{ color: '#334155', fontSize: 12, margin: '6px 0' }}>
                             {safeDescription}
                           </p>
                           <div
@@ -1598,7 +1636,7 @@ export default function LabAssistantPage() {
                               flexWrap: 'wrap',
                               gap: 8,
                               fontSize: 11,
-                              color: '#8195a8',
+                              color: '#64748B',
                             }}
                           >
                             <span>
@@ -1640,11 +1678,22 @@ export default function LabAssistantPage() {
                         </div>
                       );
                     })}
+                    {filteredAlerts.length > alertsDisplayLimit && (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
+                        <button
+                          type="button"
+                          className="policy-action-btn"
+                          onClick={() => setAlertsDisplayLimit((prev) => prev + 12)}
+                        >
+                          Show more alerts ({filteredAlerts.length - alertsDisplayLimit} remaining)
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )
               ) : reportAlertItems.length === 0 ? (
                 <div className="policy-empty-state">
-                  <CheckCircle2 size={24} style={{ color: '#4ade80', margin: '0 auto 8px' }} />
+                  <CheckCircle2 size={24} style={{ color: '#16A34A', margin: '0 auto 8px' }} />
                   <strong>No linked security alerts in selected report window</strong>
                 </div>
               ) : (
@@ -1655,23 +1704,23 @@ export default function LabAssistantPage() {
                       style={{
                         padding: 12,
                         borderRadius: 10,
-                        border: '1px solid rgba(148, 163, 184, 0.16)',
-                        background: 'rgba(15, 23, 42, 0.55)',
+                        border: '1px solid #E2E8F0',
+                        background: '#F8FAFC',
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                        <strong style={{ color: '#f8fbff', fontSize: 13 }}>
+                        <strong style={{ color: '#172033', fontSize: 13 }}>
                           {item.alert_title || 'Restricted application detected'}
                         </strong>
                         <span className={alertSeverityBadgeClass(item.alert_severity)}>
                           {item.alert_severity || item.severity || 'WARNING'}
                         </span>
                       </div>
-                      <div style={{ color: '#91a4b7', fontSize: 11, marginTop: 4 }}>
+                      <div style={{ color: '#64748B', fontSize: 11, marginTop: 4 }}>
                         Workstation {item.device_id} · Lab {item.lab_id ?? 'Unmapped'} ·{' '}
                         {formatDateTime(item.occurred_at)}
                       </div>
-                      <div style={{ color: '#8195a8', fontSize: 11, marginTop: 4 }}>
+                      <div style={{ color: '#64748B', fontSize: 11, marginTop: 4 }}>
                         Alert triage actions require LAB_ADMIN or SUPER_ADMIN on backend alerts API.
                       </div>
                     </div>

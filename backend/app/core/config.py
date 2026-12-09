@@ -11,11 +11,21 @@ if not DATABASE_URL:
 		DATABASE_URL = "sqlite:///./smartlab.db"
 	else:
 		raise RuntimeError("SMARTLAB_DATABASE_URL is required. Set SMARTLAB_ALLOW_SQLITE=true only for explicit local development or tests.")
-ALLOWED_ORIGINS = tuple(
-	origin.strip()
-	for origin in os.getenv("SMARTLAB_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
-	if origin.strip()
-)
+def resolve_allowed_origins() -> tuple[str, ...]:
+	raw_allowed = os.getenv("SMARTLAB_ALLOWED_ORIGINS", "").strip()
+	raw_dashboard = os.getenv("SMARTLAB_DASHBOARD_ORIGINS", "").strip()
+	origins: list[str] = []
+	for raw in (raw_allowed, raw_dashboard):
+		for origin in raw.split(","):
+			clean = origin.strip().rstrip("/")
+			if clean and clean not in origins:
+				origins.append(clean)
+	if not origins:
+		return ("http://localhost:5173", "http://127.0.0.1:5173")
+	return tuple(origins)
+
+
+ALLOWED_ORIGINS = resolve_allowed_origins()
 
 
 def validate_database_url(url: str = DATABASE_URL) -> None:

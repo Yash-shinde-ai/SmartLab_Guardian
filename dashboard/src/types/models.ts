@@ -106,24 +106,163 @@ export interface DeviceTokenActionResponse {
 
 export interface WebActivity {
   event_id: string;
+  visit_id?: string | null;
   device_id: string;
-  device_session_id: string;
+  lab_id?: string | null;
+  lab_name?: string | null;
+  device_session_id: string | null;
   browser: string;
-  domain: string;
-  url_path?: string;
+  domain: string | null;
+  url_path?: string | null;
+  full_url?: string | null;
+  page_title?: string | null;
+  event_type?: string;
+  visit_started_at?: string | null;
+  last_activity_at?: string | null;
+  ended_at?: string | null;
+  active_duration_seconds?: number;
+  inactive_duration_seconds?: number;
+  idle_duration_seconds?: number;
+  total_duration_seconds?: number;
+  classification?: string;
+  status?: string;
+  subject_username?: string | null;
+  tab_id?: number | null;
+  window_id?: number | null;
+  collector?: string;
   timestamp: string;
 }
 
 export interface FileActivity {
   event_id: string;
   device_id: string;
+  lab_id?: string | null;
+  lab_name?: string | null;
   device_session_id: string;
   operation: string;
   file_name: string;
   file_extension: string;
   directory: string;
-  process_name?: string;
+  process_name?: string | null;
+  previous_file_name?: string | null;
+  previous_directory?: string | null;
+  subject_username?: string | null;
+  source_mechanism?: string;
   timestamp: string;
+}
+
+export interface WebActivityListResponse {
+  items: WebActivity[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface FileActivityListResponse {
+  items: FileActivity[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface DomainAnalyticsRow {
+  domain: string;
+  visits: number;
+  active_duration_seconds: number;
+  total_duration_seconds: number;
+  classification: string;
+}
+
+export interface ClassificationBreakdownRow {
+  classification: string;
+  visits: number;
+  active_duration_seconds: number;
+}
+
+export interface TrendBucketRow {
+  bucket: string;
+  academic_seconds: number;
+  non_academic_seconds: number;
+  other_seconds: number;
+  total_active_seconds: number;
+  visits: number;
+  file_events: number;
+}
+
+export interface FileActivitySummary {
+  total_events: number;
+  creates: number;
+  modifies: number;
+  renames: number;
+  deletes: number;
+  top_extensions: Array<{ extension: string; count: number }>;
+  top_workstations: Array<{ device_id: string; count: number }>;
+}
+
+export interface PolicyDisclosureSummary {
+  monitoring_active: boolean;
+  capture_full_url: boolean;
+  privacy_excluded_domains: string[];
+  incognito_excluded: boolean;
+  screenshots_disabled: boolean;
+  keylogging_disabled: boolean;
+  retention_days: Record<string, number>;
+  restricted_domains_count: number;
+}
+
+export interface MonitoringAnalyticsResponse {
+  total_browsing_seconds: number;
+  academic_seconds: number;
+  productivity_seconds: number;
+  non_academic_seconds: number;
+  restricted_seconds: number;
+  neutral_seconds: number;
+  idle_seconds: number;
+  total_visits: number;
+  most_visited_websites: DomainAnalyticsRow[];
+  top_websites_by_active_duration: DomainAnalyticsRow[];
+  classification_breakdown: ClassificationBreakdownRow[];
+  file_activity_summary: FileActivitySummary;
+  daily_trends: TrendBucketRow[];
+  weekly_trends: TrendBucketRow[];
+  policy_disclosure: PolicyDisclosureSummary;
+}
+
+export interface MonitoringWebQueryParams {
+  lab_id?: string;
+  device_id?: string;
+  student?: string;
+  browser?: string;
+  domain?: string;
+  classification?: string;
+  status?: string;
+  start_time?: string;
+  end_time?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MonitoringFileQueryParams {
+  lab_id?: string;
+  device_id?: string;
+  student?: string;
+  operation?: string;
+  file_extension?: string;
+  start_time?: string;
+  end_time?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface MonitoringAnalyticsQueryParams {
+  lab_id?: string;
+  device_id?: string;
+  browser?: string;
+  classification?: string;
+  start_time?: string;
+  end_time?: string;
 }
 
 export interface ApplicationUsage {
@@ -159,14 +298,19 @@ export interface DecisionEvent {
 export interface ShutdownEvent {
   event_id: string;
   device_id: string;
+  device_session_id?: string | null;
   status: string;
   reason: string;
-  policy_id?: string;
-  cancellation_reason?: string;
+  policy_id?: string | null;
+  policy_version?: number | null;
+  cancellation_reason?: string | null;
   created_at: string;
-  warning_started_at?: string;
-  countdown_started_at?: string;
-  cancelled_at?: string;
+  candidate_at?: string | null;
+  warning_started_at?: string | null;
+  countdown_started_at?: string | null;
+  executed_at?: string | null;
+  completed_at?: string | null;
+  cancelled_at?: string | null;
 }
 
 export interface MLPrediction {
@@ -180,6 +324,13 @@ export interface AdminSession {
   admin_session_id: string;
   role: string;
   expires_at: string;
+}
+
+export interface ScheduleTeacher {
+  admin_id: string;
+  username: string;
+  role: string;
+  lab_ids: string[];
 }
 
 export interface LabSchedule {
@@ -580,6 +731,7 @@ export interface OverrideCancelResponse {
 }
 
 export type ReportCategory =
+  | 'OVERVIEW'
   | 'WORKSTATION_ACTIVITY'
   | 'ENERGY_USAGE'
   | 'IDLE_UTILIZATION'
@@ -889,10 +1041,6 @@ export interface SecurityEventQueryParams {
   lab_id?: string;
   device_id?: string;
   event_type?: string;
-  schedule_id?: string;
-  subject_id?: string;
-  batch_id?: string;
-  monitoring_mode?: string;
   start_time?: string;
   end_time?: string;
   limit?: number;
@@ -951,6 +1099,41 @@ export interface ActivityReportQueryParams {
   scheduled?: boolean;
   limit?: number;
   offset?: number;
+}
+
+export interface MaintenanceRecord {
+  record_id: string;
+  device_id: string;
+  issue_description: string;
+  maintenance_date: string;
+  action_taken: string;
+  technician_identifier: string;
+  resolution_status: string;
+  next_maintenance_date: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  pc_number?: string | null;
+  device_name?: string | null;
+  lab_id?: string | null;
+  lab_name?: string | null;
+}
+
+export interface MaintenanceRecordCreate {
+  issue_description: string;
+  maintenance_date: string;
+  action_taken: string;
+  technician_identifier: string;
+  resolution_status: string;
+  next_maintenance_date?: string | null;
+}
+
+export interface MaintenanceRecordUpdate {
+  issue_description?: string | null;
+  maintenance_date?: string | null;
+  action_taken?: string | null;
+  technician_identifier?: string | null;
+  resolution_status?: string | null;
+  next_maintenance_date?: string | null;
 }
 
 

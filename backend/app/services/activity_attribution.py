@@ -53,8 +53,16 @@ def attribute_activity(
     severity: str | None = None,
     alert_id: str | None = None,
 ) -> ActivityAttribution:
-    if source_type not in {"APPLICATION_SESSION", "SECURITY_EVENT"}:
+    if source_type not in {"APPLICATION_SESSION", "SECURITY_EVENT", "WORKSTATION_SECURITY_EVENT"}:
         raise ValueError("Unsupported activity attribution source")
+
+    existing = (
+        db.query(ActivityAttribution)
+        .filter_by(source_type=source_type, source_event_id=source_event_id)
+        .first()
+    )
+    if existing is not None:
+        return existing
 
     occurred_utc = (
         occurred_at.replace(tzinfo=timezone.utc)

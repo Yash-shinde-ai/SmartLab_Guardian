@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .chunking import load_document_chunks
 from .llm import GeminiLLMProvider, MockLLMProvider
-from .retriever import SimpleVectorStore
+from .retriever import SimpleVectorStore, tokenize_query
 
 
 class RAGOrchestrator:
@@ -144,9 +144,13 @@ class RAGOrchestrator:
                 "retrieval": {"top_k": int(self.config.get("RAG_TOP_K", "5"))},
             }
 
-        recognized_terms = {token for token in normalized_question.replace("?", "").split() if len(token) > 3}
+        recognized_terms = {token for token in tokenize_query(normalized_question) if len(token) > 2}
         best_match = matches[0] if matches else None
-        match_text = best_match.chunk.content.lower() if best_match else ""
+        match_text = (
+            f"{best_match.chunk.document_name} {best_match.chunk.section or ''} {best_match.chunk.content}".lower()
+            if best_match
+            else ""
+        )
         overlap = sum(1 for token in recognized_terms if token in match_text)
         if overlap == 0 and not additional_context.strip():
             return {

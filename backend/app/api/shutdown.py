@@ -4,12 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from ..core.database import commit_with_rollback
+from ..core.database import commit_with_rollback, get_db
 from ..models.models import Device, ShutdownEvent, MonitoringPolicy
 from ..schemas.shutdown import ShutdownCancelRequest, ShutdownEventCreate, ShutdownEventResponse, ShutdownStatusResponse
-from ..services.device_sessions import resolve_device_session_id
 from ..services.device_auth import require_device, require_device_for_id
-from ..core.database import get_db
+from .agent_control import handle_shutdown_event
 from .auth import require_lab_access, require_roles
 
 router = APIRouter(prefix="/api/v1")
@@ -33,24 +32,13 @@ def _authorize_resource(db: Session, session, lab_id: str, resource_type: str, r
 @router.post("/shutdown-events", status_code=202)
 def record_shutdown_event(
     payload: ShutdownEventCreate,
-    authenticated_device=Depends(require_device),
+    authenticated_device: Device = Depends(require_device),
     db: Session = Depends(get_db),
 ):
-    require_device_for_id(authenticated_device, payload.device_id)
-    _device(db, payload.device_id)
-    if db.get(ShutdownEvent, payload.event_id) is not None:
-        return {"status": "already_accepted"}
-
-    event_data = payload.model_dump()
-    event_data["device_session_id"] = resolve_device_session_id(
-        db,
-        payload.device_id,
-        payload.device_session_id,
-        allow_inactive=False,
-    )
-    db.add(ShutdownEvent(**event_data, created_at=datetime.now(timezone.utc)))
-    commit_with_rollback(db)
-    return {"status": "accepted"}
+    device = require_device_for_id(authenticated_device, payload.device_id)
+    if device.device_id == "WEB_DASHBOARD":
+        raise HTTPException(404, "Workstation is not registered.")
+    return handle_shutdown_event(payload, device, db)
 @router.get("/devices/{device_id}/shutdown-status", response_model=ShutdownStatusResponse)
 def get_shutdown_status(device_id: str, db: Session = Depends(get_db), _session=Depends(require_roles("SUPER_ADMIN", "LAB_ADMIN", "FACULTY"))):
     device = _device(db, device_id)

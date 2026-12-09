@@ -30,7 +30,8 @@ export function localHms(d: Date): string {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
-export function formatScheduleTime(raw: string): string {
+export function formatScheduleTime(raw?: string | null): string {
+  if (!raw) return '--:--';
   return raw.length >= 5 ? raw.slice(0, 5) : raw;
 }
 

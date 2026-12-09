@@ -4,24 +4,26 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
-  CalendarClock,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Clock3,
   Eye,
   FileText,
-  Info,
   KeyRound,
   Loader2,
   MonitorSmartphone,
   MoreHorizontal,
+  PowerOff,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Trash2,
   X,
+  XCircle,
   Zap,
 } from 'lucide-react';
 import { ApiClient } from '../services/api';
@@ -29,8 +31,10 @@ import type {
   AuditLogItem,
   DashboardDevice,
   Lab,
+  ShutdownEvent,
   WorkstationOverride,
 } from '../types/models';
+import './PowerControl.css';
 
 type DerivedOverrideStatus = 'ACTIVE' | 'EXPIRING_SOON' | 'EXPIRED' | 'REVOKED' | 'SCHEDULED';
 
@@ -38,6 +42,7 @@ interface EnrichedOverride extends WorkstationOverride {
   pcNumber: string;
   deviceName: string;
   labName: string;
+  creatorUsername?: string;
   derivedStatus: DerivedOverrideStatus;
 }
 
@@ -286,11 +291,11 @@ function SelectControl({
 
 function StatusBadge({ status }: { status: DerivedOverrideStatus }) {
   const config: Record<DerivedOverrideStatus, { color: string; label: string }> = {
-    ACTIVE: { color: '#4ade80', label: 'Active' },
-    SCHEDULED: { color: '#60a5fa', label: 'Scheduled' },
-    EXPIRING_SOON: { color: '#fbbf24', label: 'Expiring Soon' },
-    EXPIRED: { color: '#94a3b8', label: 'Expired' },
-    REVOKED: { color: '#f87171', label: 'Revoked' },
+    ACTIVE: { color: '#16A34A', label: 'Active' },
+    SCHEDULED: { color: '#4338E8', label: 'Scheduled' },
+    EXPIRING_SOON: { color: '#D97706', label: 'Expiring Soon' },
+    EXPIRED: { color: '#64748B', label: 'Expired' },
+    REVOKED: { color: '#DC2626', label: 'Revoked' },
   };
   const { color, label } = config[status];
   return (
@@ -315,11 +320,11 @@ function StatCard({
   tone: string;
 }) {
   const toneColors: Record<string, string> = {
-    blue: '#60a5fa',
-    green: '#4ade80',
-    amber: '#fbbf24',
-    red: '#f87171',
-    cyan: '#22d3ee',
+    blue: '#4338E8',
+    green: '#16A34A',
+    amber: '#D97706',
+    red: '#DC2626',
+    cyan: '#0D9488',
   };
   return (
     <div className="override-stat-card">
@@ -333,7 +338,7 @@ function StatCard({
         </span>
       </div>
       <div className="override-stat-value">{value}</div>
-      <small style={{ display: 'block', marginTop: 6, color: '#8295a8', fontSize: 10 }}>
+      <small style={{ display: 'block', marginTop: 6, color: '#64748B', fontSize: 10 }}>
         {detail}
       </small>
     </div>
@@ -428,7 +433,7 @@ function WorkstationSelector({
             placeholder="Search by PC number, device ID, or lab..."
           />
         </div>
-        <div style={{ minWidth: 165 }}>
+        <div className="selector-lab-filter">
           <SelectControl
             ariaLabel="Filter workstations by laboratory"
             value={labFilter}
@@ -593,6 +598,11 @@ function ConfirmationModal({
           </div>
         </div>
 
+        <div className="pwr-impact-box" style={{ marginTop: 14, marginBottom: 0 }}>
+          <strong>Action Impact:</strong> Exempts the selected workstation(s) from automated idle and post-schedule shutdown triggers until{' '}
+          <strong>{formatDateTime(expiresAtIso)}</strong>. Every grant is recorded in authorization audit logs and expires automatically.
+        </div>
+
         <div className="modal-actions">
           <button type="button" onClick={onClose} disabled={submitting}>
             Cancel
@@ -706,6 +716,11 @@ function ExtendOverrideModal({
           </div>
         </div>
 
+        <div className="pwr-impact-box" style={{ marginBottom: 14 }}>
+          <strong>Action Impact:</strong> Extends active keep-on protection in place until{' '}
+          <strong>{formatDateTime(nextExpiresIso)}</strong> without interrupting workstation state.
+        </div>
+
         <div className="config-field">
           <label htmlFor="extend-duration">Extension Duration</label>
           <SelectControl
@@ -795,7 +810,7 @@ function RevokeOverrideModal({
           <X size={18} />
         </button>
 
-        <div className="modal-icon" style={{ color: '#f87171', background: 'rgba(127, 29, 29, .2)' }}>
+        <div className="modal-icon" style={{ color: '#DC2626', background: '#FEE2E2' }}>
           <Trash2 size={28} />
         </div>
         <h2 id="revoke-override-title">Revoke Active Override?</h2>
@@ -930,8 +945,8 @@ function OverrideDetailsModal({
             <strong>{formatRemaining(override.expires_at, override.derivedStatus, nowMs)}</strong>
           </div>
           <div className="modal-detail-row">
-            <span>Admin Session ID:</span>
-            <strong>{override.admin_session_id}</strong>
+            <span>Created By / Session:</span>
+            <strong>{override.creatorUsername ? `${override.creatorUsername} (${override.admin_session_id.slice(0, 8)}…)` : override.admin_session_id}</strong>
           </div>
           <div className="modal-detail-row">
             <span>Reason:</span>
@@ -978,6 +993,7 @@ function ActiveOverrideRow({
   nowMs,
   canManage,
   openUp,
+  onMenuOpenChange,
   onViewDetails,
   onExtend,
   onRevoke,
@@ -986,12 +1002,17 @@ function ActiveOverrideRow({
   nowMs: number;
   canManage: boolean;
   openUp: boolean;
+  onMenuOpenChange?: (overrideId: string, open: boolean) => void;
   onViewDetails: (override: EnrichedOverride) => void;
   onExtend: (override: EnrichedOverride) => void;
   onRevoke: (override: EnrichedOverride) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const cellRef = useRef<HTMLTableCellElement>(null);
+
+  useEffect(() => {
+    onMenuOpenChange?.(override.override_id, menuOpen);
+  }, [menuOpen, onMenuOpenChange, override.override_id]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -1010,6 +1031,12 @@ function ActiveOverrideRow({
       window.removeEventListener('keydown', handleEscape);
     };
   }, [menuOpen]);
+
+  useEffect(() => {
+    return () => {
+      onMenuOpenChange?.(override.override_id, false);
+    };
+  }, [onMenuOpenChange, override.override_id]);
 
   return (
     <tr>
@@ -1030,7 +1057,8 @@ function ActiveOverrideRow({
         <strong>{formatRemaining(override.expires_at, override.derivedStatus, nowMs)}</strong>
       </td>
       <td>
-        <span>{override.admin_session_id.slice(0, 8)}&hellip;</span>
+        <strong>{override.creatorUsername ?? `${override.admin_session_id.slice(0, 8)}…`}</strong>
+        {override.creatorUsername && <small>{override.admin_session_id.slice(0, 8)}&hellip;</small>}
       </td>
       <td>{override.reason}</td>
       <td>
@@ -1102,6 +1130,7 @@ export default function OverridesPage() {
   const [labs, setLabs] = useState<Lab[]>([]);
   const [rawOverrides, setRawOverrides] = useState<WorkstationOverride[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditLogItem[]>([]);
+  const [shutdownEvents, setShutdownEvents] = useState<ShutdownEvent[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [loading, setLoading] = useState(true);
@@ -1119,13 +1148,27 @@ export default function OverridesPage() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [submittingCreate, setSubmittingCreate] = useState(false);
 
-  // Tabs & Modals
-  const [activeTab, setActiveTab] = useState<'active' | 'scheduled' | 'audit'>('active');
+  // Tabs, Filters, Pagination & Modals
+  const [activeTab, setActiveTab] = useState<'active' | 'audit'>('active');
+  const [activeSearch, setActiveSearch] = useState('');
+  const [activeLabFilter, setActiveLabFilter] = useState(ALL_LABS);
+  const [activeSort, setActiveSort] = useState<'expiry_asc' | 'expiry_desc' | 'workstation'>('expiry_asc');
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('ALL');
+  const [historyLabFilter, setHistoryLabFilter] = useState(ALL_LABS);
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyPage, setHistoryPage] = useState(0);
   const [detailsTarget, setDetailsTarget] = useState<EnrichedOverride | null>(null);
   const [extendTarget, setExtendTarget] = useState<EnrichedOverride | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<EnrichedOverride | null>(null);
   const [mutatingRow, setMutatingRow] = useState(false);
+
+  const handleRowMenuChange = useCallback((overrideId: string, isOpen: boolean) => {
+    setOpenMenuId((prev) => {
+      if (isOpen) return overrideId;
+      return prev === overrideId ? null : prev;
+    });
+  }, []);
 
   const requestSeqRef = useRef(0);
 
@@ -1149,9 +1192,13 @@ export default function OverridesPage() {
 
       const partialIssues: string[] = [];
 
-      const [labsRes, auditRes] = await Promise.allSettled([
+      const sdController = new AbortController();
+      const [labsRes, auditRes, shutdownRes] = await Promise.allSettled([
         ApiClient.getLabs(),
         fetchAllOverrideAuditEvents(),
+        typeof ApiClient.shutdownEvents === 'function'
+          ? ApiClient.shutdownEvents(sdController.signal)
+          : Promise.resolve([] as ShutdownEvent[]),
       ]);
 
       if (seq !== requestSeqRef.current) return;
@@ -1166,6 +1213,10 @@ export default function OverridesPage() {
         setAuditEvents(auditRes.value);
       } else {
         partialIssues.push('authorization audit logs');
+      }
+
+      if (shutdownRes.status === 'fulfilled') {
+        setShutdownEvents(shutdownRes.value);
       }
 
       const overrideResults = await Promise.allSettled(
@@ -1260,6 +1311,17 @@ export default function OverridesPage() {
     return map;
   }, [labs]);
 
+  const creatorByOverrideId = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const ev of auditEvents) {
+      if (ev.resource_type === 'OVERRIDE_CREATE' && ev.admin_username) {
+        const parsed = parseAuditResourceTarget(ev.resource_id);
+        map[parsed.overrideRef] = ev.admin_username;
+      }
+    }
+    return map;
+  }, [auditEvents]);
+
   const enrichedOverrides = useMemo<EnrichedOverride[]>(() => {
     return rawOverrides
       .map((o) => {
@@ -1271,11 +1333,23 @@ export default function OverridesPage() {
           pcNumber: dev?.pc_number || o.device_id,
           deviceName: dev?.device_name || o.device_id,
           labName: resolvedLabName,
+          creatorUsername: creatorByOverrideId[o.override_id],
           derivedStatus: resolveDerivedStatus(o, nowMs),
         };
       })
       .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
-  }, [rawOverrides, deviceById, labNameById, nowMs]);
+  }, [rawOverrides, deviceById, labNameById, creatorByOverrideId, nowMs]);
+
+  const activeLabOptions = useMemo(() => {
+    const names = new Set<string>([ALL_LABS]);
+    labs.forEach((l) => {
+      if (l.name) names.add(l.name);
+    });
+    enrichedOverrides.forEach((o) => {
+      if (o.labName) names.add(o.labName);
+    });
+    return Array.from(names);
+  }, [labs, enrichedOverrides]);
 
   const activeOverrides = useMemo(
     () =>
@@ -1285,27 +1359,71 @@ export default function OverridesPage() {
     [enrichedOverrides],
   );
 
-  const scheduledOverrides = useMemo(
-    () => enrichedOverrides.filter((o) => o.derivedStatus === 'SCHEDULED'),
-    [enrichedOverrides],
-  );
+  const visibleActiveOverrides = useMemo(() => {
+    const q = activeSearch.trim().toLowerCase();
+    const list = activeOverrides.filter((o) => {
+      if (activeLabFilter !== ALL_LABS && o.labName !== activeLabFilter) return false;
+      if (!q) return true;
+      return `${o.pcNumber} ${o.device_id} ${o.deviceName} ${o.labName} ${o.reason} ${o.creatorUsername ?? ''}`
+        .toLowerCase()
+        .includes(q);
+    });
+    if (activeSort === 'expiry_desc') {
+      return [...list].sort((a, b) => Date.parse(b.expires_at) - Date.parse(a.expires_at));
+    }
+    if (activeSort === 'workstation') {
+      return [...list].sort((a, b) => a.pcNumber.localeCompare(b.pcNumber));
+    }
+    return list;
+  }, [activeOverrides, activeLabFilter, activeSearch, activeSort]);
 
   const filteredHistoryOverrides = useMemo(() => {
-    if (historyFilter === 'ALL') return enrichedOverrides;
-    return enrichedOverrides.filter((o) => o.derivedStatus === historyFilter);
-  }, [enrichedOverrides, historyFilter]);
+    const q = historySearch.trim().toLowerCase();
+    return enrichedOverrides.filter((o) => {
+      if (historyFilter !== 'ALL' && o.derivedStatus !== historyFilter) return false;
+      if (historyLabFilter !== ALL_LABS && o.labName !== historyLabFilter) return false;
+      if (!q) return true;
+      return `${o.pcNumber} ${o.device_id} ${o.deviceName} ${o.labName} ${o.reason} ${o.creatorUsername ?? ''} ${o.derivedStatus}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [enrichedOverrides, historyFilter, historyLabFilter, historySearch]);
 
-  const stats = useMemo(
-    () => ({
+  useEffect(() => {
+    setHistoryPage(0);
+  }, [historyFilter, historyLabFilter, historySearch]);
+
+  const pagedHistoryOverrides = useMemo(
+    () => filteredHistoryOverrides.slice(historyPage * 10, (historyPage + 1) * 10),
+    [filteredHistoryOverrides, historyPage],
+  );
+
+  const stats = useMemo(() => {
+    const protectedDevices = new Set(activeOverrides.map((o) => o.device_id)).size;
+    let pendingShutdowns = 0;
+    let countdownShutdowns = 0;
+    let cancelledShutdowns = 0;
+    let completedShutdowns = 0;
+    for (const ev of shutdownEvents) {
+      const st = ev.status.toUpperCase();
+      if (st === 'CANDIDATE' || st === 'WARNING') pendingShutdowns += 1;
+      else if (st === 'COUNTDOWN') countdownShutdowns += 1;
+      else if (st === 'CANCELLED') cancelledShutdowns += 1;
+      else if (st === 'COMPLETED' || st === 'EXECUTED') completedShutdowns += 1;
+    }
+    return {
       active: activeOverrides.length,
+      protectedDevices,
       expiringSoon: activeOverrides.filter((o) => o.derivedStatus === 'EXPIRING_SOON').length,
-      scheduled: scheduledOverrides.length,
       ended: enrichedOverrides.filter(
         (o) => o.derivedStatus === 'EXPIRED' || o.derivedStatus === 'REVOKED',
       ).length,
-    }),
-    [activeOverrides, scheduledOverrides, enrichedOverrides],
-  );
+      pendingShutdowns,
+      countdownShutdowns,
+      cancelledShutdowns,
+      completedShutdowns,
+    };
+  }, [activeOverrides, enrichedOverrides, shutdownEvents]);
 
   const selectedDevices = useMemo(
     () => devices.filter((d) => selectedIds.includes(d.device_id)),
@@ -1594,13 +1712,20 @@ export default function OverridesPage() {
             </div>
           )}
 
-          <div className="override-stats-grid">
+          <div className="pwr-kpis" style={{ marginBottom: 20 }}>
             <StatCard
               label="Active Overrides"
               value={String(stats.active)}
               detail="Currently keeping workstations on"
               icon={<Activity size={18} />}
               tone="blue"
+            />
+            <StatCard
+              label="Protected Workstations"
+              value={String(stats.protectedDevices)}
+              detail="Unique workstations under override"
+              icon={<ShieldCheck size={18} />}
+              tone="cyan"
             />
             <StatCard
               label="Expiring Soon"
@@ -1610,19 +1735,30 @@ export default function OverridesPage() {
               tone="amber"
             />
             <StatCard
-              label="Scheduled Overrides"
-              value={String(stats.scheduled)}
-              detail="Immediate activation only on current backend"
-              icon={<CalendarClock size={18} />}
-              tone="cyan"
-            />
-            <StatCard
               label="Expired / Revoked"
               value={String(stats.ended)}
               detail="Completed or cancelled authorizations"
               icon={<Zap size={18} />}
               tone="green"
             />
+            {typeof ApiClient.shutdownEvents === 'function' && (
+              <>
+                <StatCard
+                  label="Pending / Countdown"
+                  value={String(stats.pendingShutdowns + stats.countdownShutdowns)}
+                  detail={`${stats.pendingShutdowns} pending · ${stats.countdownShutdowns} countdown`}
+                  icon={<PowerOff size={18} />}
+                  tone="red"
+                />
+                <StatCard
+                  label="Cancelled / Completed"
+                  value={String(stats.cancelledShutdowns + stats.completedShutdowns)}
+                  detail={`${stats.cancelledShutdowns} cancelled · ${stats.completedShutdowns} completed`}
+                  icon={<XCircle size={18} />}
+                  tone="green"
+                />
+              </>
+            )}
           </div>
 
           <section className="quick-override-section">
@@ -1772,16 +1908,6 @@ export default function OverridesPage() {
             <button
               type="button"
               role="tab"
-              aria-selected={activeTab === 'scheduled'}
-              className={`override-tab ${activeTab === 'scheduled' ? 'active' : ''}`}
-              onClick={() => setActiveTab('scheduled')}
-            >
-              <CalendarClock size={14} />
-              Scheduled Overrides ({scheduledOverrides.length})
-            </button>
-            <button
-              type="button"
-              role="tab"
               aria-selected={activeTab === 'audit'}
               className={`override-tab ${activeTab === 'audit' ? 'active' : ''}`}
               onClick={() => setActiveTab('audit')}
@@ -1793,22 +1919,61 @@ export default function OverridesPage() {
 
           {activeTab === 'active' && (
             <div className="overrides-table-section">
-              <div className="overrides-table-header">
-                <h2>Active Overrides</h2>
-                <span className="overrides-count">{activeOverrides.length} active</span>
+              <div className="overrides-table-header" style={{ flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <h2>Active Overrides</h2>
+                  <span className="overrides-count">{visibleActiveOverrides.length} active</span>
+                </div>
+                {activeOverrides.length > 0 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div className="pwr-input-wrap" style={{ minWidth: 190 }}>
+                      <Search size={14} />
+                      <input
+                        type="search"
+                        aria-label="Filter active overrides"
+                        value={activeSearch}
+                        onChange={(e) => setActiveSearch(e.target.value)}
+                        placeholder="Filter active overrides..."
+                      />
+                    </div>
+                    <div style={{ minWidth: 160 }}>
+                      <SelectControl
+                        ariaLabel="Filter active overrides by laboratory"
+                        value={activeLabFilter}
+                        options={activeLabOptions}
+                        onChange={setActiveLabFilter}
+                      />
+                    </div>
+                    <div style={{ minWidth: 165 }}>
+                      <SelectControl
+                        ariaLabel="Sort active overrides"
+                        value={activeSort}
+                        options={[
+                          { value: 'expiry_asc', label: 'Expiring Soonest' },
+                          { value: 'expiry_desc', label: 'Expiring Latest' },
+                          { value: 'workstation', label: 'Workstation (A–Z)' },
+                        ]}
+                        onChange={(v) => setActiveSort(v as 'expiry_asc' | 'expiry_desc' | 'workstation')}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {activeOverrides.length === 0 ? (
+              {visibleActiveOverrides.length === 0 ? (
                 <div className="override-empty">
                   <ShieldCheck size={32} />
-                  <strong>No active overrides</strong>
+                  <strong>{activeOverrides.length === 0 ? 'No active overrides' : 'No matching active overrides'}</strong>
                   <span>
-                    All workstations are following standard laboratory schedules and monitoring
-                    policies.
+                    {activeOverrides.length === 0
+                      ? 'All workstations are following standard laboratory schedules and monitoring policies.'
+                      : 'Adjust or clear your active override search or laboratory filter.'}
                   </span>
                 </div>
               ) : (
-                <div className="overrides-table-wrap">
+                <div
+                  className={`overrides-table-wrap${openMenuId ? ' overrides-table-wrap--menu-open' : ''}`}
+                >
                   <table className="overrides-table">
                     <thead>
                       <tr>
@@ -1818,87 +1983,27 @@ export default function OverridesPage() {
                         <th>Started</th>
                         <th>Expires</th>
                         <th>Remaining</th>
-                        <th>Session</th>
+                        <th>Created By</th>
                         <th>Reason</th>
                         <th>Status</th>
                         <th aria-label="Actions" />
                       </tr>
                     </thead>
                     <tbody>
-                      {activeOverrides.map((override, index) => (
+                      {visibleActiveOverrides.map((override, index) => (
                         <ActiveOverrideRow
                           key={override.override_id}
                           override={override}
                           nowMs={nowMs}
                           canManage={canManage}
                           openUp={
-                            index === activeOverrides.length - 1 && activeOverrides.length > 1
+                            index === visibleActiveOverrides.length - 1 && visibleActiveOverrides.length > 1
                           }
+                          onMenuOpenChange={handleRowMenuChange}
                           onViewDetails={setDetailsTarget}
                           onExtend={setExtendTarget}
                           onRevoke={setRevokeTarget}
                         />
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeTab === 'scheduled' && (
-            <div className="overrides-table-section">
-              <div className="overrides-table-header">
-                <h2>Scheduled Overrides</h2>
-                <span className="overrides-count">{scheduledOverrides.length} scheduled</span>
-              </div>
-
-              <div className="override-capability-notice" role="status">
-                <Info size={18} />
-                <div>
-                  <strong>Future-Start Scheduled Overrides Not Supported by Current Backend</strong>
-                  <span>
-                    The backend override API (POST /api/v1/devices/&#123;device_id&#125;/overrides)
-                    creates overrides that activate immediately from server time (`started_at = now`)
-                    and rejects future start windows. Use the Schedules page to manage future or
-                    recurring laboratory operating windows.
-                  </span>
-                </div>
-              </div>
-
-              {scheduledOverrides.length === 0 ? (
-                <div className="override-empty" style={{ minHeight: 120 }}>
-                  <CalendarClock size={28} />
-                  <strong>No scheduled overrides</strong>
-                  <span>Only active, expired, and cancelled overrides are persisted on backend.</span>
-                </div>
-              ) : (
-                <div className="overrides-table-wrap">
-                  <table className="overrides-table">
-                    <thead>
-                      <tr>
-                        <th>Target</th>
-                        <th>Lab</th>
-                        <th>Started</th>
-                        <th>Expires</th>
-                        <th>Reason</th>
-                        <th>Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {scheduledOverrides.map((o) => (
-                        <tr key={o.override_id}>
-                          <td>
-                            <strong>{o.pcNumber}</strong>
-                          </td>
-                          <td>{o.labName}</td>
-                          <td>{formatDateTime(o.started_at)}</td>
-                          <td>{formatDateTime(o.expires_at)}</td>
-                          <td>{o.reason}</td>
-                          <td>
-                            <StatusBadge status={o.derivedStatus} />
-                          </td>
-                        </tr>
                       ))}
                     </tbody>
                   </table>
@@ -1913,13 +2018,31 @@ export default function OverridesPage() {
                 <div className="audit-log-header">
                   <div>
                     <h2>Override Lifecycle History</h2>
-                    <small style={{ color: '#8195a8', fontSize: 11 }}>
+                    <small style={{ color: '#64748B', fontSize: 11 }}>
                       Real active, expired, and cancelled overrides loaded from GET
                       /api/v1/devices/&#123;device_id&#125;/overrides
                     </small>
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <div style={{ minWidth: 160 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div className="pwr-input-wrap" style={{ flex: '1 1 180px', minWidth: 160 }}>
+                      <Search size={14} />
+                      <input
+                        type="search"
+                        aria-label="Search override history"
+                        value={historySearch}
+                        onChange={(e) => setHistorySearch(e.target.value)}
+                        placeholder="Search workstation, reason..."
+                      />
+                    </div>
+                    <div style={{ minWidth: 155 }}>
+                      <SelectControl
+                        ariaLabel="Filter override history by laboratory"
+                        value={historyLabFilter}
+                        options={activeLabOptions}
+                        onChange={setHistoryLabFilter}
+                      />
+                    </div>
+                    <div style={{ minWidth: 155 }}>
                       <SelectControl
                         ariaLabel="Filter override history by status"
                         value={historyFilter}
@@ -1948,40 +2071,79 @@ export default function OverridesPage() {
                     <span>Overrides created, expired, or cancelled across your labs appear here.</span>
                   </div>
                 ) : (
-                  <div className="audit-log-table-wrap">
-                    <table className="audit-log-table">
-                      <thead>
-                        <tr>
-                          <th>Started</th>
-                          <th>Expires</th>
-                          <th>Workstation</th>
-                          <th>Lab</th>
-                          <th>Admin Session</th>
-                          <th>Duration</th>
-                          <th>Reason</th>
-                          <th>Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredHistoryOverrides.map((entry) => (
-                          <tr key={entry.override_id}>
-                            <td>{formatDateTime(entry.started_at)}</td>
-                            <td>{formatDateTime(entry.expires_at)}</td>
-                            <td>
-                              <strong>{entry.pcNumber}</strong>
-                            </td>
-                            <td>{entry.labName}</td>
-                            <td>{entry.admin_session_id.slice(0, 8)}&hellip;</td>
-                            <td>{formatDurationBetween(entry.started_at, entry.expires_at)}</td>
-                            <td>{entry.reason}</td>
-                            <td>
-                              <StatusBadge status={entry.derivedStatus} />
-                            </td>
+                  <>
+                    <div className="audit-log-table-wrap">
+                      <table className="audit-log-table">
+                        <thead>
+                          <tr>
+                            <th>Started</th>
+                            <th>Expires</th>
+                            <th>Workstation</th>
+                            <th>Lab</th>
+                            <th>Created By</th>
+                            <th>Duration</th>
+                            <th>Reason</th>
+                            <th>Status</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody>
+                          {pagedHistoryOverrides.map((entry) => {
+                            const isEnded =
+                              entry.derivedStatus === 'EXPIRED' || entry.derivedStatus === 'REVOKED';
+                            return (
+                              <tr
+                                key={entry.override_id}
+                                className={isEnded ? 'pwr-row--ended' : undefined}
+                              >
+                                <td>{formatDateTime(entry.started_at)}</td>
+                                <td>{formatDateTime(entry.expires_at)}</td>
+                                <td>
+                                  <strong>{entry.pcNumber}</strong>
+                                </td>
+                                <td>{entry.labName}</td>
+                                <td>
+                                  {entry.creatorUsername
+                                    ? `${entry.creatorUsername} · ${entry.admin_session_id.slice(0, 8)}…`
+                                    : `${entry.admin_session_id.slice(0, 8)}…`}
+                                </td>
+                                <td>{formatDurationBetween(entry.started_at, entry.expires_at)}</td>
+                                <td>{entry.reason}</td>
+                                <td>
+                                  <StatusBadge status={entry.derivedStatus} />
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    {filteredHistoryOverrides.length > 10 && (
+                      <div className="pwr-pagination">
+                        <span>
+                          Showing {historyPage * 10 + 1}–{Math.min((historyPage + 1) * 10, filteredHistoryOverrides.length)} of{' '}
+                          {filteredHistoryOverrides.length}
+                        </span>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button
+                            type="button"
+                            className="pwr-btn pwr-btn--sm"
+                            disabled={historyPage === 0}
+                            onClick={() => setHistoryPage((p) => Math.max(0, p - 1))}
+                          >
+                            <ChevronLeft size={14} /> Previous
+                          </button>
+                          <button
+                            type="button"
+                            className="pwr-btn pwr-btn--sm"
+                            disabled={(historyPage + 1) * 10 >= filteredHistoryOverrides.length}
+                            onClick={() => setHistoryPage((p) => p + 1)}
+                          >
+                            Next <ChevronRight size={14} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
@@ -1989,7 +2151,7 @@ export default function OverridesPage() {
                 <div className="audit-log-header">
                   <div>
                     <h2>Authorization Audit Events (Overrides)</h2>
-                    <small style={{ color: '#8195a8', fontSize: 11 }}>
+                    <small style={{ color: '#64748B', fontSize: 11 }}>
                       Backend authorization audit records (ALLOWED create/extend/cancel and DENIED
                       attempts) from /api/v1/audit-logs
                     </small>
@@ -2038,9 +2200,8 @@ export default function OverridesPage() {
                               <td>{labNameById[ev.resource_lab_id] ?? ev.resource_lab_id}</td>
                               <td>
                                 <span
-                                  className={`audit-result ${
-                                    ev.result === 'ALLOWED' ? 'success' : 'failed'
-                                  }`}
+                                  className={`audit-result ${ev.result === 'ALLOWED' ? 'success' : 'failed'
+                                    }`}
                                 >
                                   {ev.result === 'ALLOWED' ? (
                                     <Check size={12} />

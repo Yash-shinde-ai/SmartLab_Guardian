@@ -37,6 +37,19 @@ def _request_device_id(url: str, json_payload: object) -> str | None:
                             return session.device_id
                 except Exception:
                     pass
+        if "access-attempt" in segments:
+            index = segments.index("access-attempt")
+            if index + 1 < len(segments):
+                event_id = segments[index + 1]
+                try:
+                    from backend.app.core.database import SessionLocal
+                    from backend.app.models.models import AdminAccessEvent
+                    with SessionLocal() as db:
+                        event = db.get(AdminAccessEvent, event_id)
+                        if event is not None and event.device_id:
+                            return event.device_id
+                except Exception:
+                    pass
         if "devices" in segments:
             index = segments.index("devices")
             if index + 1 < len(segments):

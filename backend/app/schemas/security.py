@@ -98,7 +98,7 @@ class SecurityEventDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     process_name: str = Field(min_length=1, max_length=255)
-    policy_id: str = Field(min_length=1, max_length=36)
+    policy_id: str = Field(min_length=1, max_length=128)
 
     @field_validator("process_name")
     @classmethod

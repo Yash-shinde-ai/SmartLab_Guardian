@@ -1,7 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 import type { WSEvent } from '../types/events';
 import Computers from './Computers';
+
+const renderComputers = () => render(<MemoryRouter><Computers /></MemoryRouter>);
 
 const {
   getDevices,
@@ -112,7 +115,7 @@ describe('Workstations enrollment UX', () => {
       enrollment_code: 'one-time-enroll-code-pc01-secret',
     });
 
-    render(<Computers />);
+    renderComputers();
 
     expect(await screen.findByText('Enrollment: NOT ENROLLED')).toBeInTheDocument();
     const enrollBtn = screen.getByRole('button', { name: 'Activate / Connect' });
@@ -224,7 +227,7 @@ describe('Workstations enrollment UX', () => {
     }]);
     getWorkstationEnrollments.mockResolvedValue([pending]);
 
-    render(<Computers />);
+    renderComputers();
     fireEvent.click(await screen.findByRole('button', { name: 'Check progress' }));
 
     expect(await screen.findByText(/A valid one-time code has already been issued/i)).toBeInTheDocument();
@@ -268,7 +271,7 @@ describe('Workstations enrollment UX', () => {
       device_token_created_at: null,
     });
 
-    render(<Computers />);
+    renderComputers();
 
     expect(await screen.findByText('Enrollment: ACTIVE')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Actions for PC-02' }));
@@ -299,7 +302,7 @@ describe('Workstations enrollment UX', () => {
       },
     ]);
 
-    const { unmount } = render(<Computers />);
+    const { unmount } = renderComputers();
     expect(await screen.findByText('PC-03')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Enroll' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument();
@@ -319,7 +322,7 @@ describe('Workstations enrollment UX', () => {
       },
     ]);
 
-    render(<Computers />);
+    renderComputers();
     fireEvent.click(await screen.findByRole('button', { name: 'View PC-03' }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByLabelText('Enrollment progress')).toHaveTextContent('Verified Active');
@@ -363,7 +366,7 @@ describe('Workstations enrollment UX', () => {
       enrollment_code: 'fresh-enrollment-code',
     });
 
-    render(<Computers />);
+    renderComputers();
     fireEvent.click(await screen.findByRole('button', { name: /Retry connection/ }));
     expect(await screen.findByText('fresh-enrollment-code')).toBeInTheDocument();
   });
@@ -396,7 +399,7 @@ describe('Workstations enrollment UX', () => {
     ]);
     updateWorkstation.mockResolvedValue(updated);
 
-    render(<Computers />);
+    renderComputers();
     await screen.findByText('PC-05');
     fireEvent.click(screen.getByRole('button', { name: 'Actions for PC-05' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Edit workstation' }));
@@ -440,7 +443,7 @@ describe('Workstations enrollment UX', () => {
       decommissioned_at: new Date().toISOString(),
     });
 
-    render(<Computers />);
+    renderComputers();
     await screen.findByText('PC-06');
     fireEvent.click(screen.getByRole('button', { name: 'Actions for PC-06' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Delete / decommission' }));

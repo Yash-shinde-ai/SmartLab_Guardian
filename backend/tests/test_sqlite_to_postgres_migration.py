@@ -459,7 +459,7 @@ def postgresql_test_database():
     try:
         alembic_config = Config(str(project_root / "alembic.ini"))
         alembic_config.set_main_option("sqlalchemy.url", url.render_as_string(hide_password=False).replace("%", "%%"))
-        command.upgrade(alembic_config, "head")
+        command.upgrade(alembic_config, migration.TARGET_REVISION)
         yield engine, url.database
     finally:
         engine.dispose()
@@ -511,7 +511,7 @@ def test_postgresql_schema_check_rejects_nullability_drift(postgresql_target, tm
             transaction = target.begin()
             target.execute(text("ALTER TABLE public.labs ALTER COLUMN description SET NOT NULL"))
             with pytest.raises(migration.MigrationPreflightError, match="Source/target nullability mismatch"):
-                migration._assert_schema_compatible(source, target, Base.metadata.tables["labs"])
+                migration._assert_schema_compatible(source, target, migration._model_metadata().tables["labs"])
             transaction.rollback()
     finally:
         source_engine.dispose()
@@ -524,7 +524,7 @@ def test_postgresql_schema_check_rejects_timezone_drift(postgresql_target, tmp_p
             transaction = target.begin()
             target.execute(text("ALTER TABLE public.devices ALTER COLUMN last_seen_at TYPE timestamp without time zone USING last_seen_at AT TIME ZONE 'UTC'"))
             with pytest.raises(migration.MigrationPreflightError, match="Incompatible data type"):
-                migration._assert_schema_compatible(source, target, Base.metadata.tables["devices"])
+                migration._assert_schema_compatible(source, target, migration._model_metadata().tables["devices"])
             transaction.rollback()
     finally:
         source_engine.dispose()

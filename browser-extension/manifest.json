@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "SmartLab Guardian Lab Pages",
-  "version": "0.2.0",
-  "description": "Reports approved lab pages during scheduled sessions and applies the lab restricted-website policy.",
-  "permissions": ["alarms", "storage", "tabs"],
+  "version": "0.3.0",
+  "description": "Monitors institutional lab website activity with active duration timing and enforces restricted-website policies.",
+  "permissions": ["alarms", "storage", "tabs", "webNavigation", "idle"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
   "optional_host_permissions": ["https://*/*", "http://127.0.0.1/*", "http://localhost/*"],
   "background": { "service_worker": "background.js" },
   "action": { "default_title": "SmartLab Guardian Lab Pages", "default_popup": "setup.html" },

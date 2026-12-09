@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
-from .presence import PresenceReading, PresenceState
+from .presence import PresenceProviderType, PresenceReading, PresenceState, SensorHealthStatus
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +132,8 @@ class VisionMonitor:
     """
 
     provider_name = "WEBCAM"
+    provider_type = PresenceProviderType.WEBCAM
+    is_real_sensor = True
 
     def __init__(
         self,
@@ -249,12 +251,40 @@ class VisionMonitor:
             self._sent = self._latest
             return self._latest
 
+    def get_health_status(self) -> SensorHealthStatus:
+        observation = self.latest(max_age=self.interval * 3)
+        if observation is None:
+            return SensorHealthStatus.UNAVAILABLE
+        if observation.camera_status != "ACTIVE":
+            return SensorHealthStatus.UNAVAILABLE
+        return SensorHealthStatus.HEALTHY
+
+    def is_healthy(self) -> bool:
+        return self.get_health_status() == SensorHealthStatus.HEALTHY
+
     def read_presence(self) -> PresenceReading:
         observation = self.latest(max_age=self.interval * 3)
-        if observation is None or observation.person_present is None:
-            return PresenceReading(PresenceState.UNKNOWN, datetime.now(timezone.utc), None, self.provider_name)
+        if observation is None or observation.camera_status != "ACTIVE" or observation.person_present is None:
+            health = SensorHealthStatus.HEALTHY if (observation and observation.camera_status == "ACTIVE") else SensorHealthStatus.UNAVAILABLE
+            return PresenceReading(
+                PresenceState.UNKNOWN,
+                datetime.now(timezone.utc),
+                None,
+                self.provider_name,
+                provider_type=self.provider_type,
+                health_status=health,
+                is_real_sensor=self.is_real_sensor,
+            )
         state = PresenceState.PRESENT if observation.person_present else PresenceState.ABSENT
-        return PresenceReading(state, observation.observed_at, observation.confidence, self.provider_name)
+        return PresenceReading(
+            state,
+            observation.observed_at,
+            observation.confidence,
+            self.provider_name,
+            provider_type=self.provider_type,
+            health_status=SensorHealthStatus.HEALTHY,
+            is_real_sensor=self.is_real_sensor,
+        )
 
 
 class ReportedVision(VisionMonitor):

@@ -69,6 +69,12 @@ export class WebSocketService {
         ? configuredUrl
         : `${configuredUrl}${configuredUrl.includes('?') ? '&' : '?'}snapshot=true`;
     }
+    const configuredApi = (import.meta.env.VITE_API_BASE_URL || '').trim();
+    if (/^https?:\/\//i.test(configuredApi)) {
+      const apiUrl = new URL(configuredApi);
+      const protocol = apiUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${protocol}//${apiUrl.host}/api/v1/ws?snapshot=true`;
+    }
     const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
     const host = typeof window !== 'undefined' && window.location.host ? window.location.host : 'localhost:8000';
     const protocol = isHttps ? 'wss:' : 'ws:';

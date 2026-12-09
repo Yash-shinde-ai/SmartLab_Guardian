@@ -82,6 +82,8 @@ class AgentConfig:
     vision_detector: str = ""
     vision_camera_index: int = 0
     ca_bundle: str = ""
+    browser_bridge_enabled: bool = True
+    browser_bridge_port: int = 8765
     agent_token: str = field(default="", repr=False)
 
     @classmethod
@@ -150,6 +152,8 @@ class AgentConfig:
             vision_detector=os.getenv("SMARTLAB_VISION_DETECTOR", "").strip(),
             vision_camera_index=max(0, int(os.getenv("SMARTLAB_VISION_CAMERA_INDEX", "0"))),
             ca_bundle=os.getenv("SMARTLAB_CA_BUNDLE", "").strip(),
+            browser_bridge_enabled=read_bool("SMARTLAB_BROWSER_BRIDGE_ENABLED", True),
+            browser_bridge_port=int(os.getenv("SMARTLAB_BROWSER_BRIDGE_PORT", "8765")),
             agent_token=os.getenv("SMARTLAB_AGENT_TOKEN", "").strip(),
         )
         config.validate()
@@ -180,3 +184,5 @@ class AgentConfig:
             raise ValueError("typed content monitoring requires an explicit authorization mechanism")
         if self.shutdown_warning_seconds <= 0 or self.voice_repeat_interval <= 0:
             raise ValueError("shutdown warning and voice repeat intervals must be positive")
+        if self.browser_bridge_port < 0 or self.browser_bridge_port > 65535:
+            raise ValueError("browser_bridge_port must be between 0 and 65535")

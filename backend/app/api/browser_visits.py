@@ -10,7 +10,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
-from ..models.models import BrowserVisit, Device, LabSchedule
+from ..models.models import BrowserVisit, Device, DeviceSession, LabSchedule
+from ..schemas.monitoring import ExtensionWebEventCreate
+from ..services.activity_monitoring import record_web_activity_event, split_csv_list
 from .auth import get_db
 
 router = APIRouter(prefix="/api/v1/browser-visits")
@@ -69,6 +71,8 @@ def browser_device(db: Session, device_id: str, token: str) -> Device:
     device = db.get(Device, device_id)
     if device is None or device.device_id == "WEB_DASHBOARD":
         raise HTTPException(404, "Workstation not registered.")
+    if device.decommissioned_at is not None:
+        raise HTTPException(403, "Workstation has been decommissioned.")
     return device
 
 
@@ -90,15 +94,46 @@ def browser_policy(
     from .agent_control import current_policy, device_lab, restrictions
 
     device = browser_device(db, device_id, x_smartlab_browser_token)
-    policy = current_policy(db, device.lab_id or device.lab_name, datetime.now(timezone.utc))
-    rules = restrictions(policy, device_lab(db, device))
+    lab_row = device_lab(db, device)
+    policy = current_policy(db, (lab_row.lab_id if lab_row is not None else (device.lab_id or device.lab_name)), datetime.now(timezone.utc))
+    rules = restrictions(policy, lab_row, db=db, lab_id=(lab_row.lab_id if lab_row is not None else None))
     response.headers["Cache-Control"] = "no-store"
     return {
         "restricted_domains": rules["domains"],
         "enforce": rules["enforce"],
         "exam_mode": rules["exam_mode"],
         "policy_version": policy.version if policy else None,
+        "capture_full_url": bool(getattr(policy, "capture_full_url", True)) if policy else True,
+        "privacy_excluded_domains": split_csv_list(getattr(policy, "privacy_excluded_domains", "")) if policy else [],
     }
+
+
+@router.post("/events", status_code=202)
+def record_extension_web_event(
+    payload: ExtensionWebEventCreate,
+    x_smartlab_browser_token: str = Header(default=""),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    from .agent_control import current_policy, device_lab
+
+    device = browser_device(db, payload.device_id, x_smartlab_browser_token)
+    lab_row = device_lab(db, device)
+    policy = current_policy(db, (lab_row.lab_id if lab_row is not None else (device.lab_id or device.lab_name)), datetime.now(timezone.utc))
+    active_sess = (
+        db.query(DeviceSession)
+        .filter_by(device_id=device.device_id, ended_at=None)
+        .order_by(DeviceSession.started_at.desc())
+        .first()
+    )
+    status = record_web_activity_event(
+        db,
+        payload,
+        device,
+        policy=policy,
+        lab=lab_row,
+        fallback_session_id=active_sess.session_id if active_sess else None,
+    )
+    return {"status": status}
 
 
 class ViolationCreate(BaseModel):

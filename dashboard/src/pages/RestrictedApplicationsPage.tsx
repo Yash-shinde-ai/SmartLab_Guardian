@@ -488,6 +488,7 @@ export default function RestrictedApplicationsPage() {
 
   const [selectedLab, setSelectedLab] = useState<string>(ALL_SCOPES);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
+  const [sortBy, setSortBy] = useState<'name' | 'process' | 'updated' | 'scope'>('name');
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
 
@@ -518,21 +519,23 @@ export default function RestrictedApplicationsPage() {
       setPartialWarning(null);
       setZeroAssignedLabsNotice(false);
 
+      const hasClientFilters = statusFilter !== 'ALL' || search.trim() !== '';
       try {
         const [policiesRes, labsRes] = await Promise.allSettled([
           ApiClient.getRestrictedApplications({
             lab_id: selectedLab !== ALL_SCOPES ? selectedLab : undefined,
-            limit: PAGE_SIZE,
-            offset: (page - 1) * PAGE_SIZE,
+            limit: hasClientFilters ? 500 : PAGE_SIZE,
+            offset: hasClientFilters ? 0 : (page - 1) * PAGE_SIZE,
           }),
           ApiClient.getLabs(),
         ]);
 
         if (seq !== requestSeqRef.current) return;
 
-        const hasZeroLabs = labsRes.status === 'fulfilled' && labsRes.value.length === 0;
+        const safeLabs = labsRes.status === 'fulfilled' && Array.isArray(labsRes.value) ? labsRes.value : [];
+        const hasZeroLabs = labsRes.status === 'fulfilled' && safeLabs.length === 0;
         if (labsRes.status === 'fulfilled') {
-          setLabs(labsRes.value);
+          setLabs(safeLabs);
           setLabsLoaded(true);
         } else {
           setLabsLoaded(false);
@@ -548,8 +551,11 @@ export default function RestrictedApplicationsPage() {
           throw policiesRes.reason;
         }
 
-        setPolicies(policiesRes.value.items);
-        setTotalPolicies(policiesRes.value.total);
+        const nextItems = Array.isArray(policiesRes.value?.items) ? policiesRes.value.items : [];
+        setPolicies(nextItems);
+        setTotalPolicies(
+          typeof policiesRes.value?.total === 'number' ? policiesRes.value.total : nextItems.length,
+        );
 
         if (labsRes.status === 'rejected') {
           setPartialWarning('Laboratory names could not be loaded; displaying lab IDs.');
@@ -568,7 +574,7 @@ export default function RestrictedApplicationsPage() {
         }
       }
     },
-    [canManage, isSuperAdmin, page, selectedLab],
+    [canManage, isSuperAdmin, page, search, selectedLab, statusFilter],
   );
 
   useEffect(() => {
@@ -585,7 +591,7 @@ export default function RestrictedApplicationsPage() {
 
   const filteredPolicies = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return policies.filter((item) => {
+    const list = policies.filter((item) => {
       if (statusFilter === 'ENABLED' && !item.enabled) return false;
       if (statusFilter === 'DISABLED' && item.enabled) return false;
       if (!q) return true;
@@ -597,16 +603,41 @@ export default function RestrictedApplicationsPage() {
         scopeName.includes(q)
       );
     });
-  }, [labMap, policies, search, statusFilter]);
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      switch (sortBy) {
+        case 'process':
+          return a.process_name.localeCompare(b.process_name);
+        case 'updated':
+          return Date.parse(b.updated_at) - Date.parse(a.updated_at);
+        case 'scope':
+          return resolveScopeLabel(a.lab_id, labMap).localeCompare(
+            resolveScopeLabel(b.lab_id, labMap),
+          );
+        case 'name':
+        default:
+          return a.display_name.localeCompare(b.display_name);
+      }
+    });
+    return sorted;
+  }, [labMap, policies, search, sortBy, statusFilter]);
 
-  const isMultiPage = totalPolicies > PAGE_SIZE;
+  const isClientFiltered = statusFilter !== 'ALL' || search.trim() !== '';
+  const visiblePolicies = useMemo(() => {
+    if (!isClientFiltered) return filteredPolicies;
+    const start = (page - 1) * PAGE_SIZE;
+    return filteredPolicies.slice(start, start + PAGE_SIZE);
+  }, [filteredPolicies, isClientFiltered, page]);
+
+  const effectiveTotal = isClientFiltered ? filteredPolicies.length : totalPolicies;
+  const isMultiPage = effectiveTotal > PAGE_SIZE;
   const pageSuffix = isMultiPage ? ' (page)' : '';
   const enabledCount = useMemo(() => policies.filter((p) => p.enabled).length, [policies]);
   const disabledCount = policies.length - enabledCount;
   const globalCount = useMemo(() => policies.filter((p) => p.lab_id === null).length, [policies]);
 
-  const totalPages = Math.max(1, Math.ceil(totalPolicies / PAGE_SIZE));
-  const hasFilters = selectedLab !== ALL_SCOPES || statusFilter !== 'ALL' || search.trim() !== '';
+  const totalPages = Math.max(1, Math.ceil(effectiveTotal / PAGE_SIZE));
+  const hasFilters = selectedLab !== ALL_SCOPES || isClientFiltered;
 
   const canWritePolicy = (policy: RestrictedApplication): boolean => {
     if (policy.lab_id === null && !isSuperAdmin) return false;
@@ -780,12 +811,12 @@ export default function RestrictedApplicationsPage() {
           <Loader2
             size={28}
             className="spin"
-            style={{ color: '#60a5fa', margin: '0 auto 12px' }}
+            style={{ color: '#4338E8', margin: '0 auto 12px' }}
           />
-          <div style={{ color: '#e2e8f0', fontSize: 14, fontWeight: 700 }}>
+          <div style={{ color: '#172033', fontSize: 14, fontWeight: 700 }}>
             Loading Restricted Application Policies…
           </div>
-          <p style={{ color: '#8195a8', fontSize: 12, marginTop: 6 }}>
+          <p style={{ color: '#64748B', fontSize: 12, marginTop: 6 }}>
             Synchronizing monitored process rules across your authorized laboratory scope.
           </p>
         </section>
@@ -805,7 +836,7 @@ export default function RestrictedApplicationsPage() {
       {!loading && !loadError && zeroAssignedLabsNotice && (
         <section className="policy-panel">
           <div className="policy-empty-state" role="status">
-            <ShieldAlert size={28} style={{ color: '#fbbf24', margin: '0 auto 10px' }} />
+            <ShieldAlert size={28} style={{ color: '#D97706', margin: '0 auto 10px' }} />
             <strong>No Laboratories Assigned to This Account</strong>
             <p>
               Your Lab Administrator account has no active laboratory assignments, so lab-scoped
@@ -822,7 +853,7 @@ export default function RestrictedApplicationsPage() {
             <div className="policy-stat">
               <div>
                 <span>Configured Rules</span>
-                <i style={{ color: '#60a5fa' }}>
+                <i style={{ color: '#4338E8' }}>
                   <AppWindow size={15} />
                 </i>
               </div>
@@ -897,6 +928,20 @@ export default function RestrictedApplicationsPage() {
                 </select>
                 <ChevronDown size={14} />
               </div>
+
+              <div className="policy-select">
+                <select
+                  aria-label="Sort restricted applications"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as 'name' | 'process' | 'updated' | 'scope')}
+                >
+                  <option value="name">Sort: Display Name</option>
+                  <option value="process">Sort: Process Name</option>
+                  <option value="scope">Sort: Lab Scope</option>
+                  <option value="updated">Sort: Last Updated</option>
+                </select>
+                <ChevronDown size={14} />
+              </div>
             </div>
 
             <div className="policy-search">
@@ -964,7 +1009,7 @@ export default function RestrictedApplicationsPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredPolicies.map((policy) => {
+                    {visiblePolicies.map((policy) => {
                       const writable = canWritePolicy(policy);
                       const isToggling = togglingId === policy.id;
                       const scopeLabel = resolveScopeLabel(policy.lab_id, labMap);
@@ -991,7 +1036,7 @@ export default function RestrictedApplicationsPage() {
                               {scopeLabel}
                             </span>
                             {policy.lab_id === null && !isSuperAdmin && (
-                              <div style={{ color: '#8195a8', fontSize: 10, marginTop: 4 }}>
+                              <div style={{ color: '#64748B', fontSize: 10, marginTop: 4 }}>
                                 Super Admin only
                               </div>
                             )}
@@ -1074,7 +1119,7 @@ export default function RestrictedApplicationsPage() {
             {totalPages > 1 && (
               <div className="alerts-pagination" style={{ marginTop: 16 }}>
                 <span>
-                  Page <b>{page}</b> of <b>{totalPages}</b> ({totalPolicies} total policies)
+                  Page <b>{page}</b> of <b>{totalPages}</b> ({effectiveTotal} total policies)
                 </span>
                 <div>
                   <button

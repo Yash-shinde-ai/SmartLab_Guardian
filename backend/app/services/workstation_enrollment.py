@@ -6,10 +6,11 @@ import secrets
 import uuid
 
 from fastapi import HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from ..core.agent_auth import has_device_credential
 from ..core.database import commit_with_rollback
 from ..models.models import (
     AdminLabAssignment,
@@ -21,7 +22,7 @@ from ..models.models import (
 )
 from ..schemas.workstation_enrollment import WorkstationEnrollmentCreate, WorkstationUpdate
 from ..api.auth import require_lab_access
-from .device_auth import generate_device_token, validate_device_identity_allowed
+from .device_auth import clear_device_credential, generate_device_token, validate_device_identity_allowed
 
 logger = logging.getLogger("backend.workstation_enrollment")
 ENROLLMENT_CODE_TTL = timedelta(minutes=10)
@@ -99,6 +100,7 @@ def _status_for_device(
     enrollment: WorkstationEnrollment | None,
     now: datetime,
 ) -> str:
+    has_token = has_device_credential(device)
     if enrollment is not None:
         if (
             enrollment.status == "PENDING"
@@ -108,12 +110,12 @@ def _status_for_device(
             enrollment.status = "FAILED"
             enrollment.enrollment_code_hash = None
             enrollment.expires_at = None
-        if enrollment.status == "ACTIVE" and device.device_token_hash is None:
+        if enrollment.status == "ACTIVE" and not has_token:
             return "REVOKED" if _latest_revocation(db, device.device_id) else "NOT_ENROLLED"
-        if enrollment.status == "REVOKED" and device.device_token_hash is not None:
+        if enrollment.status == "REVOKED" and has_token:
             return "ACTIVE"
         return enrollment.status
-    if device.device_token_hash is not None:
+    if has_token:
         return "ACTIVE"
     if _latest_revocation(db, device.device_id) is not None:
         return "REVOKED"
@@ -183,7 +185,7 @@ def issue_retry_code(
     now = datetime.now(timezone.utc)
     enrollment = db.get(WorkstationEnrollment, device.device_id)
     status = _status_for_device(db, device, enrollment, now)
-    if status == "ACTIVE" and device.device_token_hash is not None:
+    if status == "ACTIVE" and has_device_credential(device):
         raise HTTPException(status_code=409, detail="Workstation is already enrolled")
     if status == "PENDING":
         raise HTTPException(status_code=409, detail="Enrollment code is still valid")
@@ -212,8 +214,7 @@ def issue_retry_code(
     # ENROLLING means the exchange may have succeeded while the Agent failed to
     # persist its token; a new admin-issued code invalidates that orphaned token.
     if status == "ENROLLING":
-        device.device_token_hash = None
-        device.device_token_created_at = None
+        clear_device_credential(device)
     _record_admin_action(db, session, device, "WORKSTATION_ENROLLMENT_RETRY")
     commit_with_rollback(db)
     db.refresh(enrollment)
@@ -241,7 +242,7 @@ def update_workstation(
     status = _status_for_device(db, device, enrollment, datetime.now(timezone.utc))
     lab_changed = device.lab_id != lab.lab_id
     if lab_changed and (
-        device.device_token_hash is not None
+        has_device_credential(device)
         or status in {"PENDING", "ENROLLING", "ACTIVE"}
     ):
         raise HTTPException(
@@ -249,12 +250,12 @@ def update_workstation(
             detail="Revoke the workstation credential and finish or cancel enrollment before changing laboratories",
         )
 
-    _record_admin_action(db, session, device, "WORKSTATION_UPDATE")
     device.device_name = payload.device_name
     device.hostname = payload.hostname
     device.details = payload.details
     device.lab_name = lab.name
     device.lab_id = lab.lab_id
+    _record_admin_action(db, session, device, "WORKSTATION_UPDATE")
     if lab_changed:
         if enrollment is not None:
             enrollment.lab_id = lab.lab_id
@@ -274,11 +275,10 @@ def decommission_workstation(
         raise HTTPException(status_code=410, detail="Workstation has already been decommissioned")
     _authorize_device(db, session, device)
     now = datetime.now(timezone.utc)
-    if device.device_token_hash is not None:
+    if has_device_credential(device):
         _record_admin_action(db, session, device, "DEVICE_TOKEN_REVOKE")
     _record_admin_action(db, session, device, "WORKSTATION_DECOMMISSION")
-    device.device_token_hash = None
-    device.device_token_created_at = None
+    clear_device_credential(device)
     device.decommissioned_at = now
     enrollment = db.get(WorkstationEnrollment, device.device_id)
     if enrollment is not None:
@@ -315,7 +315,7 @@ def exchange_enrollment_code(
         enrollment.expires_at = None
         commit_with_rollback(db)
         raise HTTPException(status_code=410, detail="Enrollment code has expired")
-    if device.lab_id != enrollment.lab_id or device.device_token_hash is not None:
+    if device.lab_id != enrollment.lab_id or has_device_credential(device):
         raise HTTPException(status_code=409, detail="Workstation enrollment state is inconsistent")
     lab = db.get(Lab, enrollment.lab_id)
     if lab_name is not None:
@@ -363,8 +363,18 @@ def exchange_enrollment_code(
 
     assign_token = db.execute(
         update(Device)
-        .where(Device.device_id == device_id, Device.lab_id == enrollment.lab_id, Device.device_token_hash.is_(None))
-        .values(device_token_hash=token_hash, device_token_created_at=now)
+        .where(
+            Device.device_id == device_id,
+            Device.lab_id == enrollment.lab_id,
+            Device.device_token_hash.is_(None),
+            Device.credential_hash.is_(None),
+        )
+        .values(
+            device_token_hash=token_hash,
+            device_token_created_at=now,
+            credential_hash=token_hash,
+            enrolled_at=func.coalesce(Device.enrolled_at, now),
+        )
         .execution_options(synchronize_session=False)
     )
     if assign_token.rowcount != 1:
@@ -384,7 +394,7 @@ def confirm_enrollment(db: Session, device: Device) -> None:
         raise HTTPException(status_code=403, detail="Workstation laboratory assignment changed")
     if enrollment.status == "ACTIVE":
         return
-    if enrollment.status != "ENROLLING" or device.device_token_hash is None:
+    if enrollment.status != "ENROLLING" or not has_device_credential(device):
         raise HTTPException(status_code=409, detail="Workstation enrollment is not awaiting confirmation")
     enrollment.status = "ACTIVE"
     commit_with_rollback(db)
@@ -454,7 +464,7 @@ async def broadcast_workstation_enrollment_update(db: Session, device_id: str) -
     expires_at = record["expires_at"]
     payload = {
         **record,
-        "enrolled": device.device_token_hash is not None,
+        "enrolled": has_device_credential(device),
         "last_seen_at": last_seen.isoformat() if isinstance(last_seen, datetime) else last_seen,
         "expires_at": expires_at.isoformat() if isinstance(expires_at, datetime) else expires_at,
     }

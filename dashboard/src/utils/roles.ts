@@ -64,7 +64,15 @@ export function canViewWindowsUsernames(role: string | null): boolean {
 }
 
 export function canManageSchedules(role: string | null): boolean {
+  return hasRole(role, ['SUPER_ADMIN', 'LAB_ADMIN', 'SUBJECT_TEACHER']);
+}
+
+export function canManageMonitoringPolicies(role: string | null): boolean {
   return isAdminRole(role);
+}
+
+export function canListMonitoringPoliciesAndAudit(role: string | null): boolean {
+  return hasOperationalAccess(role);
 }
 
 export function canListSchedules(role: string | null): boolean {
@@ -83,8 +91,12 @@ export function canListLabsAndDevices(role: string | null): boolean {
   return hasOperationalAccess(role);
 }
 
+export function canSelectLabsAndWorkstations(role: string | null): boolean {
+  return hasRole(role, SCHEDULE_READ_ROLES);
+}
+
 export function getDefaultHomeRoute(role: string | null): string {
-  if (role === 'LAB_ASSISTANT') return '/lab-assistant';
+  if (role === 'LAB_ASSISTANT') return '/help-queue?tab=classroom';
   if (role === 'SUBJECT_TEACHER') return '/security-activity';
   return '/dashboard';
 }

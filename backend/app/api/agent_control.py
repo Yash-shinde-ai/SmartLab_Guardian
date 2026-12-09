@@ -10,12 +10,13 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from ..models.models import (
-    DecisionEvent, Device, DeviceSession, Lab, LabSchedule, MonitoringPolicy, ShutdownEvent, WorkstationCommand,
-    WorkstationOverride, WorkstationSecurityEvent,
+    DecisionEvent, Device, DeviceSession, Lab, LabSchedule, MonitoringPolicy, RestrictedApplication, ShutdownEvent,
+    WorkstationCommand, WorkstationOverride, WorkstationSecurityEvent,
 )
 from ..schemas.decision import DecisionCreate
 from ..schemas.shutdown import ShutdownEventCreate
 from ..core.agent_auth import token_matches
+from ..services.activity_attribution import attribute_activity
 from .auth import get_db
 from .browser_visits import active_schedules
 
@@ -33,13 +34,47 @@ def split_list(value: str | None) -> list[str]:
     return [item for item in (value or "").split(",") if item]
 
 
-def restricted_apps(policy: MonitoringPolicy | None = None) -> set[str]:
+def db_restricted_apps(db: Session | None, lab_id: str | None) -> set[str]:
+    if db is None:
+        return set()
+    condition = RestrictedApplication.lab_id.is_(None)
+    if lab_id:
+        condition = or_(condition, RestrictedApplication.lab_id == lab_id)
+    rows = db.scalars(
+        select(RestrictedApplication.process_name).where(
+            RestrictedApplication.enabled.is_(True),
+            condition,
+        )
+    ).all()
+    return {str(name).strip().casefold() for name in rows if name and str(name).strip()}
+
+
+def restricted_apps(
+    policy: MonitoringPolicy | None = None,
+    db: Session | None = None,
+    lab_id: str | None = None,
+) -> set[str]:
     configured = {name.strip().casefold() for name in os.getenv("SMARTLAB_RESTRICTED_APPS", "").split(",") if name.strip()}
-    return configured | set(split_list(policy.restricted_applications if policy else ""))
+    resolved_lab = lab_id or (policy.lab_id if policy is not None else None)
+    return configured | set(split_list(policy.restricted_applications if policy else "")) | db_restricted_apps(db, resolved_lab)
 
 
 def device_lab(db: Session, device: Device) -> Lab | None:
-    return db.get(Lab, device.lab_id) if device.lab_id else None
+    if device.lab_id:
+        lab = db.get(Lab, device.lab_id)
+        if lab is not None:
+            return lab
+    if device.lab_name:
+        lab = db.get(Lab, device.lab_name)
+        if lab is not None:
+            return lab
+        return db.scalars(select(Lab).where(Lab.name == device.lab_name).limit(1)).first()
+    return None
+
+
+def _resolved_lab_id(db: Session, device: Device) -> str | None:
+    lab = device_lab(db, device)
+    return lab.lab_id if lab is not None else (device.lab_id or device.lab_name)
 
 
 def exam_active(db: Session, device: Device) -> bool:
@@ -47,10 +82,16 @@ def exam_active(db: Session, device: Device) -> bool:
     return bool(lab and lab.exam_mode)
 
 
-def restrictions(policy: MonitoringPolicy | None, lab: Lab | None) -> dict:
-    """Policy restrictions merged with the exam lists; an exam always asks for enforcement."""
+def restrictions(
+    policy: MonitoringPolicy | None,
+    lab: Lab | None,
+    db: Session | None = None,
+    lab_id: str | None = None,
+) -> dict:
+    """Policy restrictions merged with RestrictedApplication rules and exam lists."""
     exam = bool(lab and lab.exam_mode)
-    apps = restricted_apps(policy) | (set(split_list(lab.exam_restricted_applications)) if exam else set())
+    resolved_lab = lab.lab_id if lab is not None else (lab_id or (policy.lab_id if policy is not None else None))
+    apps = restricted_apps(policy, db=db, lab_id=resolved_lab) | (set(split_list(lab.exam_restricted_applications)) if exam else set())
     domains = set(split_list(policy.restricted_domains if policy else ""))
     if exam:
         domains |= set(split_list(lab.exam_restricted_domains))
@@ -112,13 +153,36 @@ def record_security_event(
     if recorded_at.tzinfo is None:
         raise HTTPException(422, "The security event timestamp needs a timezone.")
     now = datetime.now(timezone.utc)
+    recorded_utc = min(recorded_at.astimezone(timezone.utc), now)
+    final = severity or SEVERITY.get(kind, "INFO")
     db.add(WorkstationSecurityEvent(
         event_id=event_id, device_id=device.device_id, kind=kind, detail=detail[:255],
-        recorded_at=min(recorded_at.astimezone(timezone.utc), now), severity=severity or SEVERITY.get(kind, "INFO"),
+        recorded_at=recorded_utc, severity=final,
         windows_user=windows_user, subject=subject, action_taken=action_taken,
     ))
+    attribution_details: dict[str, object] = {"detail": detail[:255]}
+    if subject:
+        attribution_details["subject"] = subject
+        if kind == "RESTRICTED_APPLICATION":
+            attribution_details["process_name"] = subject
+            attribution_details["application_name"] = subject
+        elif kind == "RESTRICTED_WEBSITE":
+            attribution_details["domain"] = subject
+    if action_taken:
+        attribution_details["action_taken"] = action_taken
+    attribute_activity(
+        db,
+        source_type="WORKSTATION_SECURITY_EVENT",
+        source_event_id=event_id,
+        event_type=kind,
+        device=device,
+        occurred_at=recorded_utc,
+        received_at=now,
+        details=attribution_details,
+        subject_username=windows_user,
+        severity=final,
+    )
     db.commit()
-    final = severity or SEVERITY.get(kind, "INFO")
     if final == "HIGH":
         from ..core.observability import notify
 
@@ -148,8 +212,10 @@ def receive_security_event(
     device: Device = Depends(enrolled_device),
     db: Session = Depends(get_db),
 ):
-    policy = current_policy(db, device.lab_id or device.lab_name, datetime.now(timezone.utc))
-    rules = restrictions(policy, device_lab(db, device))
+    resolved_lab_obj = device_lab(db, device)
+    lab_id = resolved_lab_obj.lab_id if resolved_lab_obj is not None else (device.lab_id or device.lab_name)
+    policy = current_policy(db, lab_id, datetime.now(timezone.utc))
+    rules = restrictions(policy, resolved_lab_obj, db=db, lab_id=lab_id)
     subject = None
     severity = None
     if payload.kind == "RESTRICTED_APPLICATION":
@@ -202,10 +268,13 @@ def within_shutdown_window(policy: MonitoringPolicy, now: datetime) -> bool:
     start, end = policy.allowed_shutdown_start, policy.allowed_shutdown_end
     if start is None or end is None:
         return False
-    local = now.astimezone().time()
-    if start <= end:
-        return start <= local < end
-    return local >= start or local < end
+    utc_now = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+    current = utc_now.time().replace(tzinfo=None)
+    start_time = start.replace(tzinfo=None)
+    end_time = end.replace(tzinfo=None)
+    if start_time <= end_time:
+        return start_time <= current < end_time
+    return current >= start_time or current < end_time
 
 
 def owned_active_session(db: Session, device: Device, session_id: str | None) -> DeviceSession:
@@ -223,21 +292,21 @@ def control_snapshot(
     db: Session = Depends(get_db),
 ):
     now = datetime.now(timezone.utc)
-    lab = device.lab_id or device.lab_name
+    lab_row = device_lab(db, device)
+    lab = lab_row.lab_id if lab_row is not None else (device.lab_id or device.lab_name)
     policy = current_policy(db, lab, now)
     event = db.get(ShutdownEvent, event_id) if event_id else None
     schedule_open = (
         active_schedules(now).with_only_columns(LabSchedule.schedule_id).where(LabSchedule.lab_id == lab)
     )
     response.headers["Cache-Control"] = "no-store"
-    lab_row = device_lab(db, device)
     exam = bool(lab_row and lab_row.exam_mode)
     return {
         "server_time": now.isoformat(),
         # An exam counts as an active class: no workstation may shut down during it.
         "schedule_active": exam or db.scalar(select(schedule_open.exists())),
         "exam_mode": exam,
-        "restrictions": restrictions(policy, lab_row),
+        "restrictions": restrictions(policy, lab_row, db=db, lab_id=lab),
         "commands": deliver_commands(db, device, now),
         "vision": {"enabled": bool(lab_row and lab_row.vision_enabled), "exam_checks": exam},
         "keep_on": db.scalar(select(active_override(device.device_id, now).exists())),
@@ -249,9 +318,13 @@ def control_snapshot(
             "warning_duration_seconds": policy.warning_duration_seconds,
             "minimum_confidence": policy.minimum_confidence,
             "protected_workloads": split_list(policy.protected_workloads),
-            "restricted_applications": sorted(restricted_apps(policy)),
+            "restricted_applications": sorted(restricted_apps(policy, db=db, lab_id=lab)),
             "restricted_domains": split_list(policy.restricted_domains),
             "enforce_restrictions": bool(policy.enforce_restrictions),
+            "capture_full_url": bool(getattr(policy, "capture_full_url", True)),
+            "privacy_excluded_domains": split_list(getattr(policy, "privacy_excluded_domains", "")),
+            "web_retention_days": int(getattr(policy, "web_retention_days", 30) or 30),
+            "file_retention_days": int(getattr(policy, "file_retention_days", 30) or 30),
             "shutdown_window_open": within_shutdown_window(policy, now),
         } if policy else None,
     }
@@ -319,12 +392,11 @@ def receive_decision(
     return {"status": "accepted"}
 
 
-@router.post("/{device_id}/shutdown", status_code=202)
-def receive_shutdown(
+def handle_shutdown_event(
     payload: ShutdownEventCreate,
-    device: Device = Depends(enrolled_device),
-    db: Session = Depends(get_db),
-):
+    device: Device,
+    db: Session,
+) -> dict[str, str]:
     if payload.device_id != device.device_id:
         raise HTTPException(403, "Shutdown workstation does not match credential.")
     session = owned_active_session(db, device, payload.device_session_id)
@@ -333,9 +405,12 @@ def receive_shutdown(
     if event and (event.device_id != device.device_id or event.device_session_id != session.session_id):
         raise HTTPException(409, "Shutdown attempt belongs to another workstation session.")
 
-    lab = device.lab_id or device.lab_name
+    if payload.status == "CANCELLED" and event is not None and event.status == "CANCELLED":
+        return {"status": "CANCELLED"}
+
+    lab = _resolved_lab_id(db, device)
+    policy = current_policy(db, lab, now) if lab else None
     if payload.status in {"CANDIDATE", "COUNTDOWN", "EXECUTING"}:
-        policy = current_policy(db, lab, now)
         if (
             not policy or policy.policy_id != payload.policy_id or policy.version != payload.policy_version
             or not within_shutdown_window(policy, now)
@@ -360,7 +435,7 @@ def receive_shutdown(
             values.update(warning_started_at=now, countdown_started_at=now)
         elif payload.status == "EXECUTING":
             started = event.countdown_started_at
-            if started is None or event.policy_id != policy.policy_id or event.policy_version != policy.version:
+            if policy is None or started is None or event.policy_id != policy.policy_id or event.policy_version != policy.version:
                 raise HTTPException(409, "The shutdown countdown policy changed.")
             if started.tzinfo is None:
                 started = started.replace(tzinfo=timezone.utc)
@@ -380,9 +455,18 @@ def receive_shutdown(
             change = change.where(
                 ~active_override(device.device_id, now).exists(),
                 ~active_schedules(now).where(LabSchedule.lab_id == lab).exists(),
-                ~select(Lab.lab_id).where(Lab.lab_id == device.lab_id, Lab.exam_mode.is_(True)).exists(),
+                ~select(Lab.lab_id).where(Lab.lab_id == lab, Lab.exam_mode.is_(True)).exists(),
             )
         if db.execute(change.values(**values)).rowcount != 1:
             raise HTTPException(409, "The shutdown state changed before it was confirmed.")
     db.commit()
     return {"status": payload.status}
+
+
+@router.post("/{device_id}/shutdown", status_code=202)
+def receive_shutdown(
+    payload: ShutdownEventCreate,
+    device: Device = Depends(enrolled_device),
+    db: Session = Depends(get_db),
+):
+    return handle_shutdown_event(payload, device, db)

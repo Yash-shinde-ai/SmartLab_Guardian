@@ -12,7 +12,16 @@ import type {
   EnergyEstimationRequest,
   EnergyEstimationResponse,
   FileActivity,
+  FileActivityListResponse,
   Lab,
+  MaintenanceRecord,
+  MaintenanceRecordCreate,
+  MaintenanceRecordUpdate,
+  MonitoringAnalyticsQueryParams,
+  MonitoringAnalyticsResponse,
+  MonitoringFileQueryParams,
+  MonitoringWebQueryParams,
+  PolicyDisclosureSummary,
   WorkstationEnrollment,
   WorkstationEnrollmentIssue,
   WorkstationUpdate,
@@ -20,6 +29,7 @@ import type {
   DeviceTokenActionResponse,
   LabSchedule,
   LabScheduleCreate,
+  ScheduleTeacher,
   MonitoringPolicy,
   MonitoringPolicyCreate,
   OverrideCancelResponse,
@@ -40,6 +50,7 @@ import type {
   SecurityEventQueryParams,
   ShutdownEvent,
   WebActivity,
+  WebActivityListResponse,
   WorkstationOverride,
   WorkstationOverrideCreate,
   WorkstationOverrideExtend,
@@ -97,6 +108,19 @@ export type IntelligenceSummary = {
   browsers: ActivityCount[];
 };
 
+export type CopilotSource = {
+  source_type?: 'doc' | 'database' | string;
+  file?: string;
+  section?: string;
+  snippet?: string;
+  record_id?: string;
+  workstation_id?: string;
+  status?: string;
+  issue_type?: string;
+  reported_at?: string;
+  resolved_at?: string | null;
+};
+
 export type CopilotAction = {
   type: 'navigate' | 'create_override' | 'cancel_shutdown';
   label: string;
@@ -107,6 +131,44 @@ export type CopilotAction = {
 };
 
 export type CopilotReply = { reply: string; actions: CopilotAction[]; source: 'gemini' | 'built-in' };
+
+export type CopilotMessageItem = {
+  message_id: string;
+  conversation_id: string;
+  sequence_index: number;
+  role: 'user' | 'assistant';
+  content: string;
+  source?: string | null;
+  actions: CopilotAction[];
+  sources: CopilotSource[];
+  created_at?: string | null;
+};
+
+export type CopilotConversationSummary = {
+  conversation_id: string;
+  title: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+  message_count: number;
+  last_message_preview?: string | null;
+};
+
+export type CopilotConversationDetail = CopilotConversationSummary & {
+  messages: CopilotMessageItem[];
+};
+
+export type CopilotTurnResponse = {
+  conversation_id: string;
+  conversation_title: string;
+  user_message: CopilotMessageItem;
+  assistant_message: CopilotMessageItem;
+  reply: string;
+  answer: string;
+  actions: CopilotAction[];
+  sources: CopilotSource[];
+  source: string;
+  retrieval?: { top_k?: number };
+};
 
 export class ApiError extends Error {
   readonly status: number;
@@ -252,7 +314,12 @@ export class ApiClient {
       cache: 'no-store',
     });
 
-    if (response.status === 401 && !path.startsWith('/auth/admin/login') && !path.startsWith('/auth/browser/login')) {
+    if (
+      response.status === 401 &&
+      !path.startsWith('/auth/admin/login') &&
+      !path.startsWith('/auth/browser/login') &&
+      !path.startsWith('/admin/access-attempt')
+    ) {
       ApiClient.handleUnauthorized();
     }
 
@@ -292,6 +359,7 @@ export class ApiClient {
       localStorage.setItem(ACCESS_TOKEN_KEY, res.access_token);
       if (res.role) localStorage.setItem(ROLE_KEY, res.role);
       if (res.admin_id) localStorage.setItem(ADMIN_ID_KEY, res.admin_id);
+      if (res.device_id) localStorage.setItem(DASHBOARD_DEVICE_ID_KEY, res.device_id);
       if (res.expires_at) localStorage.setItem(EXPIRES_AT_KEY, res.expires_at);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event(SESSION_EVENT));
@@ -348,9 +416,66 @@ export class ApiClient {
     throw new Error(`The server could not confirm logout (HTTP ${response.status}).`);
   }
 
-  // Assistant / RAG & Lab Copilot
+  // Assistant / Unified SmartLab Copilot
   static async getAssistantStatus() {
     return ApiClient.request<any>('/assistant/status');
+  }
+
+  static async listCopilotConversations(q = '', limit = 50): Promise<CopilotConversationSummary[]> {
+    const query = new URLSearchParams();
+    if (q.trim()) query.set('q', q.trim());
+    if (limit !== 50) query.set('limit', String(limit));
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return ApiClient.request<CopilotConversationSummary[]>(`/assistant/conversations${suffix}`);
+  }
+
+  static async createCopilotConversation(title?: string): Promise<CopilotConversationDetail> {
+    return ApiClient.request<CopilotConversationDetail>(
+      '/assistant/conversations',
+      body('POST', title ? { title } : {}),
+    );
+  }
+
+  static async getCopilotConversation(conversationId: string): Promise<CopilotConversationDetail> {
+    return ApiClient.request<CopilotConversationDetail>(
+      `/assistant/conversations/${segment(conversationId)}`,
+    );
+  }
+
+  static async renameCopilotConversation(
+    conversationId: string,
+    title: string,
+  ): Promise<CopilotConversationDetail> {
+    return ApiClient.request<CopilotConversationDetail>(
+      `/assistant/conversations/${segment(conversationId)}`,
+      body('PATCH', { title }),
+    );
+  }
+
+  static async deleteCopilotConversation(
+    conversationId: string,
+  ): Promise<{ deleted: boolean; conversation_id: string }> {
+    return ApiClient.request<{ deleted: boolean; conversation_id: string }>(
+      `/assistant/conversations/${segment(conversationId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  static async sendCopilotTurn(input: {
+    conversation_id?: string | null;
+    message: string;
+    page?: string;
+  }): Promise<CopilotTurnResponse> {
+    return ApiClient.request<CopilotTurnResponse>(
+      '/assistant/chat',
+      body('POST', {
+        conversation_id: input.conversation_id || undefined,
+        message: input.message,
+        page: input.page || '/copilot',
+        persist: true,
+        unified: true,
+      }),
+    );
   }
 
   static async askAssistant(message: string) {
@@ -368,21 +493,25 @@ export class ApiClient {
   static async getHealth(): Promise<{ status: string }> {
     const response = await fetch(`${API_ORIGIN}/health`);
     if (!response.ok) {
-      throw new Error(`Health check failed with HTTP ${response.status}`);
+      const error = await response.json().catch(() => ({}));
+      throw new ApiError(
+        errorMessage(error?.detail, `Health check failed with HTTP ${response.status}`),
+        response.status,
+      );
     }
     return response.json();
   }
 
   static async getDeviceState(deviceId: string) {
-    return ApiClient.request<any>(`/devices/${deviceId}/state`);
+    return ApiClient.request<any>(`/devices/${segment(deviceId)}/state`);
   }
 
   static async getShutdownStatus(deviceId: string) {
-    return ApiClient.request<any>(`/devices/${deviceId}/shutdown-status`);
+    return ApiClient.request<any>(`/devices/${segment(deviceId)}/shutdown-status`);
   }
 
   static async cancelShutdown(deviceId: string, reason: string) {
-    return ApiClient.request<any>(`/devices/${deviceId}/shutdown/cancel`, {
+    return ApiClient.request<any>(`/devices/${segment(deviceId)}/shutdown/cancel`, {
       method: 'POST',
       body: JSON.stringify({ reason }),
     });
@@ -563,12 +692,23 @@ export class ApiClient {
 
   static async downloadAttendance(schedule: string, date: string) {
     const params = new URLSearchParams({ schedule_id: schedule, date });
+    const rawToken = typeof localStorage !== 'undefined' ? localStorage.getItem(ACCESS_TOKEN_KEY) : null;
+    if (rawToken && !ApiClient.hasValidSession()) {
+      ApiClient.handleUnauthorized();
+      throw new ApiError('Session expired', 401);
+    }
     const token = ApiClient.getToken();
     const response = await fetch(`${API_BASE}/attendance.csv?${params}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       cache: 'no-store',
     });
-    if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status);
+    if (response.status === 401) {
+      ApiClient.handleUnauthorized();
+    }
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new ApiError(errorMessage(error?.detail, `HTTP ${response.status}`), response.status);
+    }
     const url = URL.createObjectURL(await response.blob());
     const link = Object.assign(document.createElement('a'), { href: url, download: `attendance-${date}.csv` });
     link.click();
@@ -640,9 +780,71 @@ export class ApiClient {
     return ApiClient.request<FileActivity[]>(`/devices/${encodeURIComponent(deviceId)}/file-activity`);
   }
 
+  static async getMonitoringWebActivity(
+    params?: MonitoringWebQueryParams,
+  ): Promise<WebActivityListResponse> {
+    const query = new URLSearchParams();
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.device_id) query.set('device_id', params.device_id);
+    if (params?.student) query.set('student', params.student);
+    if (params?.browser) query.set('browser', params.browser);
+    if (params?.domain) query.set('domain', params.domain);
+    if (params?.classification) query.set('classification', params.classification);
+    if (params?.status) query.set('status', params.status);
+    if (params?.start_time) query.set('start_time', params.start_time);
+    if (params?.end_time) query.set('end_time', params.end_time);
+    if (params?.q) query.set('q', params.q);
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return ApiClient.request<WebActivityListResponse>(`/monitoring/web-activity${qs ? `?${qs}` : ''}`);
+  }
+
+  static async getMonitoringFileActivity(
+    params?: MonitoringFileQueryParams,
+  ): Promise<FileActivityListResponse> {
+    const query = new URLSearchParams();
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.device_id) query.set('device_id', params.device_id);
+    if (params?.student) query.set('student', params.student);
+    if (params?.operation) query.set('operation', params.operation);
+    if (params?.file_extension) query.set('file_extension', params.file_extension);
+    if (params?.start_time) query.set('start_time', params.start_time);
+    if (params?.end_time) query.set('end_time', params.end_time);
+    if (params?.q) query.set('q', params.q);
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return ApiClient.request<FileActivityListResponse>(`/monitoring/file-activity${qs ? `?${qs}` : ''}`);
+  }
+
+  static async getMonitoringAnalytics(
+    params?: MonitoringAnalyticsQueryParams,
+  ): Promise<MonitoringAnalyticsResponse> {
+    const query = new URLSearchParams();
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.device_id) query.set('device_id', params.device_id);
+    if (params?.browser) query.set('browser', params.browser);
+    if (params?.classification) query.set('classification', params.classification);
+    if (params?.start_time) query.set('start_time', params.start_time);
+    if (params?.end_time) query.set('end_time', params.end_time);
+    const qs = query.toString();
+    return ApiClient.request<MonitoringAnalyticsResponse>(`/monitoring/analytics${qs ? `?${qs}` : ''}`);
+  }
+
+  static async getMonitoringPolicyDisclosure(labId?: string): Promise<PolicyDisclosureSummary> {
+    const query = labId ? `?lab_id=${encodeURIComponent(labId)}` : '';
+    return ApiClient.request<PolicyDisclosureSummary>(`/monitoring/policy-disclosure${query}`);
+  }
+
   // Schedules
   static async getSchedules(labId: string): Promise<LabSchedule[]> {
     return ApiClient.request<LabSchedule[]>(`/labs/${encodeURIComponent(labId)}/schedules`);
+  }
+
+  static async getScheduleTeachers(labId?: string): Promise<ScheduleTeacher[]> {
+    const query = labId ? `?lab_id=${encodeURIComponent(labId)}` : '';
+    return ApiClient.request<ScheduleTeacher[]>(`/schedules/teachers${query}`);
   }
 
   static async createSchedule(labId: string, payload: LabScheduleCreate): Promise<LabSchedule> {
@@ -761,6 +963,7 @@ export class ApiClient {
     standby_wattage?: number;
     tariff_per_kwh?: number;
     currency?: string;
+    co2_factor?: number;
   }): Promise<EnergyAnalyticsResponse> {
     const query = new URLSearchParams();
     if (params?.time_range) query.set('time_range', params.time_range);
@@ -773,6 +976,7 @@ export class ApiClient {
     if (params?.standby_wattage != null) query.set('standby_wattage', String(params.standby_wattage));
     if (params?.tariff_per_kwh != null) query.set('tariff_per_kwh', String(params.tariff_per_kwh));
     if (params?.currency) query.set('currency', params.currency);
+    if (params?.co2_factor != null) query.set('co2_factor', String(params.co2_factor));
     const qs = query.toString();
     return ApiClient.request<EnergyAnalyticsResponse>(`/analytics/energy${qs ? `?${qs}` : ''}`);
   }
@@ -959,10 +1163,6 @@ export class ApiClient {
     if (params?.lab_id) query.set('lab_id', params.lab_id);
     if (params?.device_id) query.set('device_id', params.device_id);
     if (params?.event_type) query.set('event_type', params.event_type);
-    if (params?.schedule_id) query.set('schedule_id', params.schedule_id);
-    if (params?.subject_id) query.set('subject_id', params.subject_id);
-    if (params?.batch_id) query.set('batch_id', params.batch_id);
-    if (params?.monitoring_mode) query.set('monitoring_mode', params.monitoring_mode);
     if (params?.start_time) query.set('start_time', params.start_time);
     if (params?.end_time) query.set('end_time', params.end_time);
     if (params?.limit != null) query.set('limit', String(params.limit));
@@ -989,6 +1189,69 @@ export class ApiClient {
     if (params?.offset != null) query.set('offset', String(params.offset));
     const qs = query.toString();
     return ApiClient.request<ActivityReportResponse>(`/activity/reports${qs ? `?${qs}` : ''}`);
+  }
+
+  // Workstation Maintenance Management
+  static async getMaintenanceRecords(params?: {
+    lab_id?: string;
+    device_id?: string;
+    resolution_status?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<MaintenanceRecord[]> {
+    const query = new URLSearchParams();
+    if (params?.lab_id) query.set('lab_id', params.lab_id);
+    if (params?.device_id) query.set('device_id', params.device_id);
+    if (params?.resolution_status) query.set('resolution_status', params.resolution_status);
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return ApiClient.request<MaintenanceRecord[]>(`/maintenance${qs ? `?${qs}` : ''}`);
+  }
+
+  static async getDeviceMaintenanceHistory(
+    deviceId: string,
+    params?: { limit?: number; offset?: number },
+  ): Promise<MaintenanceRecord[]> {
+    const query = new URLSearchParams();
+    if (params?.limit != null) query.set('limit', String(params.limit));
+    if (params?.offset != null) query.set('offset', String(params.offset));
+    const qs = query.toString();
+    return ApiClient.request<MaintenanceRecord[]>(
+      `/devices/${encodeURIComponent(deviceId)}/maintenance${qs ? `?${qs}` : ''}`,
+    );
+  }
+
+  static async getLatestMaintenance(deviceId: string): Promise<MaintenanceRecord | null> {
+    return ApiClient.request<MaintenanceRecord | null>(
+      `/devices/${encodeURIComponent(deviceId)}/maintenance/latest`,
+    );
+  }
+
+  static async createMaintenanceRecord(
+    deviceId: string,
+    payload: MaintenanceRecordCreate,
+  ): Promise<MaintenanceRecord> {
+    return ApiClient.request<MaintenanceRecord>(
+      `/devices/${encodeURIComponent(deviceId)}/maintenance`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  static async updateMaintenanceRecord(
+    recordId: string,
+    payload: MaintenanceRecordUpdate,
+  ): Promise<MaintenanceRecord> {
+    return ApiClient.request<MaintenanceRecord>(
+      `/maintenance/${encodeURIComponent(recordId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    );
   }
 }
 

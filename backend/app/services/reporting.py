@@ -26,6 +26,7 @@ from ..models.models import (
     MonitoringPolicy,
     PCTelemetry,
     ShutdownEvent,
+    WorkstationHourlyUsage,
     WorkstationOverride,
     WorkstationStateHistory,
 )
@@ -432,8 +433,9 @@ class ReportingService:
             if eff_from and eff_from <= now_utc and (eff_until is None or eff_until > now_utc):
                 active_policies_count += 1
 
-        # Evidence in reporting window per device
+        # Evidence in reporting window per device (including rolled-up hourly buckets)
         devices_with_evidence: set[str] = set()
+        rolled_up_evidence_devices: set[str] = set()
         if all_device_ids:
             telem_ev_q = db.query(PCTelemetry.device_id).filter(
                 PCTelemetry.device_id.in_(all_device_ids),
@@ -447,17 +449,31 @@ class ReportingService:
                 DeviceSession.device_id.in_(all_device_ids),
                 DeviceSession.started_at <= resolved_end,
             )
+            hourly_ev_q = db.query(WorkstationHourlyUsage.device_id).filter(
+                WorkstationHourlyUsage.device_id.in_(all_device_ids),
+                WorkstationHourlyUsage.hour_start <= resolved_end,
+                or_(
+                    WorkstationHourlyUsage.telemetry_samples > 0,
+                    WorkstationHourlyUsage.activity_samples > 0,
+                ),
+            )
             if resolved_start is not None:
                 telem_ev_q = telem_ev_q.filter(PCTelemetry.collected_at >= resolved_start)
                 act_ev_q = act_ev_q.filter(WorkstationStateHistory.recorded_at >= resolved_start)
                 sess_ev_q = sess_ev_q.filter(
                     or_(DeviceSession.ended_at.is_(None), DeviceSession.ended_at >= resolved_start)
                 )
+                hourly_ev_q = hourly_ev_q.filter(
+                    WorkstationHourlyUsage.hour_start >= resolved_start.replace(minute=0, second=0, microsecond=0)
+                )
             for row in telem_ev_q.distinct().all():
                 devices_with_evidence.add(row[0])
             for row in act_ev_q.distinct().all():
                 devices_with_evidence.add(row[0])
             for row in sess_ev_q.distinct().all():
+                devices_with_evidence.add(row[0])
+            for row in hourly_ev_q.distinct().all():
+                rolled_up_evidence_devices.add(row[0])
                 devices_with_evidence.add(row[0])
 
         # Shutdown event breakdown in reporting period
@@ -833,6 +849,10 @@ class ReportingService:
                 )
         if avg_util_pct is None:
             data_notes.append("Workstation utilization percentage is Unavailable because zero active/idle duration evidence exists for this window.")
+        if rolled_up_evidence_devices:
+            data_notes.append(
+                f"Historical utilization and energy metrics for {len(rolled_up_evidence_devices)} workstation(s) incorporate hourly usage rollups."
+            )
         data_notes.append(energy_analytics.verification_note)
 
         # Build category-specific trend & breakdown charts from real series/counts
@@ -843,8 +863,13 @@ class ReportingService:
             bucket_start_ref = resolved_start or (
                 min((a.created_at for a in scoped_alerts), default=resolved_end - timedelta(days=1))
             )
-            for b_start, b_end in _bucket_boundaries(bucket_start_ref, resolved_end, normalized_granularity):
-                in_bucket = [a for a in scoped_alerts if b_start <= a.created_at <= b_end]
+            buckets = _bucket_boundaries(bucket_start_ref, resolved_end, normalized_granularity)
+            for idx, (b_start, b_end) in enumerate(buckets):
+                is_last = idx == len(buckets) - 1
+                in_bucket = [
+                    a for a in scoped_alerts
+                    if (b_start <= a.created_at <= b_end if is_last else b_start <= a.created_at < b_end)
+                ]
                 trend_series.append(
                     ReportTrendPoint(
                         label=b_start.strftime("%Y-%m" if normalized_granularity == "monthly" else "%Y-%m-%d"),
@@ -864,8 +889,13 @@ class ReportingService:
             bucket_start_ref = resolved_start or (
                 min((a.recorded_at for a in scoped_audits), default=resolved_end - timedelta(days=1))
             )
-            for b_start, b_end in _bucket_boundaries(bucket_start_ref, resolved_end, normalized_granularity):
-                in_bucket = [a for a in scoped_audits if b_start <= a.recorded_at <= b_end]
+            buckets = _bucket_boundaries(bucket_start_ref, resolved_end, normalized_granularity)
+            for idx, (b_start, b_end) in enumerate(buckets):
+                is_last = idx == len(buckets) - 1
+                in_bucket = [
+                    a for a in scoped_audits
+                    if (b_start <= a.recorded_at <= b_end if is_last else b_start <= a.recorded_at < b_end)
+                ]
                 trend_series.append(
                     ReportTrendPoint(
                         label=b_start.strftime("%Y-%m" if normalized_granularity == "monthly" else "%Y-%m-%d"),

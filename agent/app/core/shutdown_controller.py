@@ -3,6 +3,7 @@ import logging
 import threading
 from time import monotonic
 from typing import Callable, Optional
+from urllib.parse import quote
 from uuid import uuid4
 
 from .config import AgentConfig
@@ -25,6 +26,12 @@ class ShutdownState:
     FAILED = "FAILED"
 
 
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 class ShutdownController:
     def __init__(
         self,
@@ -36,6 +43,7 @@ class ShutdownController:
         *,
         device_session_id: str | None = None,
         clock: Callable[[], float] = monotonic,
+        interactive_session: bool = True,
     ) -> None:
         self.config = config
         self.client = client
@@ -44,12 +52,14 @@ class ShutdownController:
         self._latest_presence_reading: Optional[PresenceReading] = None
         self.final_safety_gate = final_safety_gate
         self._clock = clock
+        self._interactive_session = interactive_session
         self.provider = provider or (
             WindowsShutdownProvider() if config.shutdown_execution_enabled else MockShutdownProvider()
         )
         self._lock = threading.RLock()
         self._voice_thread = None
         self._warning_proc = None
+        self._ipc_warning_active = False
         self._reset()
 
     def _reset(self) -> None:
@@ -64,6 +74,7 @@ class ShutdownController:
         self.cancellation_reason: str | None = None
         self._deadline = 0.0
         self._warning_visible = False
+        self._ipc_warning_active = False
         self.reason = ""
         self.policy_id: str | None = None
         self.policy_version: int | None = None
@@ -98,7 +109,10 @@ class ShutdownController:
                 result = self.client.send_shutdown_event(event)
                 return result is not False
             if hasattr(self.client, "post"):
-                result = self.client.post("/api/v1/shutdown-events", json=event)
+                result = self.client.post(
+                    f"/api/v1/agent/{quote(self.config.device_id, safe='')}/shutdown",
+                    json=event,
+                )
                 return result is not False
         except Exception as e:
             logger.error(f"Failed to post shutdown event: {e}")
@@ -138,6 +152,8 @@ class ShutdownController:
                 "status": self.state,
                 "event_id": self.event_id,
                 "remaining_seconds": max(0, int(self._deadline - self._clock() + 0.999)),
+                "reason": self.reason,
+                "warning_visible": self._warning_visible,
                 "simulated": not self.config.shutdown_execution_enabled,
             }
 
@@ -145,6 +161,14 @@ class ShutdownController:
         with self._lock:
             if self.state == ShutdownState.COUNTDOWN and self.event_id == event_id:
                 self._warning_visible = True
+
+    def _client_rejection_status(self) -> int | None:
+        if self.client is None:
+            return None
+        code = getattr(self.client, "last_status_code", None)
+        if not isinstance(code, int):
+            code = getattr(self.client, "_last_status_code", None)
+        return code if isinstance(code, int) else None
 
     def update(
         self,
@@ -172,7 +196,14 @@ class ShutdownController:
                 self.reason = ",".join(decision.reasons) if decision.reasons else "UNKNOWN"
                 self.policy_id = decision.policy_id
                 self.policy_version = decision.policy_version
-                self._post_event()
+                posted = self._post_event()
+                status_code = self._client_rejection_status()
+                if (
+                    self.client is not None
+                    and not posted
+                    and status_code in {401, 403, 404, 409, 422}
+                ):
+                    self._reset()
                 return
 
             if (decision.policy_id, decision.policy_version) != (self.policy_id, self.policy_version):
@@ -187,9 +218,6 @@ class ShutdownController:
             if self.state == ShutdownState.CANDIDATE:
                 self.state = ShutdownState.WARNING
                 self.warning_started_at = datetime.now(timezone.utc)
-                self.state = ShutdownState.COUNTDOWN
-                self.countdown_started_at = datetime.now(timezone.utc)
-                self._deadline = self._clock() + duration
                 self._say_voice(
                     f"This computer appears to be inactive. It will shut down in {duration} seconds. "
                     "Please interact with the computer to cancel shutdown."
@@ -199,7 +227,19 @@ class ShutdownController:
                     logger.warning("Visual warning dialog failed to initialize. Aborting shutdown for safety.")
                     self.cancel(reason="WARNING_DIALOG_INITIALIZATION_FAILED")
                     return
-                self._post_event()
+                self.state = ShutdownState.COUNTDOWN
+                self.countdown_started_at = datetime.now(timezone.utc)
+                posted = self._post_event()
+                status_code = self._client_rejection_status()
+                if (
+                    self.client is not None
+                    and not posted
+                    and status_code in {401, 403, 404, 409, 422}
+                ):
+                    logger.warning("Backend rejected shutdown countdown (status=%s). Aborting shutdown.", status_code)
+                    self.cancel(reason="BACKEND_REJECTED_COUNTDOWN")
+                    return
+                self._deadline = self._clock() + duration
                 return
 
             if self.state == ShutdownState.COUNTDOWN:
@@ -219,7 +259,7 @@ class ShutdownController:
                 if decision.timestamp:
                     now = datetime.now(timezone.utc)
                     max_stale_seconds = max(30.0, float(self.config.telemetry_interval) * 4)
-                    if (now - decision.timestamp).total_seconds() > max_stale_seconds:
+                    if (now - _as_utc(decision.timestamp)).total_seconds() > max_stale_seconds:
                         logger.warning("Telemetry became stale during countdown. Aborting shutdown.")
                         self.cancel(reason="STALE_TELEMETRY")
                         return
@@ -238,7 +278,27 @@ class ShutdownController:
                     self._close_warning_dialog()
                     self.state = ShutdownState.EXECUTING
                     self.executed_at = datetime.now(timezone.utc)
-                    self._post_event()
+                    posted = self._post_event()
+                    status_code = self._client_rejection_status()
+                    explicit_rejection = status_code in {401, 403, 404, 409, 422}
+                    if self.client is not None and not posted and (
+                        explicit_rejection or self.config.shutdown_execution_enabled
+                    ):
+                        logger.warning(
+                            "Aborting local shutdown because backend did not confirm EXECUTING (status=%s).",
+                            status_code,
+                        )
+                        if explicit_rejection and status_code in {401, 403}:
+                            self._reset()
+                        else:
+                            self.state = ShutdownState.CANCELLED
+                            self.cancelled_at = datetime.now(timezone.utc)
+                            self.cancellation_reason = (
+                                "BACKEND_REJECTED_EXECUTING" if explicit_rejection else "BACKEND_UNREACHABLE_BEFORE_EXECUTION"
+                            )
+                            self._post_event()
+                            self._reset()
+                        return
                     success = False
                     try:
                         success = self.provider.request_shutdown()
@@ -266,7 +326,7 @@ class ShutdownController:
             max_stale_seconds = max(30.0, float(self.config.telemetry_interval) * 4)
             if not decision.timestamp:
                 return False, "MISSING_TELEMETRY_TIMESTAMP"
-            age = (now - decision.timestamp).total_seconds()
+            age = (now - _as_utc(decision.timestamp)).total_seconds()
             if age > max_stale_seconds or age < -5.0:
                 return False, f"STALE_TELEMETRY:{int(age)}s"
 
@@ -324,6 +384,12 @@ class ShutdownController:
             return False, f"SAFETY_GATE_EXCEPTION:{type(e).__name__}"
 
     def _show_warning_dialog(self, seconds: int) -> bool:
+        if not self._interactive_session:
+            # Windows Service runs headless in Session 0; interactive UI in the user session polls IPC.
+            self._warning_proc = None
+            self._ipc_warning_active = True
+            logger.info("Published shutdown warning over IPC for interactive user session (%ss).", seconds)
+            return True
         try:
             import subprocess, sys, pathlib
             project_root = str(pathlib.Path(__file__).parents[3])

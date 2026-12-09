@@ -236,7 +236,8 @@ def test_login_requires_valid_pending_access_attempt_and_blocks_replay(sec_env):
     assert res_replay_good.status_code == 409
 
     # Cancelling an already AUTHORIZED event blocked (409)
-    assert client.post(f"/api/v1/admin/access-attempt/{event_id}/cancel").status_code == 409
+    dev_a_headers = {"X-Device-Token": sec_env["dev_a_token"]}
+    assert client.post(f"/api/v1/admin/access-attempt/{event_id}/cancel", headers=dev_a_headers).status_code == 409
     # Re-registering AUTHORIZED event_id blocked (409)
     assert client.post("/api/v1/admin/access-attempt", json={"event_id": event_id, "device_id": dev_a}).status_code == 409
 
@@ -245,20 +246,21 @@ def test_cancelled_failed_and_expired_access_attempts_cannot_authenticate(sec_en
     client = sec_env["client"]
     dev_a = sec_env["dev_a_id"]
     dev_b = sec_env["dev_b_id"]
+    dev_a_headers = {"X-Device-Token": sec_env["dev_a_token"]}
 
     # Device mismatch on cancel blocked (400) without mutating PENDING event
     cancel_dev_id = str(uuid4())
     assert client.post("/api/v1/admin/access-attempt", json={"event_id": cancel_dev_id, "device_id": dev_a}).status_code == 200
-    assert client.post(f"/api/v1/admin/access-attempt/{cancel_dev_id}/cancel?device_id={dev_b}").status_code == 400
+    assert client.post(f"/api/v1/admin/access-attempt/{cancel_dev_id}/cancel?device_id={dev_b}", headers=dev_a_headers).status_code == 400
     with SessionLocal() as db:
         assert db.get(AdminAccessEvent, cancel_dev_id).status == "PENDING"
-    assert client.post(f"/api/v1/admin/access-attempt/{cancel_dev_id}/cancel?device_id={dev_a}").status_code == 200
+    assert client.post(f"/api/v1/admin/access-attempt/{cancel_dev_id}/cancel?device_id={dev_a}", headers=dev_a_headers).status_code == 200
 
     # 1. Cancelled attempt cannot login and cannot be cancelled twice
     cancelled_id = str(uuid4())
     assert client.post("/api/v1/admin/access-attempt", json={"event_id": cancelled_id, "device_id": dev_a}).status_code == 200
-    assert client.post(f"/api/v1/admin/access-attempt/{cancelled_id}/cancel").status_code == 200
-    assert client.post(f"/api/v1/admin/access-attempt/{cancelled_id}/cancel").status_code == 409
+    assert client.post(f"/api/v1/admin/access-attempt/{cancelled_id}/cancel", headers=dev_a_headers).status_code == 200
+    assert client.post(f"/api/v1/admin/access-attempt/{cancelled_id}/cancel", headers=dev_a_headers).status_code == 409
     res_cancelled_login = client.post("/api/v1/auth/admin/login", json={
         "event_id": cancelled_id,
         "device_id": dev_a,
@@ -283,7 +285,7 @@ def test_cancelled_failed_and_expired_access_attempts_cannot_authenticate(sec_en
         "username": sec_env["lab_user"],
         "password": "LabSecretPass123!",
     }).status_code == 409
-    assert client.post(f"/api/v1/admin/access-attempt/{failed_id}/cancel").status_code == 409
+    assert client.post(f"/api/v1/admin/access-attempt/{failed_id}/cancel", headers=dev_a_headers).status_code == 409
 
     # 3. Expired PENDING attempt fails (400), becomes EXPIRED, and cannot be cancelled (409)
     expired_id = str(uuid4())
@@ -301,7 +303,7 @@ def test_cancelled_failed_and_expired_access_attempts_cannot_authenticate(sec_en
     assert res_expired.status_code == 400
     with SessionLocal() as db:
         assert db.get(AdminAccessEvent, expired_id).status == "EXPIRED"
-    assert client.post(f"/api/v1/admin/access-attempt/{expired_id}/cancel").status_code == 409
+    assert client.post(f"/api/v1/admin/access-attempt/{expired_id}/cancel", headers=dev_a_headers).status_code == 409
 
 
 # ---------------------------------------------------------------------------

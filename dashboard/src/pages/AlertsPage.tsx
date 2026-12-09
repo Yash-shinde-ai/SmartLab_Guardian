@@ -247,6 +247,37 @@ function resolveTabServerSeverity(activeTab: string): string | undefined {
   return undefined;
 }
 
+type SortMode = 'newest' | 'severity' | 'status';
+
+function severityWeight(severity: string): number {
+  switch (severity.toUpperCase()) {
+    case 'CRITICAL':
+      return 5;
+    case 'HIGH':
+      return 4;
+    case 'WARNING':
+      return 3;
+    case 'MEDIUM':
+      return 2;
+    default:
+      return 1;
+  }
+}
+
+function getVisiblePageNumbers(current: number, total: number): Array<number | 'ellipsis-left' | 'ellipsis-right'> {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, i) => i + 1);
+  }
+  const pages: Array<number | 'ellipsis-left' | 'ellipsis-right'> = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(total - 1, current + 1);
+  if (start > 2) pages.push('ellipsis-left');
+  for (let p = start; p <= end; p += 1) pages.push(p);
+  if (end < total - 1) pages.push('ellipsis-right');
+  pages.push(total);
+  return pages;
+}
+
 function canManageAlertsRole(role: string | null): boolean {
   return role === 'SUPER_ADMIN' || role === 'LAB_ADMIN';
 }
@@ -548,6 +579,7 @@ export default function AlertsPage() {
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [activeTab, setActiveTab] = useState<(typeof TAB_OPTIONS)[number]>('All');
+  const [sortBy, setSortBy] = useState<SortMode>('newest');
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const pendingAlertIdRef = useRef<string | null>(initialQuery.alertId);
 
@@ -626,10 +658,20 @@ export default function AlertsPage() {
         setError(null);
         setLastSync(new Date());
         if (pendingAlertIdRef.current) {
-          const matchedAlert = sortedAlerts.find((a) => a.alert_id === pendingAlertIdRef.current);
+          const targetId = pendingAlertIdRef.current;
+          const matchedAlert = sortedAlerts.find((a) => a.alert_id === targetId);
           if (matchedAlert) {
             setSelectedAlert(matchedAlert);
             pendingAlertIdRef.current = null;
+          } else {
+            pendingAlertIdRef.current = null;
+            void ApiClient.getAlerts({ limit: 500, offset: 0 })
+              .then((fullRes) => {
+                if (requestSeq !== requestSeqRef.current) return;
+                const deepMatched = fullRes.alerts.find((a) => a.alert_id === targetId);
+                if (deepMatched) setSelectedAlert(deepMatched);
+              })
+              .catch(() => {});
           }
         }
 
@@ -660,7 +702,7 @@ export default function AlertsPage() {
 
   // Sync on initial load and filter/page updates
   useEffect(() => {
-    void loadAlerts(feedRef.current.alerts.length > 0);
+    void loadAlerts(false);
   }, [loadAlerts]);
 
   const filterCriteria = useMemo(
@@ -846,10 +888,18 @@ export default function AlertsPage() {
   }, [labs, feed.alerts]);
 
   // Client-side refinement handles immediate typing + mock responses
-  const filteredAlerts = useMemo(
-    () => feed.alerts.filter((alert) => matchesClientFilters(alert, filterCriteria)),
-    [feed.alerts, filterCriteria],
-  );
+  const filteredAlerts = useMemo(() => {
+    const list = feed.alerts.filter((alert) => matchesClientFilters(alert, filterCriteria));
+    if (sortBy === 'newest') return list;
+    return [...list].sort((a, b) => {
+      if (sortBy === 'severity') {
+        const diff = severityWeight(b.severity) - severityWeight(a.severity);
+        return diff !== 0 ? diff : compareAlertsDesc(a, b);
+      }
+      const rankDiff = statusRank(a.status) - statusRank(b.status);
+      return rankDiff !== 0 ? rankDiff : compareAlertsDesc(a, b);
+    });
+  }, [feed.alerts, filterCriteria, sortBy]);
 
   const usingServerPagination =
     feed.filteredCount !== null &&
@@ -885,6 +935,7 @@ export default function AlertsPage() {
     setSearch('');
     setDebouncedSearch('');
     setActiveTab('All');
+    setSortBy('newest');
     setCurrentPage(1);
   };
 
@@ -942,11 +993,13 @@ export default function AlertsPage() {
             margin: '14px 0',
             padding: '10px 16px',
             borderRadius: '8px',
-            background: 'rgba(239, 68, 68, 0.15)',
-            border: '1px solid rgba(239, 68, 68, 0.35)',
-            color: '#fca5a5',
+            background: '#FEE2E2',
+            border: '1px solid rgba(220, 38, 38, 0.3)',
+            color: '#DC2626',
             fontSize: '12px',
             display: 'flex',
+            flexWrap: 'wrap',
+            gap: '10px',
             alignItems: 'center',
             justifyContent: 'space-between',
           }}
@@ -962,10 +1015,10 @@ export default function AlertsPage() {
             type="button"
             onClick={() => void loadAlerts(false)}
             style={{
-              background: 'transparent',
-              border: '1px solid #fca5a5',
+              background: '#FFFFFF',
+              border: '1px solid rgba(220, 38, 38, 0.35)',
               borderRadius: '4px',
-              color: '#fca5a5',
+              color: '#DC2626',
               padding: '2px 8px',
               fontSize: '10px',
               cursor: 'pointer',
@@ -983,9 +1036,9 @@ export default function AlertsPage() {
             margin: '10px 0',
             padding: '10px 16px',
             borderRadius: '8px',
-            background: 'rgba(220, 38, 38, 0.2)',
-            border: '1px solid #ef4444',
-            color: '#fecaca',
+            background: '#FEE2E2',
+            border: '1px solid #DC2626',
+            color: '#991B1B',
             fontSize: '12px',
             display: 'flex',
             alignItems: 'center',
@@ -997,7 +1050,7 @@ export default function AlertsPage() {
             type="button"
             onClick={() => setActionError(null)}
             aria-label="Dismiss error"
-            style={{ background: 'transparent', border: 0, color: '#fecaca', cursor: 'pointer' }}
+            style={{ background: 'transparent', border: 0, color: '#DC2626', cursor: 'pointer' }}
           >
             <X size={14} />
           </button>
@@ -1032,6 +1085,16 @@ export default function AlertsPage() {
             setCurrentPage(1);
           }}
           ariaLabel="Filter by status"
+        />
+        <SelectControl
+          value={sortBy}
+          options={[
+            { value: 'newest', label: 'Sort: Newest' },
+            { value: 'severity', label: 'Sort: Severity' },
+            { value: 'status', label: 'Sort: Status' },
+          ]}
+          onChange={(val) => setSortBy(val as SortMode)}
+          ariaLabel="Sort alerts"
         />
         <div className="alerts-search-field">
           <Search size={15} aria-hidden="true" />
@@ -1128,23 +1191,23 @@ export default function AlertsPage() {
           style={{
             padding: '40px 20px',
             textAlign: 'center',
-            background: 'rgba(239, 68, 68, 0.1)',
-            border: '1px solid rgba(239, 68, 68, 0.25)',
+            background: '#FEE2E2',
+            border: '1px solid rgba(220, 38, 38, 0.28)',
             borderRadius: '12px',
             margin: '20px 0',
           }}
         >
-          <AlertTriangle size={28} color="#f87171" style={{ margin: '0 auto 12px' }} />
-          <h3 style={{ color: '#f87171', margin: '0 0 6px' }}>Failed to Load Alerts</h3>
-          <p style={{ color: '#cbd5e1', fontSize: '13px', margin: '0 0 16px' }}>{error}</p>
+          <AlertTriangle size={28} color="#DC2626" style={{ margin: '0 auto 12px' }} />
+          <h3 style={{ color: '#DC2626', margin: '0 0 6px' }}>Failed to Load Alerts</h3>
+          <p style={{ color: '#64748B', fontSize: '13px', margin: '0 0 16px' }}>{error}</p>
           <button
             type="button"
             onClick={() => void loadAlerts(false)}
             style={{
               padding: '8px 16px',
               borderRadius: '6px',
-              background: '#2563eb',
-              color: '#fff',
+              background: '#4338E8',
+              color: '#FFFFFF',
               border: 0,
               fontSize: '12px',
               fontWeight: 700,
@@ -1187,13 +1250,13 @@ export default function AlertsPage() {
               style={{
                 padding: '48px 20px',
                 textAlign: 'center',
-                color: '#64748b',
+                color: '#64748B',
                 fontSize: '13px',
               }}
             >
               <CheckCircle2 size={32} style={{ margin: '0 auto 12px', opacity: 0.6 }} />
               <strong
-                style={{ display: 'block', color: '#94a3b8', fontSize: '14px', marginBottom: '4px' }}
+                style={{ display: 'block', color: '#172033', fontSize: '14px', marginBottom: '4px' }}
               >
                 {feed.summary.total_count === 0 && !hasActiveFilters
                   ? 'No laboratory alerts recorded.'
@@ -1236,16 +1299,22 @@ export default function AlertsPage() {
                 >
                   <ChevronLeft size={15} />
                 </button>
-                {Array.from({ length: totalPages }, (_, i) => i + 1).map((page) => (
-                  <button
-                    type="button"
-                    key={page}
-                    className={page === effectivePage ? 'active' : ''}
-                    onClick={() => setCurrentPage(page)}
-                  >
-                    {page}
-                  </button>
-                ))}
+                {getVisiblePageNumbers(effectivePage, totalPages).map((entry) =>
+                  typeof entry === 'number' ? (
+                    <button
+                      type="button"
+                      key={entry}
+                      className={entry === effectivePage ? 'active' : ''}
+                      onClick={() => setCurrentPage(entry)}
+                    >
+                      {entry}
+                    </button>
+                  ) : (
+                    <span key={entry} style={{ padding: '0 4px', alignSelf: 'center' }} aria-hidden="true">
+                      …
+                    </span>
+                  ),
+                )}
                 <button
                   type="button"
                   onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}

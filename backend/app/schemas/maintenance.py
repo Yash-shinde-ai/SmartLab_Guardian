@@ -34,3 +34,11 @@ class MaintenanceRecordResponse(BaseModel):
     next_maintenance_date: datetime | None
     created_at: datetime | None
     updated_at: datetime | None
+
+
+class MaintenanceOverviewRecordResponse(MaintenanceRecordResponse):
+    pc_number: str | None = None
+    device_name: str | None = None
+    lab_id: str | None = None
+    lab_name: str | None = None
+

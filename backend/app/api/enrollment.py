@@ -14,8 +14,14 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..core.agent_auth import RESERVED_DEVICE_IDS, hash_token, new_token
+from ..core.agent_auth import RESERVED_DEVICE_IDS, has_device_credential, hash_token, new_token
 from ..models.models import AdminSession, Device, Lab
+from ..services.device_auth import (
+    assign_device_credential_hash,
+    clear_device_credential,
+    record_device_auth_audit,
+    update_enrollment_for_token,
+)
 from .admin_overview import ONLINE_FOR, assigned_labs, utc
 from .auth import get_db, require_lab_access, require_roles
 
@@ -43,8 +49,8 @@ def device_row(device: Device, now: datetime) -> dict:
     seen = utc(device.last_seen_at)
     return {
         "device_id": device.device_id, "pc_number": device.pc_number, "device_name": device.device_name,
-        "lab_id": device.lab_id, "lab_name": device.lab_name, "enrolled": bool(device.credential_hash),
-        "enrolled_at": utc(device.enrolled_at), "decommissioned_at": utc(device.decommissioned_at),
+        "lab_id": device.lab_id, "lab_name": device.lab_name, "enrolled": has_device_credential(device),
+        "enrolled_at": utc(device.enrolled_at or device.device_token_created_at), "decommissioned_at": utc(device.decommissioned_at),
         "agent_version": device.agent_version, "last_seen_at": seen,
         "online": seen is not None and now - ONLINE_FOR <= seen <= now,
     }
@@ -80,7 +86,7 @@ def enroll(payload: Enrollment, db: Session = Depends(get_db), session: AdminSes
         raise HTTPException(404, "Laboratory not found")
     device = db.get(Device, payload.device_id)
     if device is not None:
-        if device.credential_hash or device.decommissioned_at:
+        if has_device_credential(device) or device.decommissioned_at:
             raise HTTPException(409, "This PC is already enrolled or decommissioned. Rotate its credential instead.")
         if device.lab_id and device.lab_id != lab.lab_id:
             require_lab_access(session, device.lab_id, db, "DEVICE", payload.device_id)
@@ -96,7 +102,11 @@ def enroll(payload: Enrollment, db: Session = Depends(get_db), session: AdminSes
     device.pc_number, device.device_name = payload.pc_number.strip(), payload.device_name.strip()
     device.lab_id, device.lab_name = lab.lab_id, lab.name
     token = new_token()
-    device.credential_hash, device.enrolled_at = hash_token(token), datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    assign_device_credential_hash(device, hash_token(token), now)
+    db.flush()
+    update_enrollment_for_token(db, device, "ACTIVE", consumed_at=now)
+    record_device_auth_audit(db, session.admin_id, "DEVICE_ENROLLMENT", device.device_id, lab.lab_id, "ALLOWED")
     db.commit()
     return issued(device, token)
 
@@ -118,8 +128,17 @@ def rotate(device_id: str, db: Session = Depends(get_db), session: AdminSession 
     if device.decommissioned_at is not None:
         raise HTTPException(409, "Decommissioned PCs cannot receive a new credential.")
     token = new_token()
-    device.credential_hash = hash_token(token)
-    device.enrolled_at = device.enrolled_at or datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    assign_device_credential_hash(device, hash_token(token), now)
+    update_enrollment_for_token(db, device, "ACTIVE", consumed_at=now)
+    record_device_auth_audit(
+        db,
+        session.admin_id,
+        "DEVICE_TOKEN_ROTATE",
+        device.device_id,
+        device.lab_id or device.lab_name,
+        "ALLOWED",
+    )
     db.commit()
     return issued(device, token)
 
@@ -128,6 +147,26 @@ def rotate(device_id: str, db: Session = Depends(get_db), session: AdminSession 
 def decommission(device_id: str, db: Session = Depends(get_db), session: AdminSession = Depends(require_lab_admin)) -> dict:
     device = managed_device(db, session, device_id)
     if device.decommissioned_at is None:
-        device.decommissioned_at, device.credential_hash = datetime.now(timezone.utc), None
+        had_credential = has_device_credential(device)
+        device.decommissioned_at = datetime.now(timezone.utc)
+        clear_device_credential(device)
+        update_enrollment_for_token(db, device, "REVOKED")
+        if had_credential:
+            record_device_auth_audit(
+                db,
+                session.admin_id,
+                "DEVICE_TOKEN_REVOKE",
+                device.device_id,
+                device.lab_id or device.lab_name,
+                "ALLOWED",
+            )
+        record_device_auth_audit(
+            db,
+            session.admin_id,
+            "WORKSTATION_DECOMMISSION",
+            device.device_id,
+            device.lab_id or device.lab_name,
+            "ALLOWED",
+        )
         db.commit()
     return device_row(device, datetime.now(timezone.utc))

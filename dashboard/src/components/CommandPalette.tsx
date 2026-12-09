@@ -8,7 +8,7 @@ import { hasOperationalAccess } from '../utils/roles';
 
 type Entry = { id: string; group: string; label: string; hint?: string; icon: typeof Monitor; run: () => void };
 
-export default function CommandPalette({ onClose, onCopilot }: { onClose: () => void; onCopilot: () => void }) {
+export default function CommandPalette({ onClose }: { onClose: () => void }) {
   const navigate = useNavigate();
   const { role } = useSession();
   const { snapshot } = useOverview();
@@ -22,8 +22,8 @@ export default function CommandPalette({ onClose, onCopilot }: { onClose: () => 
     const go = (path: string) => () => { navigate(path); onClose(); };
     const text = query.trim().toLowerCase();
     const match = (...values: string[]) => !text || values.some(value => value.toLowerCase().includes(text));
-    const pages: Entry[] = allPages(role).filter(page => match(page.name, page.path))
-      .map(page => ({ id: page.path, group: 'Pages', label: page.name, icon: page.icon as typeof Monitor, run: go(page.path) }));
+    const pages: Entry[] = allPages(role).filter(page => match(page.name, page.path, ...(page.keywords ?? [])))
+      .map(page => ({ id: page.path, group: 'Pages', label: page.name, hint: page.group, icon: page.icon as typeof Monitor, run: go(page.path) }));
     const operational = hasOperationalAccess(role);
     const devices: Entry[] = operational
       ? (snapshot?.devices ?? []).filter(device => text && match(device.pc_number, device.device_name, device.device_id, device.lab_name))
@@ -34,14 +34,14 @@ export default function CommandPalette({ onClose, onCopilot }: { onClose: () => 
       : [];
     const labs: Entry[] = operational
       ? (snapshot?.labs ?? []).filter(lab => text && match(lab.name, lab.lab_id)).slice(0, 5)
-          .map(lab => ({ id: `lab:${lab.lab_id}`, group: 'Laboratories', label: lab.name, icon: Building2, run: go('/lab-view') }))
+          .map(lab => ({ id: `lab:${lab.lab_id}`, group: 'Laboratories', label: lab.name, icon: Building2, run: go('/labs') }))
       : [];
     const ask: Entry[] = operational && text ? [{ id: 'copilot', group: 'Assistant', label: `Ask Lab Copilot: “${query.trim()}”`, icon: Sparkles, run: () => {
-      sessionStorage.setItem('copilot-draft', query.trim());
-      onCopilot();
+      navigate(`/copilot?q=${encodeURIComponent(query.trim())}`);
+      onClose();
     } }] : [];
     return [...pages, ...devices, ...labs, ...ask];
-  }, [query, role, snapshot, navigate, onClose, onCopilot]);
+  }, [query, role, snapshot, navigate, onClose]);
 
   const selected = Math.min(active, Math.max(0, entries.length - 1));
 
@@ -58,7 +58,7 @@ export default function CommandPalette({ onClose, onCopilot }: { onClose: () => 
       <div className="sg-overlay" onClick={onClose} />
       <div className="sg-palette" role="dialog" aria-modal="true" aria-label="Search" onKeyDown={onKey}>
         <div className="sg-palette-input">
-          <Search size={20} color="#64748b" />
+          <Search size={20} color="var(--sg-muted, #64748B)" />
           <input ref={input} value={query} placeholder="Search pages, workstations, labs, or ask Copilot…" aria-label="Search"
             onChange={event => { setQuery(event.target.value); setActive(0); }} />
           <kbd className="sg-kbd">Esc</kbd>

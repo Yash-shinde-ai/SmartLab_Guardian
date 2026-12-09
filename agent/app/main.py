@@ -15,6 +15,8 @@ import argparse
 import ctypes
 import logging
 import os
+import re
+import signal
 import sys
 from pathlib import Path
 
@@ -26,7 +28,13 @@ logger = logging.getLogger("agent.main")
 _single_instance_mutex = None
 
 
-def acquire_single_instance_mutex(mutex_name: str = "Local\\SmartLabGuardianAgent_PC01") -> bool:
+def _default_mutex_name() -> str:
+    raw_id = os.getenv("SMARTLAB_DEVICE_ID", "PC01").strip() or "PC01"
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", raw_id)
+    return f"Local\\SmartLabGuardianAgent_{safe_id}"
+
+
+def acquire_single_instance_mutex(mutex_name: str | None = None) -> bool:
     """Acquire a Windows named mutex to prevent multiple agent instances.
 
     Returns True if mutex was acquired (first instance).
@@ -36,9 +44,10 @@ def acquire_single_instance_mutex(mutex_name: str = "Local\\SmartLabGuardianAgen
     if os.name != "nt":
         return True
 
+    resolved_name = mutex_name or _default_mutex_name()
     try:
         ERROR_ALREADY_EXISTS = 183
-        handle = ctypes.windll.kernel32.CreateMutexW(None, False, mutex_name)
+        handle = ctypes.windll.kernel32.CreateMutexW(None, False, resolved_name)
         last_error = ctypes.windll.kernel32.GetLastError()
         if last_error == ERROR_ALREADY_EXISTS:
             if handle:
@@ -63,7 +72,18 @@ def release_single_instance_mutex() -> None:
 
 
 def run(config: AgentConfig) -> None:
-    AgentCore(config).run()
+    core = AgentCore(config)
+
+    def _handle_stop(_signum: int, _frame: object) -> None:
+        core.stop()
+
+    for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_stop)
+            except (ValueError, OSError):
+                pass
+    core.run()
 
 
 def main() -> None:

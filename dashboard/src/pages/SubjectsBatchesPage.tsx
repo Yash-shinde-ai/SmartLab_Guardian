@@ -13,13 +13,14 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
+  Trash2,
   X,
 } from 'lucide-react';
 import { ApiClient } from '../services/api';
 import {
-  canListLabsAndDevices,
   canListSchedules,
   canManageSchedules,
+  canSelectLabsAndWorkstations,
 } from '../utils/roles';
 import { formatScheduleTime, getScheduleWorkstationIds } from '../utils/scheduleAttribution';
 import type {
@@ -28,9 +29,21 @@ import type {
   Lab,
   LabSchedule,
   LabScheduleCreate,
+  ScheduleTeacher,
 } from '../types/models';
 
 type DirectoryTab = 'SUBJECTS' | 'BATCHES';
+type RepeatMode = 'daily' | 'weekly' | 'date';
+
+const WEEKDAY_OPTIONS = [
+  { value: '0', label: 'Monday' },
+  { value: '1', label: 'Tuesday' },
+  { value: '2', label: 'Wednesday' },
+  { value: '3', label: 'Thursday' },
+  { value: '4', label: 'Friday' },
+  { value: '5', label: 'Saturday' },
+  { value: '6', label: 'Sunday' },
+] as const;
 
 interface CatalogSummary {
   key: string;
@@ -64,16 +77,33 @@ function AssignmentModal({
   onSave: (payload: LabScheduleCreate, scheduleId?: string) => Promise<void>;
   onClose: () => void;
 }) {
+  const role = typeof ApiClient.getCurrentRole === 'function' ? ApiClient.getCurrentRole() : null;
+  const isTeacherRole = role === 'SUBJECT_TEACHER';
+  const currentAdminId = typeof ApiClient.getAdminId === 'function' ? ApiClient.getAdminId() : null;
+  const initialRepeatMode: RepeatMode = initial?.schedule_date
+    ? 'date'
+    : initial?.weekday !== null && initial?.weekday !== undefined
+      ? 'weekly'
+      : 'daily';
+
   const [labId, setLabId] = useState(initial?.lab_id ?? (labs[0]?.lab_id ?? ''));
   const [scheduleName, setScheduleName] = useState(initial?.schedule_name ?? '');
   const [subjectRef, setSubjectRef] = useState(initial?.subject_ref ?? '');
   const [subjectName, setSubjectName] = useState(initial?.subject_name ?? '');
   const [batchRef, setBatchRef] = useState(initial?.batch_ref ?? '');
   const [batchName, setBatchName] = useState(initial?.batch_name ?? '');
-  const [teacherAdminId, setTeacherAdminId] = useState(initial?.teacher_admin_id ?? '');
+  const [teacherAdminId, setTeacherAdminId] = useState(
+    initial?.teacher_admin_id ?? (isTeacherRole && currentAdminId ? currentAdminId : ''),
+  );
+  const [teachers, setTeachers] = useState<ScheduleTeacher[]>([]);
   const [workstationIds, setWorkstationIds] = useState<string[]>(
     initial ? getScheduleWorkstationIds(initial) : [],
   );
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>(initialRepeatMode);
+  const [weekday, setWeekday] = useState(
+    initial?.weekday !== null && initial?.weekday !== undefined ? String(initial.weekday) : '0',
+  );
+  const [scheduleDate, setScheduleDate] = useState(initial?.schedule_date ?? '');
   const [startTime, setStartTime] = useState(
     initial ? formatTime(initial.start_time) : '09:00',
   );
@@ -81,6 +111,30 @@ function AssignmentModal({
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!labId || typeof ApiClient.getScheduleTeachers !== 'function') {
+      setTeachers([]);
+      return;
+    }
+    let active = true;
+    void ApiClient.getScheduleTeachers(labId)
+      .then((list) => {
+        if (!active) return;
+        const next = Array.isArray(list) ? list : [];
+        setTeachers(next);
+        if (isTeacherRole && !initial?.teacher_admin_id) {
+          const fallbackId = currentAdminId || next[0]?.admin_id || '';
+          if (fallbackId) setTeacherAdminId(fallbackId);
+        }
+      })
+      .catch(() => {
+        if (active) setTeachers([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [labId, isTeacherRole, currentAdminId, initial?.teacher_admin_id]);
 
   const labDevices = useMemo(
     () => devices.filter((d) => d.lab_id === labId),
@@ -113,6 +167,10 @@ function AssignmentModal({
       setError('Enter a Batch code or name.');
       return;
     }
+    if (repeatMode === 'date' && !scheduleDate) {
+      setError('Select a specific date for this practical.');
+      return;
+    }
     if (!startTime || !endTime || endTime <= startTime) {
       setError('End time must be strictly after start time.');
       return;
@@ -122,8 +180,8 @@ function AssignmentModal({
       lab_id: labId,
       schedule_name: scheduleName.trim(),
       description: initial?.description ?? null,
-      weekday: initial?.weekday ?? null,
-      schedule_date: initial?.schedule_date ?? null,
+      weekday: repeatMode === 'weekly' ? Number(weekday) : null,
+      schedule_date: repeatMode === 'date' ? scheduleDate : null,
       start_time: toApiTime(startTime),
       end_time: toApiTime(endTime),
       enabled,
@@ -277,7 +335,79 @@ function AssignmentModal({
                 />
               </div>
 
+              <div className="schedule-field">
+                <label htmlFor="sb-cadence">Cadence</label>
+                <div className="policy-select" style={{ width: '100%' }}>
+                  <select
+                    id="sb-cadence"
+                    value={repeatMode}
+                    onChange={(e) => setRepeatMode(e.target.value as RepeatMode)}
+                    disabled={saving}
+                  >
+                    <option value="daily">Daily</option>
+                    <option value="weekly">Weekly Day</option>
+                    <option value="date">Specific Date</option>
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
+              </div>
+
+              {repeatMode === 'weekly' && (
+                <div className="schedule-field">
+                  <label htmlFor="sb-weekday">Day of Week</label>
+                  <div className="policy-select" style={{ width: '100%' }}>
+                    <select
+                      id="sb-weekday"
+                      value={weekday}
+                      onChange={(e) => setWeekday(e.target.value)}
+                      disabled={saving}
+                    >
+                      {WEEKDAY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown size={14} />
+                  </div>
+                </div>
+              )}
+
+              {repeatMode === 'date' && (
+                <div className="schedule-field">
+                  <label htmlFor="sb-schedule-date">Specific Date</label>
+                  <input
+                    id="sb-schedule-date"
+                    type="date"
+                    value={scheduleDate}
+                    onChange={(e) => setScheduleDate(e.target.value)}
+                    disabled={saving}
+                  />
+                </div>
+              )}
+
               <div className="schedule-field schedule-field--full">
+                <label htmlFor="sb-teacher-select">Subject Teacher</label>
+                <div className="policy-select" style={{ width: '100%', marginBottom: 6 }}>
+                  <select
+                    id="sb-teacher-select"
+                    aria-label="Select Subject Teacher"
+                    value={teacherAdminId}
+                    onChange={(e) => setTeacherAdminId(e.target.value)}
+                    disabled={saving || isTeacherRole}
+                  >
+                    {!isTeacherRole && <option value="">Unassigned / Enter ID below</option>}
+                    {teachers.map((teacher) => (
+                      <option key={teacher.admin_id} value={teacher.admin_id}>
+                        {teacher.username} ({teacher.admin_id.slice(0, 8)}…)
+                      </option>
+                    ))}
+                    {teacherAdminId && !teachers.some((t) => t.admin_id === teacherAdminId) && (
+                      <option value={teacherAdminId}>Assigned ({teacherAdminId})</option>
+                    )}
+                  </select>
+                  <ChevronDown size={14} />
+                </div>
                 <label htmlFor="sb-teacher-id">Subject Teacher Admin ID (Optional)</label>
                 <input
                   id="sb-teacher-id"
@@ -285,6 +415,7 @@ function AssignmentModal({
                   onChange={(e) => setTeacherAdminId(e.target.value)}
                   placeholder="UUID of enabled SUBJECT_TEACHER assigned to this lab"
                   disabled={saving}
+                  readOnly={isTeacherRole}
                 />
               </div>
 
@@ -354,7 +485,7 @@ export default function SubjectsBatchesPage() {
   const role = typeof ApiClient.getCurrentRole === 'function' ? ApiClient.getCurrentRole() : null;
   const canView = canListSchedules(role);
   const canManage = canManageSchedules(role);
-  const canFetchLabs = canListLabsAndDevices(role);
+  const canFetchLabs = canSelectLabsAndWorkstations(role);
 
   const [tab, setTab] = useState<DirectoryTab>('SUBJECTS');
   const [labs, setLabs] = useState<Lab[]>([]);
@@ -542,6 +673,20 @@ export default function SubjectsBatchesPage() {
     await loadData(true);
   };
 
+  const handleDeletePractical = async (schedule: LabSchedule) => {
+    if (!window.confirm(`Delete practical schedule "${schedule.schedule_name}"?`)) {
+      return;
+    }
+    setError(null);
+    try {
+      await ApiClient.deleteSchedule(schedule.schedule_id);
+      setNotice(`Deleted practical schedule "${schedule.schedule_name}".`);
+      await loadData(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete practical schedule.');
+    }
+  };
+
   if (!canView) {
     return (
       <div className="policies-page">
@@ -607,11 +752,14 @@ export default function SubjectsBatchesPage() {
         <Info size={16} aria-hidden="true" />
         <span>
           <strong>Backend schedule-context storage:</strong> Subjects (<code>subject_ref</code>,{' '}
-          <code>subject_name</code>) and Batches (<code>batch_ref</code>,{' '}
-          <code>batch_name</code>) are persisted on backend practical schedules (
+          <code>subject_name</code>), Batches (<code>batch_ref</code>,{' '}
+          <code>batch_name</code>), and enabled laboratory Subject Teachers (via{' '}
+          <code>GET /api/v1/schedules/teachers</code>) are persisted on backend practical schedules (
           <code>LabScheduleContext</code>) and attributed onto{' '}
-          <code>GET /api/v1/activity/reports</code>. Standalone subject/batch master-catalog CRUD
-          and teacher lookup endpoints are not separately exposed.
+          <code>GET /api/v1/activity/reports</code>.{' '}
+          {role === 'SUBJECT_TEACHER'
+            ? 'You can create, edit, and delete your own practical schedules inside your assigned labs.'
+            : 'Administrators and assigned Subject Teachers can manage practical schedules within lab scope.'}
         </span>
       </div>
 
@@ -629,9 +777,9 @@ export default function SubjectsBatchesPage() {
           <Loader2
             size={28}
             className="spin"
-            style={{ color: '#60a5fa', margin: '0 auto 12px' }}
+            style={{ color: '#4338E8', margin: '0 auto 12px' }}
           />
-          <div style={{ color: '#e2e8f0', fontSize: 14, fontWeight: 700 }}>
+          <div style={{ color: '#172033', fontSize: 14, fontWeight: 700 }}>
             Loading Subjects &amp; Batches…
           </div>
         </section>
@@ -650,10 +798,7 @@ export default function SubjectsBatchesPage() {
 
       {!loading && !error && (
         <>
-          <div
-            className="policy-stats"
-            style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}
-          >
+          <div className="policy-stats policy-stats--three">
             <div className="policy-stat">
               <div>
                 <span>Configured Subjects</span>
@@ -703,7 +848,7 @@ export default function SubjectsBatchesPage() {
                 <Layers size={13} /> Batches ({batchSummaries.length})
               </button>
             </div>
-            <Link to="/schedules" className="policy-btn-secondary" style={{ textDecoration: 'none' }}>
+            <Link to="/schedules?tab=timetable" className="policy-btn-secondary" style={{ textDecoration: 'none' }}>
               Open Full Schedule Builder <ExternalLink size={13} />
             </Link>
           </div>
@@ -760,14 +905,38 @@ export default function SubjectsBatchesPage() {
                           </td>
                           <td>
                             {row.schedules.length === 0 ? (
-                              <span style={{ color: '#8195a8' }}>Historical report only</span>
+                              <span style={{ color: '#64748B' }}>Historical report only</span>
                             ) : (
-                              row.schedules.map((s) => (
-                                <div key={s.schedule_id} style={{ fontSize: 11 }}>
-                                  <strong>{s.schedule_name}</strong> ({formatScheduleTime(s.start_time)}–
-                                  {formatScheduleTime(s.end_time)})
-                                </div>
-                              ))
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                                {row.schedules.map((s) => (
+                                  <div key={s.schedule_id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11 }}>
+                                    <span>
+                                      <strong>{s.schedule_name}</strong> ({formatScheduleTime(s.start_time)}–
+                                      {formatScheduleTime(s.end_time)})
+                                    </span>
+                                    {canManage && (
+                                      <span style={{ display: 'inline-flex', gap: 4 }}>
+                                        <button
+                                          type="button"
+                                          className="policy-action-btn"
+                                          aria-label={`Edit ${s.schedule_name}`}
+                                          onClick={() => setModalTarget({ schedule: s })}
+                                        >
+                                          <Edit3 size={11} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="policy-action-btn"
+                                          aria-label={`Delete ${s.schedule_name}`}
+                                          onClick={() => void handleDeletePractical(s)}
+                                        >
+                                          <Trash2 size={11} />
+                                        </button>
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
                             )}
                           </td>
                           <td>{row.activityCount}</td>
@@ -783,13 +952,22 @@ export default function SubjectsBatchesPage() {
                                 </Link>
                               )}
                               {canManage && primarySchedule && (
-                                <button
-                                  type="button"
-                                  className="policy-action-btn"
-                                  onClick={() => setModalTarget({ schedule: primarySchedule })}
-                                >
-                                  <Edit3 size={12} /> Edit Schedule
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    className="policy-action-btn"
+                                    onClick={() => setModalTarget({ schedule: primarySchedule })}
+                                  >
+                                    <Edit3 size={12} /> Edit Schedule
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="policy-action-btn"
+                                    onClick={() => void handleDeletePractical(primarySchedule)}
+                                  >
+                                    <Trash2 size={12} /> Delete
+                                  </button>
+                                </>
                               )}
                             </div>
                           </td>

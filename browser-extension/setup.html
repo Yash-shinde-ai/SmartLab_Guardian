@@ -1,21 +1,55 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<title>SmartLab browser reporting</title>
-<style>
-  body { font: 14px system-ui; width: 300px; margin: 16px; }
-  label { display: block; margin: 10px 0; }
-  input { box-sizing: border-box; width: 100%; margin-top: 4px; }
-</style>
-<h1>Lab page reporting</h1>
-<p>Reports approved active pages during scheduled lab sessions.</p>
-<form>
-  <label>Backend address <input name="server" type="url" placeholder="http://127.0.0.1:8000" required></label>
-  <label>Workstation ID <input name="deviceId" maxlength="100" required></label>
-  <label>Browser reporting token <input name="token" type="password" required></label>
-  <label>Approved websites <input name="sites" placeholder="www.youtube.com, example.org" required></label>
-  <button>Enable reporting</button>
-</form>
-<p id="status" role="status"></p>
-<script src="setup.js"></script>
+<head>
+  <meta charset="utf-8">
+  <title>SmartLab browser reporting</title>
+  <style>
+    body { font: 14px/1.45 system-ui, sans-serif; width: 340px; margin: 16px; color: #0f172a; }
+    h1 { font-size: 18px; margin: 0 0 6px; }
+    p.lead { margin: 0 0 12px; color: #475569; font-size: 13px; }
+    label { display: block; margin: 10px 0; font-weight: 600; font-size: 13px; }
+    label small { display: block; font-weight: 400; color: #64748b; margin-top: 2px; }
+    input { box-sizing: border-box; width: 100%; margin-top: 4px; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    button { cursor: pointer; border-radius: 6px; border: 1px solid #cbd5e1; padding: 7px 12px; font: inherit; font-weight: 600; background: #fff; color: #0f172a; }
+    button[type="submit"] { background: #0284c7; border-color: #0284c7; color: #fff; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    #status { margin-top: 12px; padding: 8px 10px; border-radius: 6px; background: #f1f5f9; color: #0f172a; min-height: 18px; font-size: 13px; }
+    #status[data-tone="error"] { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+    #status[data-tone="success"] { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+    #policy-summary { margin-top: 10px; padding: 8px 10px; border-radius: 6px; border: 1px solid #e2e8f0; background: #f8fafc; font-size: 12px; color: #334155; }
+    #policy-summary[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <h1>SmartLab Guardian Monitoring</h1>
+  <p class="lead">Captures institutional website activity, active duration, and restricted-site policy on managed workstations. Incognito windows, passwords, and authentication tokens are excluded.</p>
+  <section id="agent-bridge-box" style="margin-bottom:10px;padding:8px 10px;border-radius:6px;border:1px solid #e2e8f0;background:#f8fafc;font-size:12px;color:#334155;">
+    <div id="agent-bridge-status">Checking local Windows Agent bridge (127.0.0.1:8765)...</div>
+    <button type="button" id="detect-agent" style="margin-top:6px;">Sync via Local Agent</button>
+  </section>
+  <form id="setup-form">
+    <label>Backend address
+      <input name="server" type="url" placeholder="http://127.0.0.1:8000" required>
+    </label>
+    <label>Workstation ID
+      <input name="deviceId" maxlength="100" required>
+    </label>
+    <label>Browser reporting token
+      <input name="token" type="password" required>
+    </label>
+    <label>Approved websites (optional)
+      <small>Leave blank to enforce restricted-website policy only, or list comma-separated hostnames.</small>
+      <input name="sites" placeholder="Optional: www.youtube.com, example.org">
+    </label>
+    <div class="actions">
+      <button type="submit" id="save-config">Verify &amp; Save</button>
+      <button type="button" id="test-connection">Test connection</button>
+      <button type="button" id="clear-config">Clear</button>
+    </div>
+  </form>
+  <p id="status" role="status"></p>
+  <section id="policy-summary" aria-live="polite" hidden></section>
+  <script src="setup.js"></script>
+</body>
 </html>

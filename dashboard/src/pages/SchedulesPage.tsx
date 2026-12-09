@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   Building2,
@@ -10,6 +11,7 @@ import {
   Clock3,
   Download,
   Edit3,
+  ExternalLink,
   Loader2,
   MoreHorizontal,
   Pause,
@@ -27,9 +29,11 @@ import {
 } from 'lucide-react';
 import { ApiClient } from '../services/api';
 import {
-  canListLabsAndDevices,
+  canListMonitoringPoliciesAndAudit,
   canListSchedules,
+  canManageMonitoringPolicies,
   canManageSchedules,
+  canSelectLabsAndWorkstations,
 } from '../utils/roles';
 import {
   getScheduleBatchLabel,
@@ -45,7 +49,7 @@ import type {
   LabSchedule,
   LabScheduleCreate,
   MonitoringPolicy,
-  MonitoringPolicyCreate,
+  ScheduleTeacher,
 } from '../types/models';
 
 // ---------------------------------------------------------------------------
@@ -358,6 +362,10 @@ function ScheduleForm({
   onSave,
   onClose,
 }: ScheduleFormProps) {
+  const role = typeof ApiClient.getCurrentRole === 'function' ? ApiClient.getCurrentRole() : null;
+  const isTeacherRole = role === 'SUBJECT_TEACHER';
+  const currentAdminId = typeof ApiClient.getAdminId === 'function' ? ApiClient.getAdminId() : null;
+
   const initialRepeatMode: RepeatMode = initial?.schedule_date
     ? 'date'
     : initial?.weekday !== null && initial?.weekday !== undefined
@@ -371,7 +379,10 @@ function ScheduleForm({
   const [subjectRef, setSubjectRef] = useState(initial?.subject_ref ?? '');
   const [batchName, setBatchName] = useState(initial?.batch_name ?? '');
   const [batchRef, setBatchRef] = useState(initial?.batch_ref ?? '');
-  const [teacherAdminId, setTeacherAdminId] = useState(initial?.teacher_admin_id ?? '');
+  const [teacherAdminId, setTeacherAdminId] = useState(
+    initial?.teacher_admin_id ?? (isTeacherRole && currentAdminId ? currentAdminId : ''),
+  );
+  const [teachers, setTeachers] = useState<ScheduleTeacher[]>([]);
   const [workstationIds, setWorkstationIds] = useState<string[]>(
     initial ? getScheduleWorkstationIds(initial) : [],
   );
@@ -397,6 +408,30 @@ function ScheduleForm({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, saving]);
+
+  useEffect(() => {
+    if (!labId || typeof ApiClient.getScheduleTeachers !== 'function') {
+      setTeachers([]);
+      return;
+    }
+    let active = true;
+    void ApiClient.getScheduleTeachers(labId)
+      .then((list) => {
+        if (!active) return;
+        const next = Array.isArray(list) ? list : [];
+        setTeachers(next);
+        if (isTeacherRole && !initial?.teacher_admin_id) {
+          const fallbackId = currentAdminId || next[0]?.admin_id || '';
+          if (fallbackId) setTeacherAdminId(fallbackId);
+        }
+      })
+      .catch(() => {
+        if (active) setTeachers([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [labId, isTeacherRole, currentAdminId, initial?.teacher_admin_id]);
 
   const selectedLab = labs.find((l) => l.lab_id === labId);
   const labDevices = useMemo(
@@ -639,16 +674,39 @@ function ScheduleForm({
           </div>
 
           <div className="schedule-field">
-            <label htmlFor="schedule-teacher-id">Teacher Admin ID (Optional)</label>
+            <label htmlFor="schedule-teacher-select">Subject Teacher</label>
+            <select
+              id="schedule-teacher-select"
+              aria-label="Select Subject Teacher"
+              value={teacherAdminId}
+              onChange={(e) => setTeacherAdminId(e.target.value)}
+              disabled={saving || isTeacherRole}
+            >
+              {!isTeacherRole && <option value="">Unassigned / Enter ID below</option>}
+              {teachers.map((teacher) => (
+                <option key={teacher.admin_id} value={teacher.admin_id}>
+                  {teacher.username} ({teacher.admin_id.slice(0, 8)}…)
+                </option>
+              ))}
+              {teacherAdminId && !teachers.some((t) => t.admin_id === teacherAdminId) && (
+                <option value={teacherAdminId}>Assigned ({teacherAdminId})</option>
+              )}
+            </select>
+            <label htmlFor="schedule-teacher-id" style={{ marginTop: 6 }}>
+              Teacher Admin ID (Optional)
+            </label>
             <input
               id="schedule-teacher-id"
               value={teacherAdminId}
               onChange={(e) => setTeacherAdminId(e.target.value)}
               placeholder="SUBJECT_TEACHER admin ID"
               disabled={saving}
+              readOnly={isTeacherRole}
             />
             <span className="schedule-field-hint">
-              Backend requires an enabled Subject Teacher assigned to this lab.
+              {isTeacherRole
+                ? 'Schedules you create are automatically bound to your Subject Teacher account.'
+                : 'Select an enabled Subject Teacher assigned to this lab or enter their ID.'}
             </span>
           </div>
 
@@ -805,293 +863,6 @@ function ScheduleForm({
 }
 
 // ---------------------------------------------------------------------------
-// Monitoring Policy Form (create / revise)
-// ---------------------------------------------------------------------------
-
-interface PolicyFormProps {
-  labs: Lab[];
-  initialLabId: string;
-  existingPolicy?: MonitoringPolicy;
-  onSave: (payload: MonitoringPolicyCreate, existingPolicyId?: string) => Promise<void>;
-  onClose: () => void;
-}
-
-function PolicyForm({
-  labs,
-  initialLabId,
-  existingPolicy,
-  onSave,
-  onClose,
-}: PolicyFormProps) {
-  const [labId, setLabId] = useState(existingPolicy?.lab_id ?? initialLabId);
-  const [policyName, setPolicyName] = useState(
-    existingPolicy?.policy_name ?? `${labs.find((l) => l.lab_id === initialLabId)?.name ?? initialLabId} Policy`,
-  );
-  const [idleSeconds, setIdleSeconds] = useState(
-    String(existingPolicy?.idle_threshold_seconds ?? 1800),
-  );
-  const [warningSeconds, setWarningSeconds] = useState(
-    String(existingPolicy?.warning_duration_seconds ?? 120),
-  );
-  const [restrictWindow, setRestrictWindow] = useState(
-    Boolean(existingPolicy?.allowed_shutdown_start && existingPolicy?.allowed_shutdown_end),
-  );
-  const [shutdownStart, setShutdownStart] = useState(
-    existingPolicy?.allowed_shutdown_start
-      ? formatTime(existingPolicy.allowed_shutdown_start)
-      : '20:00',
-  );
-  const [shutdownEnd, setShutdownEnd] = useState(
-    existingPolicy?.allowed_shutdown_end
-      ? formatTime(existingPolicy.allowed_shutdown_end)
-      : '06:00',
-  );
-  const [workloads, setWorkloads] = useState(existingPolicy?.protected_workloads ?? '');
-  const [presenceRequired, setPresenceRequired] = useState(
-    existingPolicy?.presence_required ?? true,
-  );
-  const [enabled, setEnabled] = useState(existingPolicy?.enabled ?? true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !saving) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, saving]);
-
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    setError('');
-    if (!labId) {
-      setError('Please select a laboratory.');
-      return;
-    }
-    if (!policyName.trim()) {
-      setError('Policy name is required.');
-      return;
-    }
-    const parsedIdle = Number(idleSeconds);
-    if (!Number.isInteger(parsedIdle) || parsedIdle < 1) {
-      setError('Idle threshold must be a positive whole number of seconds.');
-      return;
-    }
-    const parsedWarning = Number(warningSeconds);
-    if (!Number.isInteger(parsedWarning) || parsedWarning < 0) {
-      setError('Warning duration must be 0 or greater.');
-      return;
-    }
-    if (restrictWindow && (!shutdownStart || !shutdownEnd)) {
-      setError('Both allowed shutdown start and end times are required when enabled.');
-      return;
-    }
-
-    const workloadList = workloads
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
-
-    const payload: MonitoringPolicyCreate = {
-      lab_id: labId,
-      policy_name: policyName.trim(),
-      effective_from: new Date().toISOString(),
-      idle_threshold_seconds: parsedIdle,
-      warning_duration_seconds: parsedWarning,
-      allowed_shutdown_start: restrictWindow ? toApiTime(shutdownStart) : null,
-      allowed_shutdown_end: restrictWindow ? toApiTime(shutdownEnd) : null,
-      protected_workloads: workloadList,
-      presence_required: presenceRequired,
-      enabled,
-    };
-
-    setSaving(true);
-    try {
-      await onSave(payload, existingPolicy?.policy_id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save monitoring policy.');
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="schedule-modal-backdrop" onClick={() => !saving && onClose()}>
-      <form
-        className="schedule-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="policy-modal-title"
-        onSubmit={submit}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <button
-          type="button"
-          className="schedule-modal-close"
-          aria-label="Close policy modal"
-          onClick={onClose}
-          disabled={saving}
-        >
-          <X size={18} />
-        </button>
-        <div className="schedule-kicker">Monitoring & Shutdown Policy</div>
-        <h2 id="policy-modal-title">
-          {existingPolicy
-            ? `Revise Policy (v${existingPolicy.version + 1})`
-            : 'Configure Lab Policy'}
-        </h2>
-        <p>
-          Create a new versioned laboratory monitoring policy. Revising preserves prior policy
-          history in the backend.
-        </p>
-
-        <div className="schedule-form-grid">
-          <div className="schedule-field">
-            <label htmlFor="policy-lab">Laboratory</label>
-            <SelectControl
-              id="policy-lab"
-              ariaLabel="Policy Laboratory"
-              value={labId}
-              options={labs.map((lab) => ({ value: lab.lab_id, label: lab.name }))}
-              disabled={saving || !!existingPolicy}
-              onChange={setLabId}
-            />
-          </div>
-
-          <div className="schedule-field">
-            <label htmlFor="policy-name">Policy Name</label>
-            <input
-              id="policy-name"
-              value={policyName}
-              onChange={(e) => setPolicyName(e.target.value)}
-              disabled={saving || !!existingPolicy}
-              placeholder="e.g. Lab 01 Policy"
-            />
-          </div>
-
-          <div className="schedule-field">
-            <label htmlFor="policy-idle-seconds">Idle Threshold (seconds)</label>
-            <input
-              id="policy-idle-seconds"
-              type="number"
-              min={1}
-              value={idleSeconds}
-              onChange={(e) => setIdleSeconds(e.target.value)}
-              disabled={saving}
-            />
-          </div>
-
-          <div className="schedule-field">
-            <label htmlFor="policy-warning-seconds">Warning Duration (seconds)</label>
-            <input
-              id="policy-warning-seconds"
-              type="number"
-              min={0}
-              value={warningSeconds}
-              onChange={(e) => setWarningSeconds(e.target.value)}
-              disabled={saving}
-            />
-          </div>
-
-          <div className="schedule-field schedule-field--full">
-            <label htmlFor="policy-workloads">Protected Workloads (comma-separated)</label>
-            <input
-              id="policy-workloads"
-              value={workloads}
-              onChange={(e) => setWorkloads(e.target.value)}
-              placeholder="e.g. python.exe, matlab.exe"
-              disabled={saving}
-            />
-          </div>
-        </div>
-
-        <label className="schedule-checkbox-row">
-          <input
-            type="checkbox"
-            checked={restrictWindow}
-            onChange={(e) => setRestrictWindow(e.target.checked)}
-            disabled={saving}
-          />
-          Configure allowed shutdown window
-        </label>
-
-        {restrictWindow && (
-          <div className="schedule-form-grid" style={{ marginTop: 12 }}>
-            <div className="schedule-field">
-              <label htmlFor="policy-shutdown-start">Allowed Shutdown Start</label>
-              <input
-                id="policy-shutdown-start"
-                type="time"
-                value={shutdownStart}
-                onChange={(e) => setShutdownStart(e.target.value)}
-                disabled={saving}
-              />
-            </div>
-            <div className="schedule-field">
-              <label htmlFor="policy-shutdown-end">Allowed Shutdown End</label>
-              <input
-                id="policy-shutdown-end"
-                type="time"
-                value={shutdownEnd}
-                onChange={(e) => setShutdownEnd(e.target.value)}
-                disabled={saving}
-              />
-            </div>
-          </div>
-        )}
-
-        <label className="schedule-checkbox-row">
-          <input
-            type="checkbox"
-            checked={presenceRequired}
-            onChange={(e) => setPresenceRequired(e.target.checked)}
-            disabled={saving}
-          />
-          Require absence verification before flagging idle workstations
-        </label>
-
-        <div className="schedule-form-safety">
-          <span>
-            <ShieldCheck size={15} /> Enable Policy
-            <button
-              type="button"
-              role="switch"
-              aria-checked={enabled}
-              aria-label="Enable monitoring policy"
-              className={enabled ? 'toggle-on' : 'toggle-off'}
-              onClick={() => setEnabled((v) => !v)}
-              disabled={saving}
-            >
-              <i />
-            </button>
-          </span>
-          <small>
-            Policy defines post-schedule decision criteria; workstation shutdown execution remains
-            subject to agent safety execution flags.
-          </small>
-        </div>
-
-        {error && (
-          <div className="schedule-form-error" role="alert">
-            {error}
-          </div>
-        )}
-
-        <div className="schedule-modal-actions">
-          <button type="button" onClick={onClose} disabled={saving}>
-            Cancel
-          </button>
-          <button type="submit" disabled={saving}>
-            {saving ? <Loader2 size={14} className="spin" /> : <Check size={14} />}
-            {saving ? 'Saving…' : existingPolicy ? 'Save Revision' : 'Save Policy'}
-          </button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Action Menu
 // ---------------------------------------------------------------------------
 
@@ -1230,9 +1001,9 @@ function ScheduleRow({
       <td>
         <StatusBadge status={status} />
         {liveNow ? (
-          <small style={{ display: 'block', color: '#4ade80', marginTop: 4 }}>Live Now</small>
+          <small style={{ display: 'block', color: '#16A34A', marginTop: 4 }}>Live Now</small>
         ) : scheduledToday && schedule.enabled ? (
-          <small style={{ display: 'block', color: '#7dd3fc', marginTop: 4 }}>Today</small>
+          <small style={{ display: 'block', color: '#0D9488', marginTop: 4 }}>Today</small>
         ) : null}
       </td>
       <td className="schedule-actions-cell" ref={cellRef}>
@@ -1279,9 +1050,12 @@ function ScheduleRow({
 
 export default function SchedulesPage() {
   const role = typeof ApiClient.getCurrentRole === 'function' ? ApiClient.getCurrentRole() : null;
+  const currentAdminId = typeof ApiClient.getAdminId === 'function' ? ApiClient.getAdminId() : null;
   const canView = canListSchedules(role);
   const canManage = canManageSchedules(role);
-  const canFetchLabs = canListLabsAndDevices(role);
+  const canManagePolicies = canManageMonitoringPolicies(role);
+  const canFetchPoliciesAndAudit = canListMonitoringPoliciesAndAudit(role);
+  const canFetchLabs = canSelectLabsAndWorkstations(role);
 
   const [labs, setLabs] = useState<Lab[]>([]);
   const [devices, setDevices] = useState<DashboardDevice[]>([]);
@@ -1300,10 +1074,6 @@ export default function SchedulesPage() {
   const [manualLabQuery, setManualLabQuery] = useState('');
   const [modal, setModal] = useState(false);
   const [editing, setEditing] = useState<LabSchedule | undefined>();
-  const [policyModalTarget, setPolicyModalTarget] = useState<{
-    labId: string;
-    existing?: MonitoringPolicy;
-  } | null>(null);
   const [confirming, setConfirming] = useState<LabSchedule | undefined>();
   const [deleting, setDeleting] = useState(false);
 
@@ -1377,7 +1147,7 @@ export default function SchedulesPage() {
         }
       }
 
-      if (canFetchLabs && typeof ApiClient.getPolicies === 'function') {
+      if (canFetchPoliciesAndAudit && typeof ApiClient.getPolicies === 'function') {
         try {
           const policyList = await ApiClient.getPolicies();
           setPolicies(policyList);
@@ -1388,7 +1158,7 @@ export default function SchedulesPage() {
         }
       }
 
-      if (canFetchLabs && typeof ApiClient.getAuditLogs === 'function') {
+      if (canFetchPoliciesAndAudit && typeof ApiClient.getAuditLogs === 'function') {
         try {
           const logs = await ApiClient.getAuditLogs({ limit: 8, resource_type: 'SCHEDULE' });
           setAuditLogs(logs);
@@ -1407,7 +1177,7 @@ export default function SchedulesPage() {
       );
       setLoading(false);
     }
-  }, [canFetchLabs, canView, manualLabQuery]);
+  }, [canFetchLabs, canFetchPoliciesAndAudit, canView, manualLabQuery]);
 
   useEffect(() => {
     void loadData();
@@ -1423,7 +1193,7 @@ export default function SchedulesPage() {
   }, [confirming, deleting]);
 
   const refreshAuditLogs = useCallback(async () => {
-    if (typeof ApiClient.getAuditLogs !== 'function') return;
+    if (!canFetchPoliciesAndAudit || typeof ApiClient.getAuditLogs !== 'function') return;
     try {
       const logs = await ApiClient.getAuditLogs({ limit: 8, resource_type: 'SCHEDULE' });
       setAuditLogs(logs);
@@ -1431,7 +1201,7 @@ export default function SchedulesPage() {
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : 'Unable to refresh schedule audit logs.');
     }
-  }, []);
+  }, [canFetchPoliciesAndAudit]);
 
   // ---- derived data --------------------------------------------------------
 
@@ -1546,23 +1316,6 @@ export default function SchedulesPage() {
     }
   };
 
-  const handleSavePolicy = async (
-    payload: MonitoringPolicyCreate,
-    existingPolicyId?: string,
-  ) => {
-    setOpError(null);
-    if (existingPolicyId) {
-      await ApiClient.updatePolicy(existingPolicyId, payload);
-    } else {
-      await ApiClient.createPolicy(payload);
-    }
-    if (typeof ApiClient.getPolicies === 'function') {
-      const updatedPolicies = await ApiClient.getPolicies();
-      setPolicies(updatedPolicies);
-    }
-    setPolicyModalTarget(null);
-  };
-
   // ---- render --------------------------------------------------------------
 
   if (!canView) {
@@ -1634,12 +1387,19 @@ export default function SchedulesPage() {
         <div className="schedule-readonly-banner" role="status">
           <ShieldCheck size={16} />
           <span>
-            Read-only view ({role ?? 'unprivileged role'}):{' '}
-            {role === 'SUBJECT_TEACHER'
-              ? 'showing your assigned practical schedules. '
-              : ''}
-            creating, editing, enabling/disabling, deleting schedules, and modifying monitoring
-            policies require LAB_ADMIN or SUPER_ADMIN.
+            Read-only view ({role ?? 'unprivileged role'}): creating, editing, enabling/disabling,
+            deleting schedules, and modifying monitoring policies require LAB_ADMIN or SUPER_ADMIN.
+          </span>
+        </div>
+      )}
+
+      {role === 'SUBJECT_TEACHER' && !pageError && !loading && (
+        <div className="schedule-readonly-banner" role="status">
+          <ShieldCheck size={16} />
+          <span>
+            Subject Teacher schedule workspace: you can create, edit, and delete your own
+            practical schedules inside your assigned laboratories. Monitoring policy configuration
+            remains restricted to administrators.
           </span>
         </div>
       )}
@@ -1767,14 +1527,21 @@ export default function SchedulesPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filtered.map((schedule, index) => (
+                  {filtered.map((schedule, index) => {
+                    const rowCanManage =
+                      canManage &&
+                      (role !== 'SUBJECT_TEACHER' ||
+                        !currentAdminId ||
+                        !schedule.teacher_admin_id ||
+                        schedule.teacher_admin_id === currentAdminId);
+                    return (
                     <ScheduleRow
                       key={schedule.schedule_id}
                       schedule={schedule}
                       lab={labById[schedule.lab_id]}
                       policy={policyByLab[schedule.lab_id]}
                       nowDate={nowDate}
-                      canManage={canManage}
+                      canManage={rowCanManage}
                       openUp={index === filtered.length - 1 && filtered.length > 1}
                       onEdit={() => {
                         setOpError(null);
@@ -1784,7 +1551,8 @@ export default function SchedulesPage() {
                       onToggle={() => handleToggleSchedule(schedule)}
                       onDelete={() => setConfirming(schedule)}
                     />
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1806,6 +1574,7 @@ export default function SchedulesPage() {
             )}
           </section>
 
+          {canFetchPoliciesAndAudit && (
           <section className="schedule-panel schedule-policy-panel">
             <div className="schedule-panel-heading">
               <div>
@@ -1874,19 +1643,17 @@ export default function SchedulesPage() {
                       </div>
                     )}
 
-                    {canManage && (
+                    {canManagePolicies && (
                       <div className="schedule-policy-actions">
-                        <button
-                          type="button"
+                        <Link
+                          to="/policies"
                           className="schedule-policy-btn"
-                          onClick={() => {
-                            setOpError(null);
-                            setPolicyModalTarget({ labId: lab.lab_id, existing: policy });
-                          }}
+                          style={{ textDecoration: 'none' }}
                         >
                           <SlidersHorizontal size={13} />
-                          {policy ? `Revise Policy (${lab.name})` : `Configure Policy (${lab.name})`}
-                        </button>
+                          {policy ? `Manage Policy (${lab.name})` : `Configure Policy (${lab.name})`}
+                          <ExternalLink size={12} />
+                        </Link>
                       </div>
                     )}
                   </div>
@@ -1894,7 +1661,9 @@ export default function SchedulesPage() {
               })}
             </div>
           </section>
+          )}
 
+          {canFetchPoliciesAndAudit && (
           <div className="schedule-lower-grid">
             <section className="schedule-panel workflow-panel">
               <div className="schedule-panel-heading">
@@ -1974,6 +1743,7 @@ export default function SchedulesPage() {
               )}
             </section>
           </div>
+          )}
         </>
       )}
 
@@ -1988,16 +1758,6 @@ export default function SchedulesPage() {
             setModal(false);
             setEditing(undefined);
           }}
-        />
-      )}
-
-      {policyModalTarget && canManage && (
-        <PolicyForm
-          labs={labs}
-          initialLabId={policyModalTarget.labId}
-          existingPolicy={policyModalTarget.existing}
-          onSave={handleSavePolicy}
-          onClose={() => setPolicyModalTarget(null)}
         />
       )}
 

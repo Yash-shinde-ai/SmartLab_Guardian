@@ -126,7 +126,7 @@ def create_access_attempt(
     else:
         device = db.get(Device, requested_identity)
         presented_token = x_smartlab_agent_token or x_device_token
-        if presented_token or enforcement_enabled() or (device is not None and bool(getattr(device, "credential_hash", None))):
+        if presented_token or enforcement_enabled() or has_device_credential(device):
             check_agent_token(requested_identity, presented_token, db)
         device = device_or_404(db, requested_identity)
         db_device_id = device.device_id
@@ -179,7 +179,7 @@ def cancel_access_attempt(
     if event.device_id is not None:
         device = db.get(Device, event.device_id)
         presented_token = x_smartlab_agent_token or x_device_token
-        if presented_token or enforcement_enabled() or (device is not None and bool(getattr(device, "credential_hash", None))):
+        if presented_token or enforcement_enabled() or has_device_credential(device):
             check_agent_token(event.device_id, presented_token, db)
     now_utc = datetime.now(timezone.utc)
     if event.status == "PENDING" and now_utc >= _as_utc(event.attempted_at) + timedelta(seconds=_access_attempt_ttl_seconds()):

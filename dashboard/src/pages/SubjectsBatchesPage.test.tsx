@@ -8,19 +8,24 @@ import { ApiClient } from '../services/api';
 vi.mock('../services/api', () => ({
   ApiClient: {
     getCurrentRole: vi.fn(),
+    getAdminId: vi.fn(),
     getLabs: vi.fn(),
     getDevices: vi.fn(),
     getSchedules: vi.fn(),
+    getScheduleTeachers: vi.fn(),
     getActivityReports: vi.fn(),
     createSchedule: vi.fn(),
     updateSchedule: vi.fn(),
+    deleteSchedule: vi.fn(),
   },
 }));
 
 const getCurrentRoleMock = vi.mocked(ApiClient.getCurrentRole);
+const getAdminIdMock = vi.mocked(ApiClient.getAdminId);
 const getLabsMock = vi.mocked(ApiClient.getLabs);
 const getDevicesMock = vi.mocked(ApiClient.getDevices);
 const getSchedulesMock = vi.mocked(ApiClient.getSchedules);
+const getScheduleTeachersMock = vi.mocked(ApiClient.getScheduleTeachers);
 const getActivityReportsMock = vi.mocked(ApiClient.getActivityReports);
 const createScheduleMock = vi.mocked(ApiClient.createSchedule);
 
@@ -36,6 +41,11 @@ describe('SubjectsBatchesPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getCurrentRoleMock.mockReturnValue('LAB_ADMIN');
+    getAdminIdMock.mockReturnValue('admin-1');
+    getScheduleTeachersMock.mockResolvedValue([
+      { admin_id: 'teacher-1', username: 'Prof. One', role: 'SUBJECT_TEACHER', lab_ids: ['lab-01'] },
+      { admin_id: 'teacher-2', username: 'Prof. Two', role: 'SUBJECT_TEACHER', lab_ids: ['lab-01'] },
+    ]);
     getLabsMock.mockResolvedValue([
       { lab_id: 'lab-01', name: 'Systems Lab', description: null, total_devices: 2, online_devices: 2 },
     ]);
@@ -196,13 +206,18 @@ describe('SubjectsBatchesPage', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Access Restricted');
   });
 
-  it('allows SUBJECT_TEACHER read-only discovery via activity reports without hitting /labs', async () => {
+  it('allows SUBJECT_TEACHER to inspect and manage practical schedules via /labs and /schedules/teachers', async () => {
     getCurrentRoleMock.mockReturnValue('SUBJECT_TEACHER');
+    getAdminIdMock.mockReturnValue('teacher-1');
+    getScheduleTeachersMock.mockResolvedValue([
+      { admin_id: 'teacher-1', username: 'Prof. One', role: 'SUBJECT_TEACHER', lab_ids: ['lab-01'] },
+    ]);
     renderPage();
 
     expect(await screen.findByText('Operating Systems')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Assign Practical/i })).not.toBeInTheDocument();
-    expect(getLabsMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /Assign Practical/i })).toBeInTheDocument();
+    expect(getLabsMock).toHaveBeenCalled();
+    expect(getDevicesMock).toHaveBeenCalled();
     expect(getSchedulesMock).toHaveBeenCalledWith('lab-01');
   });
 });

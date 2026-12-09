@@ -18,6 +18,16 @@ export function RoleGuard({
   const role =
     verified?.role ?? (typeof ApiClient.getCurrentRole === 'function' ? ApiClient.getCurrentRole() : null);
 
+  if (role === null && !allowed.includes('FACULTY')) {
+    return (
+      <div className="schedule-error-banner schedule-error-page" role="status">
+        <ShieldAlert size={22} />
+        <strong>Verifying Permissions</strong>
+        <p>Checking session authorization before loading this page.</p>
+      </div>
+    );
+  }
+
   if (role !== null && !allowed.includes(role)) {
     return (
       <div className="schedule-error-banner schedule-error-page" role="alert">

@@ -57,13 +57,13 @@ describe('PresenceDiagnostics page component', () => {
     await waitFor(() => expect(screen.queryByTestId('presence-diag-loading')).not.toBeInTheDocument());
 
     expect(screen.getByText('Webcam Presence Diagnostics')).toBeInTheDocument();
-    expect(screen.getByText('EXPERIMENTAL DIAGNOSTICS (NO SHUTDOWN CONTROL)')).toBeInTheDocument();
+    expect(screen.getByText('Experimental · no shutdown control')).toBeInTheDocument();
     expect(screen.getAllByText('PRESENT').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('Available')).toBeInTheDocument();
+    expect(screen.getAllByText('Available').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('0.74')).toBeInTheDocument();
     expect(screen.getByText('78.4 ms')).toBeInTheDocument();
-    expect(screen.getByText('Active (3.2s ago)')).toBeInTheDocument();
-    expect(screen.getByText(/BLOCKED \(Controls Shutdown: false\)/)).toBeInTheDocument();
+    expect(screen.getByText('Updated 3.2s ago')).toBeInTheDocument();
+    expect(screen.getByText(/Controls shutdown: false/)).toBeInTheDocument();
     expect(screen.getByText(/Person detected \(1 bounding box\)/)).toBeInTheDocument();
   });
 
@@ -95,7 +95,7 @@ describe('PresenceDiagnostics page component', () => {
     await waitFor(() => expect(screen.queryByTestId('presence-diag-loading')).not.toBeInTheDocument());
 
     expect(screen.getAllByText('UNKNOWN').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('Stale (45s old)')).toBeInTheDocument();
+    expect(screen.getByText('Stale · 45s old')).toBeInTheDocument();
     expect(screen.getAllByText('STALE_RESULT').length).toBeGreaterThanOrEqual(1);
   });
 
@@ -129,7 +129,7 @@ describe('PresenceDiagnostics page component', () => {
     await userEvent.click(retryBtn);
 
     await waitFor(() => expect(screen.queryByTestId('presence-diag-error')).not.toBeInTheDocument());
-    expect(screen.getAllByText('NO_PERSON_DETECTED').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('NO PERSON DETECTED').length).toBeGreaterThanOrEqual(1);
   });
 
   it('renders disabled monitoring state and guarantees zero video/image elements in DOM', async () => {
@@ -161,8 +161,8 @@ describe('PresenceDiagnostics page component', () => {
     await waitFor(() => expect(screen.queryByTestId('presence-diag-loading')).not.toBeInTheDocument());
 
     expect(screen.getByText('MONITORING DISABLED')).toBeInTheDocument();
-    expect(screen.getByText('Disabled by Configuration')).toBeInTheDocument();
-    expect(screen.getByText(/Last Conclusive:/)).toBeInTheDocument();
+    expect(screen.getByText('Disabled or unreported')).toBeInTheDocument();
+    expect(screen.getByText(/Last successful:/)).toBeInTheDocument();
     expect(screen.getByText(/\(PRESENT\)/)).toBeInTheDocument();
 
     // Zero image, video, or canvas elements rendered anywhere on page (Privacy Guarantee)

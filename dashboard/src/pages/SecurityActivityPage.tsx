@@ -9,12 +9,14 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
+  Eye,
   Info,
   Loader2,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { ApiClient } from '../services/api';
 import {
@@ -50,6 +52,12 @@ type ScheduleFilterMode = 'ALL' | 'SCHEDULED' | 'UNSCHEDULED';
 const EVENT_TYPE_OPTIONS = [
   { value: ALL_VALUE, label: 'All Event Types' },
   { value: 'APP_VIOLATION', label: 'Restricted App (APP_VIOLATION)' },
+  { value: 'RESTRICTED_APPLICATION', label: 'Restricted Application (Policy)' },
+  { value: 'RESTRICTED_WEBSITE', label: 'Restricted Website Violation' },
+  { value: 'CONCURRENT_LOGON', label: 'Concurrent Logon Alert' },
+  { value: 'AGENT_TAMPER', label: 'Agent Tamper Alert' },
+  { value: 'USER_LOGON', label: 'Windows Logon' },
+  { value: 'USER_LOGOFF', label: 'Windows Logoff' },
   { value: 'APPLICATION_SESSION', label: 'Application Session (APPLICATION_SESSION)' },
 ] as const;
 
@@ -103,6 +111,12 @@ function formatDateTime(raw: string | null | undefined): string {
 
 function formatEventTypeLabel(eventType: string): string {
   if (eventType === 'APP_VIOLATION') return 'Restricted App';
+  if (eventType === 'RESTRICTED_APPLICATION') return 'Restricted Application';
+  if (eventType === 'RESTRICTED_WEBSITE') return 'Restricted Website';
+  if (eventType === 'CONCURRENT_LOGON') return 'Concurrent Logon';
+  if (eventType === 'AGENT_TAMPER') return 'Agent Tamper';
+  if (eventType === 'USER_LOGON') return 'Windows Sign-In';
+  if (eventType === 'USER_LOGOFF') return 'Windows Sign-Out';
   if (eventType === 'APPLICATION_SESSION') return 'Application Session';
   return eventType;
 }
@@ -182,6 +196,7 @@ export default function SecurityActivityPage() {
   const [customEndLocal, setCustomEndLocal] = useState('');
   const [filterValidationError, setFilterValidationError] = useState<string | null>(null);
   const [page, setPage] = useState(1);
+  const [selectedActivity, setSelectedActivity] = useState<ActivityReportItem | null>(null);
 
   const requestSeqRef = useRef(0);
 
@@ -354,6 +369,15 @@ export default function SecurityActivityPage() {
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (!selectedActivity) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedActivity(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedActivity]);
 
   const labMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -623,12 +647,12 @@ export default function SecurityActivityPage() {
           <Loader2
             size={28}
             className="spin"
-            style={{ color: '#60a5fa', margin: '0 auto 12px' }}
+            style={{ color: '#4338E8', margin: '0 auto 12px' }}
           />
-          <div style={{ color: '#e2e8f0', fontSize: 14, fontWeight: 700 }}>
+          <div style={{ color: '#172033', fontSize: 14, fontWeight: 700 }}>
             Loading Security &amp; Activity Reports…
           </div>
-          <p style={{ color: '#8195a8', fontSize: 12, marginTop: 6 }}>
+          <p style={{ color: '#64748B', fontSize: 12, marginTop: 6 }}>
             Querying backend activity attributions, schedule context, and linked alerts.
           </p>
         </section>
@@ -647,14 +671,11 @@ export default function SecurityActivityPage() {
 
       {!loading && !loadError && (
         <>
-          <div
-            className="policy-stats"
-            style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}
-          >
+          <div className="policy-stats policy-stats--four">
             <div className="policy-stat">
               <div>
                 <span>Matching Events</span>
-                <i style={{ color: '#60a5fa' }}>
+                <i style={{ color: '#4338E8' }}>
                   <ShieldAlert size={15} />
                 </i>
               </div>
@@ -884,7 +905,7 @@ export default function SecurityActivityPage() {
                   gap: 10,
                 }}
               >
-                <div className="schedule-field" style={{ minWidth: 220 }}>
+                <div className="schedule-field flex-1 min-w-[min(220px,100%)]">
                   <label htmlFor="security-start-time">Start Date &amp; Time</label>
                   <input
                     id="security-start-time"
@@ -896,7 +917,7 @@ export default function SecurityActivityPage() {
                     }}
                   />
                 </div>
-                <div className="schedule-field" style={{ minWidth: 220 }}>
+                <div className="schedule-field flex-1 min-w-[min(220px,100%)]">
                   <label htmlFor="security-end-time">End Date &amp; Time</label>
                   <input
                     id="security-end-time"
@@ -921,12 +942,12 @@ export default function SecurityActivityPage() {
                   <code>/api/v1/activity/reports</code>
                 </p>
               </div>
-              <Clock size={17} style={{ color: '#7dd3fc' }} />
+              <Clock size={17} style={{ color: '#0D9488' }} />
             </div>
 
             {items.length === 0 ? (
               <div className="policy-empty-state">
-                <CheckCircle2 size={28} style={{ color: '#4ade80', margin: '0 auto 10px' }} />
+                <CheckCircle2 size={28} style={{ color: '#16A34A', margin: '0 auto 10px' }} />
                 <strong>
                   {hasFilters
                     ? 'No activity events match your selected filters'
@@ -960,6 +981,7 @@ export default function SecurityActivityPage() {
                       <th>Application / Process</th>
                       <th>Windows User</th>
                       <th>Related Alert</th>
+                      <th style={{ textAlign: 'right' }}>Details</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -979,12 +1001,18 @@ export default function SecurityActivityPage() {
                         typeof item.details?.process_name === 'string' &&
                         item.details.process_name.trim()
                           ? item.details.process_name
-                          : null;
+                          : typeof item.details?.domain === 'string' && item.details.domain.trim()
+                            ? item.details.domain
+                            : typeof item.details?.subject === 'string' && item.details.subject.trim()
+                              ? item.details.subject
+                              : null;
                       const appLabel =
                         typeof item.details?.application_name === 'string' &&
                         item.details.application_name.trim()
                           ? item.details.application_name
-                          : null;
+                          : typeof item.details?.detail === 'string' && item.details.detail.trim()
+                            ? item.details.detail
+                            : null;
                       const scheduleMeta = item.schedule_id
                         ? schedulesById[item.schedule_id]
                         : undefined;
@@ -1053,7 +1081,7 @@ export default function SecurityActivityPage() {
                               </div>
                             )}
 
-                            <small style={{ color: '#8195a8', marginTop: 2 }}>
+                            <small style={{ color: '#64748B', marginTop: 2 }}>
                               Student: Unmapped
                             </small>
                           </td>
@@ -1085,18 +1113,18 @@ export default function SecurityActivityPage() {
                                 )}
                               </>
                             ) : (
-                              <span style={{ color: '#8195a8' }}>Not reported</span>
+                              <span style={{ color: '#64748B' }}>Not reported</span>
                             )}
                           </td>
                           <td>
                             {!canViewUsernames ? (
-                              <span style={{ color: '#8195a8', fontStyle: 'italic' }}>
+                              <span style={{ color: '#64748B', fontStyle: 'italic' }}>
                                 Username hidden for your role
                               </span>
                             ) : windowsUsername ? (
                               <strong>{windowsUsername}</strong>
                             ) : (
-                              <span style={{ color: '#8195a8' }}>Not reported</span>
+                              <span style={{ color: '#64748B' }}>Not reported</span>
                             )}
                           </td>
                           <td>
@@ -1134,10 +1162,20 @@ export default function SecurityActivityPage() {
                                 )}
                               </div>
                             ) : (
-                              <span style={{ color: '#8195a8', fontSize: 11 }}>
+                              <span style={{ color: '#64748B', fontSize: 11 }}>
                                 No linked alert
                               </span>
                             )}
+                          </td>
+                          <td style={{ textAlign: 'right' }}>
+                            <button
+                              type="button"
+                              className="policy-action-btn"
+                              aria-label={`Inspect activity event ${item.event_id}`}
+                              onClick={() => setSelectedActivity(item)}
+                            >
+                              <Eye size={12} aria-hidden="true" /> Details
+                            </button>
                           </td>
                         </tr>
                       );
@@ -1176,6 +1214,120 @@ export default function SecurityActivityPage() {
             )}
           </section>
         </>
+      )}
+      {selectedActivity && (
+        <div className="alert-drawer-backdrop" onClick={() => setSelectedActivity(null)}>
+          <aside
+            className="alert-drawer"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="activity-detail-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="alert-drawer-close"
+              aria-label="Close activity details"
+              onClick={() => setSelectedActivity(null)}
+            >
+              <X size={18} />
+            </button>
+            <div className="policy-eyebrow">Activity &amp; Attribution Inspection</div>
+            <h2 id="activity-detail-title">{formatEventTypeLabel(selectedActivity.event_type)}</h2>
+            <p className="alert-drawer-description">
+              Ingestion-attributed laboratory activity record from workstation{' '}
+              <strong>{deviceMap[selectedActivity.device_id]?.pc_number ?? selectedActivity.device_id}</strong>.
+            </p>
+
+            <div className="alert-detail-grid">
+              <div>
+                <span>Event ID</span>
+                <b>{selectedActivity.event_id}</b>
+              </div>
+              <div>
+                <span>Workstation</span>
+                <b>
+                  {deviceMap[selectedActivity.device_id]?.pc_number ?? selectedActivity.device_id} (
+                  {selectedActivity.device_id})
+                </b>
+              </div>
+              <div>
+                <span>Laboratory</span>
+                <b>
+                  {selectedActivity.lab_id
+                    ? (labMap[selectedActivity.lab_id] ?? selectedActivity.lab_id)
+                    : 'All Labs'}
+                </b>
+              </div>
+              <div>
+                <span>Attribution Status</span>
+                <b>{selectedActivity.attribution_status}</b>
+              </div>
+              <div>
+                <span>Schedule</span>
+                <b>
+                  {selectedActivity.schedule_name ??
+                    (selectedActivity.schedule_id ? selectedActivity.schedule_id : 'Unscheduled')}
+                </b>
+              </div>
+              <div>
+                <span>Subject / Batch</span>
+                <b>
+                  {[selectedActivity.subject_name || selectedActivity.subject_ref, selectedActivity.batch_name || selectedActivity.batch_ref]
+                    .filter(Boolean)
+                    .join(' · ') || '—'}
+                </b>
+              </div>
+              <div>
+                <span>Windows User</span>
+                <b>
+                  {!canViewUsernames
+                    ? `Hidden for ${role}`
+                    : selectedActivity.subject_username ?? 'Not reported'}
+                </b>
+              </div>
+              <div>
+                <span>Occurred At</span>
+                <b>{formatDateTime(selectedActivity.occurred_at)}</b>
+              </div>
+              <div>
+                <span>Received At</span>
+                <b>{formatDateTime(selectedActivity.received_at)}</b>
+              </div>
+            </div>
+
+            <div className="alert-drawer-actions">
+              {selectedActivity.alert_id && canFetchAlerts && (
+                <Link
+                  to={buildActivityAlertLink(selectedActivity)}
+                  className="drawer-btn-ack"
+                  style={{
+                    textDecoration: 'none',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    padding: 10,
+                    borderRadius: 8,
+                    fontSize: 10,
+                    fontWeight: 800,
+                    textTransform: 'uppercase',
+                  }}
+                >
+                  Open Linked Alert <ExternalLink size={12} />
+                </Link>
+              )}
+              <button
+                type="button"
+                className="drawer-btn-close"
+                style={!selectedActivity.alert_id || !canFetchAlerts ? { gridColumn: '1 / -1' } : undefined}
+                onClick={() => setSelectedActivity(null)}
+              >
+                Close Details
+              </button>
+            </div>
+          </aside>
+        </div>
       )}
     </div>
   );

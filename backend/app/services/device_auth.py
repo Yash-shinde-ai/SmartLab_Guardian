@@ -10,7 +10,7 @@ import uuid
 from fastapi import Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
-from ..core.agent_auth import configured_tokens
+from ..core.agent_auth import MIN_TOKEN_LENGTH, configured_tokens, has_device_credential
 from ..core.database import commit_with_rollback, get_db
 from ..models.models import (
     AdminAccount,
@@ -104,16 +104,41 @@ def record_device_auth_audit(
         device_auth_logger.warning("Failed to queue device auth audit event: %s", exc.__class__.__name__)
 
 
+def assign_device_credential_hash(
+    device: Device,
+    token_hash: str,
+    now_utc: datetime | None = None,
+) -> datetime:
+    """Synchronize both legacy and current device credential columns onto a Device row."""
+    resolved_now = now_utc or datetime.now(timezone.utc)
+    device.device_token_hash = token_hash
+    device.device_token_created_at = resolved_now
+    device.credential_hash = token_hash
+    device.enrolled_at = device.enrolled_at or resolved_now
+    return resolved_now
+
+
+def clear_device_credential(device: Device) -> None:
+    """Clear both device credential hash columns atomically."""
+    device.device_token_hash = None
+    device.device_token_created_at = None
+    device.credential_hash = None
+
+
 def issue_token_for_device(device: Device) -> tuple[str, datetime]:
     """Mint and assign a fresh hashed device credential onto a Device row."""
     raw_token, token_hash = generate_device_token()
-    now_utc = datetime.now(timezone.utc)
-    device.device_token_hash = token_hash
-    device.device_token_created_at = now_utc
+    now_utc = assign_device_credential_hash(device, token_hash)
     return raw_token, now_utc
 
 
-def _update_enrollment_for_token(db: Session, device: Device, status: str) -> None:
+def update_enrollment_for_token(
+    db: Session,
+    device: Device,
+    status: str,
+    *,
+    consumed_at: datetime | None = None,
+) -> None:
     enrollment = db.get(WorkstationEnrollment, device.device_id)
     if enrollment is None:
         return
@@ -121,7 +146,11 @@ def _update_enrollment_for_token(db: Session, device: Device, status: str) -> No
     enrollment.enrollment_code_hash = None
     enrollment.expires_at = None
     if status == "ACTIVE":
-        enrollment.consumed_at = datetime.now(timezone.utc)
+        enrollment.consumed_at = consumed_at or datetime.now(timezone.utc)
+
+
+def _update_enrollment_for_token(db: Session, device: Device, status: str) -> None:
+    update_enrollment_for_token(db, device, status)
 
 
 def provision_device_token(
@@ -129,15 +158,15 @@ def provision_device_token(
     device: Device,
     admin_session: AdminSession,
 ) -> tuple[str, datetime]:
-    """Provision an initial token for an unclaimed device (device_token_hash must be NULL)."""
+    """Provision an initial token for an unclaimed device (no active credential hashes)."""
     validate_device_identity_allowed(device.device_id)
-    if device.device_token_hash is not None:
+    if has_device_credential(device):
         raise HTTPException(
             status_code=409,
             detail="Device already has an active token; use token rotation instead",
         )
     raw_token, created_at = issue_token_for_device(device)
-    _update_enrollment_for_token(db, device, "ACTIVE")
+    update_enrollment_for_token(db, device, "ACTIVE", consumed_at=created_at)
     token_hash = device.device_token_hash or ""
     record_device_auth_audit(
         db,
@@ -168,13 +197,13 @@ def rotate_device_token(
 ) -> tuple[str, datetime]:
     """Rotate an enrolled device's credential, immediately invalidating the previous token."""
     validate_device_identity_allowed(device.device_id)
-    if device.device_token_hash is None:
+    if not has_device_credential(device):
         raise HTTPException(
             status_code=409,
             detail="Device has no active token to rotate; provision a token first",
         )
     raw_token, created_at = issue_token_for_device(device)
-    _update_enrollment_for_token(db, device, "ACTIVE")
+    update_enrollment_for_token(db, device, "ACTIVE", consumed_at=created_at)
     token_hash = device.device_token_hash or ""
     record_device_auth_audit(
         db,
@@ -203,12 +232,11 @@ def revoke_device_token(
     device: Device,
     admin_session: AdminSession,
 ) -> bool:
-    """Revoke a device's credential using the existing schema (clears device_token_hash to NULL)."""
+    """Revoke a device's credential across both credential columns."""
     validate_device_identity_allowed(device.device_id)
-    was_enrolled = device.device_token_hash is not None
-    device.device_token_hash = None
-    device.device_token_created_at = None
-    _update_enrollment_for_token(db, device, "REVOKED")
+    was_enrolled = has_device_credential(device)
+    clear_device_credential(device)
+    update_enrollment_for_token(db, device, "REVOKED")
     record_device_auth_audit(
         db,
         admin_session.admin_id,
@@ -243,8 +271,12 @@ def _lookup_device_by_presented_token(presented_token: str, db: Session) -> Devi
     except HTTPException:
         configured = {}
     for candidate_id, expected_token in configured.items():
-        if expected_token and hmac.compare_digest(expected_token.encode("utf-8"), presented_token.encode("utf-8")):
-            return db.get(Device, candidate_id)
+        if len(expected_token) >= MIN_TOKEN_LENGTH and hmac.compare_digest(
+            expected_token.encode("utf-8"), presented_token.encode("utf-8")
+        ):
+            candidate = db.get(Device, candidate_id)
+            if candidate is not None and not has_device_credential(candidate):
+                return candidate
     return None
 
 

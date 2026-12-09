@@ -10,6 +10,10 @@ from __future__ import annotations
 import sys
 import tkinter as tk
 
+from . import ensure_tcl_tk_env
+
+ensure_tcl_tk_env()
+
 
 class ShutdownWarningDialog:
     def __init__(self, countdown_seconds: int = 30) -> None:

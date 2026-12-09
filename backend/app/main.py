@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .core.agent_auth import check_agent_token, configured_tokens, enforcement_enabled, hash_token, production as is_production
+from .core.agent_auth import check_agent_token, configured_tokens, enforcement_enabled, has_device_credential, hash_token, production as is_production
 from .core.config import ALLOWED_ORIGINS
 from .core.database import SessionLocal, commit_with_rollback, get_db as _core_get_db, require_current_schema
 from .core.freshness import FUTURE_CLOCK_SKEW_SECONDS, TELEMETRY_FRESH_SECONDS
@@ -262,17 +262,37 @@ async def register_device(
     uses_agent_token_flow = bool(
         x_smartlab_agent_token is not None
         or agent_tokens_map
-        or (device is not None and device.credential_hash)
+        or has_device_credential(device)
     )
     existing_lab = db.get(Lab, payload.lab_name) or db.query(Lab).filter_by(name=payload.lab_name).first()
     admin_session = None
     if uses_agent_token_flow and not x_enrollment_key and not x_device_token and not authorization:
         check_agent_token(payload.device_id, x_smartlab_agent_token, db)
-        if device is not None and device.credential_hash:
+        if has_device_credential(device):
             device.agent_version = payload.agent_version or device.agent_version
             device.last_seen_at = datetime.now(timezone.utc)
             commit_with_rollback(db)
             db.refresh(device)
+            intel = evaluate_device_intelligence(db, device)
+            await manager.broadcast({
+                "type": "device.online",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "device_id": device.device_id,
+                "lab_id": device.lab_id,
+                "data": {
+                    "device_id": device.device_id,
+                    "pc_number": device.pc_number,
+                    "device_name": device.device_name,
+                    "hostname": device.hostname,
+                    "details": device.details,
+                    "lab_name": device.lab_name,
+                    "lab_id": device.lab_id,
+                    "agent_version": device.agent_version,
+                    "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
+                    "state": intel.state,
+                    "intelligence": intel.as_dict(),
+                },
+            }, lab_id=device.lab_id)
             return {
                 "device_id": device.device_id,
                 "pc_number": device.pc_number,
@@ -300,7 +320,7 @@ async def register_device(
         )
 
     enrollment = db.get(WorkstationEnrollment, payload.device_id)
-    if enrollment is not None and device is not None and device.device_token_hash is None:
+    if enrollment is not None and device is not None and not has_device_credential(device):
         raise HTTPException(
             status_code=409,
             detail="Use the administrator-issued workstation enrollment code",
@@ -331,7 +351,7 @@ async def register_device(
         device.hostname = payload.device_name
     # Prevent an authenticated Agent from overwriting dashboard-managed workstation metadata.
 
-    if device.device_token_hash is None and not uses_agent_token_flow:
+    if not has_device_credential(device) and not uses_agent_token_flow:
         raw_device_token, _ = issue_token_for_device(device)
         token_issued = True
         if admin_session is not None:
@@ -373,6 +393,7 @@ async def register_device(
             "details": device.details,
             "lab_name": device.lab_name,
             "lab_id": device.lab_id,
+            "agent_version": device.agent_version,
             "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
             "state": intel.state,
             "intelligence": intel.as_dict(),
@@ -387,6 +408,7 @@ async def register_device(
         "details": device.details,
         "lab_name": device.lab_name,
         "lab_id": device.lab_id,
+        "agent_version": device.agent_version,
         "last_seen_at": device.last_seen_at,
         "device_token": raw_device_token,
         "token_issued": token_issued,
@@ -545,7 +567,8 @@ def end_device_session(
         raise HTTPException(status_code=404, detail="Device session not found")
     require_device_for_id(authenticated_device, session.device_id)
     session.ended_at = datetime.fromtimestamp(payload.ended_at, timezone.utc)
-    session.duration_seconds = max(0.0, (session.ended_at - session.started_at.replace(tzinfo=timezone.utc)).total_seconds())
+    started_utc = session.started_at.replace(tzinfo=timezone.utc) if session.started_at.tzinfo is None else session.started_at.astimezone(timezone.utc)
+    session.duration_seconds = max(0.0, (session.ended_at - started_utc).total_seconds())
     session.status = payload.status
     commit_with_rollback(db)
     return {"status": "updated"}
@@ -665,7 +688,17 @@ def evaluate_device_intelligence(db: Session, device: Device, telemetry=None, ac
     if activity is None:
         activity = select_latest_fresh_activity(db, device.device_id, now_utc) or get_latest_activity(db, device.device_id)
     application = db.query(ApplicationUsage).filter_by(device_id=device.device_id).order_by(ApplicationUsage.started_at.desc()).first()
-    override = db.query(WorkstationOverride).filter_by(device_id=device.device_id, status="ACTIVE").first()
+    override = (
+        db.query(WorkstationOverride)
+        .filter(
+            WorkstationOverride.device_id == device.device_id,
+            WorkstationOverride.status == "ACTIVE",
+            WorkstationOverride.started_at <= now_utc,
+            WorkstationOverride.expires_at > now_utc,
+        )
+        .order_by(WorkstationOverride.expires_at.desc())
+        .first()
+    )
     policy = select_active_monitoring_policy(db, device, now_utc)
     schedule = db.query(LabSchedule).filter_by(lab_id=device.lab_id, enabled=True).first() if device.lab_id else None
 
@@ -693,7 +726,7 @@ def list_devices(
             Device.device_id != "WEB_DASHBOARD",
             Device.decommissioned_at.is_(None),
         ).order_by(Device.pc_number).offset(offset).limit(limit).all()
-    elif session.role in {"LAB_ADMIN", "FACULTY"}:
+    elif session.role in {"LAB_ADMIN", "LAB_ASSISTANT", "SUBJECT_TEACHER", "FACULTY"}:
         lab_ids = select(AdminLabAssignment.lab_id).where(AdminLabAssignment.admin_id == session.admin_id, AdminLabAssignment.active.is_(True))
         devices = db.query(Device).filter(
             Device.device_id != "WEB_DASHBOARD",
@@ -757,6 +790,9 @@ def list_devices(
             "device_id": device.device_id,
             "pc_number": device.pc_number,
             "device_name": device.device_name,
+            "hostname": device.hostname,
+            "details": device.details,
+            "agent_version": device.agent_version,
             "lab_name": device.lab_name,
             "lab_id": device.lab_id,
             "last_seen_at": last_seen,

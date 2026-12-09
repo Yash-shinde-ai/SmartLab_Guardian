@@ -51,7 +51,9 @@ def _seed_development_fixture() -> None:
 
 def _login(username: str, password: str, device_id: str = "E2E-LOGIN") -> str:
     event_id = str(uuid.uuid4())
-    assert CLIENT.post("/api/v1/admin/access-attempt", json={"event_id": event_id, "device_id": device_id}).status_code == 200
+    token = E2E_DEVICE_TOKENS.get(device_id)
+    headers = {"X-Device-Token": token} if token else None
+    assert CLIENT.post("/api/v1/admin/access-attempt", json={"event_id": event_id, "device_id": device_id}, headers=headers).status_code == 200
     response = CLIENT.post("/api/v1/auth/admin/login", json={
         "event_id": event_id,
         "device_id": device_id,
@@ -156,7 +158,7 @@ def test_disabled_admin_cannot_login_or_use_existing_session():
     assert CLIENT.post("/api/v1/admin/access-attempt", json={
         "event_id": attempt_id,
         "device_id": "E2E-LOGIN",
-    }).status_code == 200
+    }, headers={"X-Device-Token": E2E_DEVICE_TOKENS["E2E-LOGIN"]}).status_code == 200
     assert CLIENT.post("/api/v1/auth/admin/login", json={
         "event_id": attempt_id,
         "device_id": "E2E-LOGIN",

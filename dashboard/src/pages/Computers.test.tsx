@@ -1,6 +1,9 @@
 import { fireEvent, render, screen, waitFor, act } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import Computers from './Computers';
 import type { WSEvent } from '../types/events';
+
+const renderComputers = () => render(<MemoryRouter><Computers /></MemoryRouter>);
 
 const {
     getDevices,
@@ -69,7 +72,7 @@ describe('Computers', () => {
                 idle_seconds: 0.4,
             },
         }]);
-        render(<Computers />);
+        renderComputers();
         await waitFor(() => expect(screen.getByText('PC-01')).toBeInTheDocument());
         expect(screen.getByText('22% (stale)')).toBeInTheDocument();
         expect(screen.getByText(/Idle: 0\.4 seconds/)).toBeInTheDocument();
@@ -78,7 +81,7 @@ describe('Computers', () => {
 
     it('shows an empty state when no devices are registered', async () => {
         getDevices.mockResolvedValue([]);
-        render(<Computers />);
+        renderComputers();
         await waitFor(() => expect(screen.getByText('No matching workstations')).toBeInTheDocument());
     });
 
@@ -115,7 +118,7 @@ describe('Computers', () => {
                 presence: 'UNKNOWN',
             },
         }]);
-        render(<Computers />);
+        renderComputers();
         await waitFor(() => expect(screen.getByText('PC-02')).toBeInTheDocument());
         // Stale CPU/RAM/Disk metrics must be explicitly distinguished
         expect(screen.getByText('40% (stale)')).toBeInTheDocument();
@@ -149,7 +152,7 @@ describe('Computers', () => {
             },
             activity: null,
         }]);
-        render(<Computers />);
+        renderComputers();
         await waitFor(() => expect(screen.getByText('PC-REC')).toBeInTheDocument());
         expect(screen.getByText('40% (stale)')).toBeInTheDocument();
 
@@ -208,7 +211,7 @@ describe('Computers', () => {
             enrollment_code: 'single-use-code-for-ui-test',
         });
 
-        render(<Computers />);
+        renderComputers();
         fireEvent.click(await screen.findByRole('button', { name: /Add Workstation/i }));
         fireEvent.change(await screen.findByLabelText(/Workstation ID/), { target: { value: 'PC-02' } });
         fireEvent.change(screen.getByLabelText('Workstation name'), { target: { value: 'Biology workstation' } });
@@ -233,7 +236,7 @@ describe('Computers', () => {
     it('hides enrollment controls from non-admin roles', async () => {
         localStorage.setItem('role', 'FACULTY');
         getDevices.mockResolvedValue([]);
-        render(<Computers />);
+        renderComputers();
         await waitFor(() => expect(screen.getByText('No matching workstations')).toBeInTheDocument());
         expect(screen.queryByRole('button', { name: /Add Workstation/i })).not.toBeInTheDocument();
         expect(getWorkstationEnrollments).not.toHaveBeenCalled();
@@ -254,7 +257,7 @@ describe('Computers', () => {
         }]);
         getWorkstationEnrollments.mockRejectedValue(new Error('HTTP Error 500'));
 
-        render(<Computers />);
+        renderComputers();
 
         expect(await screen.findByText('PC-01')).toBeInTheDocument();
         expect(await screen.findByText('Enrollment status unavailable')).toBeInTheDocument();
@@ -305,9 +308,109 @@ describe('Computers', () => {
             enrollment_code: 'replacement-code-for-ui-test',
         });
 
-        render(<Computers />);
+        renderComputers();
         fireEvent.click(await screen.findByRole('button', { name: /Retry connection/ }));
         expect(await screen.findByText('replacement-code-for-ui-test')).toBeInTheDocument();
         expect(retryWorkstationEnrollment).toHaveBeenCalledWith('PC-FAIL');
+    });
+
+    it('filters workstations by laboratory and honors ?lab= query parameter (consolidated from Lab View)', async () => {
+        getLabs.mockResolvedValue([
+            { lab_id: 'LAB-A', name: 'Lab A', description: 'First Lab', total_devices: 1, online_devices: 1 },
+            { lab_id: 'LAB-B', name: 'Lab B', description: 'Second Lab', total_devices: 1, online_devices: 1 },
+        ]);
+        getDevices.mockResolvedValue([
+            {
+                device_id: 'PC-A1',
+                pc_number: 'PC-A1',
+                device_name: 'Lab A Station 1',
+                lab_name: 'Lab A',
+                lab_id: 'LAB-A',
+                last_seen_at: '2026-10-30T14:58:41.598348+00:00',
+                state: 'ACTIVE',
+                telemetry: null,
+                activity: null,
+            },
+            {
+                device_id: 'PC-B1',
+                pc_number: 'PC-B1',
+                device_name: 'Lab B Station 1',
+                lab_name: 'Lab B',
+                lab_id: 'LAB-B',
+                last_seen_at: '2026-10-30T14:58:41.598348+00:00',
+                state: 'ACTIVE',
+                telemetry: null,
+                activity: null,
+            },
+        ]);
+
+        window.history.pushState({}, '', '/computers?lab=LAB-B');
+        renderComputers();
+
+        await waitFor(() => expect(screen.getByText('PC-B1')).toBeInTheDocument());
+        expect(screen.queryByText('PC-A1')).not.toBeInTheDocument();
+
+        const labSelect = screen.getByLabelText('Filter by laboratory');
+        fireEvent.change(labSelect, { target: { value: 'LAB-A' } });
+        await waitFor(() => expect(screen.getByText('PC-A1')).toBeInTheDocument());
+        expect(screen.queryByText('PC-B1')).not.toBeInTheDocument();
+
+        fireEvent.change(labSelect, { target: { value: '' } });
+        await waitFor(() => {
+            expect(screen.getByText('PC-A1')).toBeInTheDocument();
+            expect(screen.getByText('PC-B1')).toBeInTheDocument();
+        });
+        window.history.pushState({}, '', '/');
+    });
+
+    it('validates required Add Workstation fields, preserves values on Back, supports Cancel, and toggles list view', async () => {
+        localStorage.setItem('role', 'SUPER_ADMIN');
+        getDevices.mockResolvedValue([
+            {
+                device_id: 'PC-10',
+                pc_number: 'PC-10',
+                device_name: 'Lab PC 10',
+                lab_name: 'Lab A',
+                lab_id: 'LAB-A',
+                last_seen_at: new Date().toISOString(),
+                state: 'ACTIVE',
+                telemetry: null,
+                activity: null,
+            },
+        ]);
+        getLabs.mockResolvedValue([{ lab_id: 'LAB-A', name: 'Lab A', description: null, total_devices: 1, online_devices: 1 }]);
+        getWorkstationEnrollments.mockResolvedValue([]);
+
+        renderComputers();
+        expect(await screen.findByText('1 machines')).toBeInTheDocument();
+
+        // Switch from Grid to List view
+        const listBtn = screen.getByRole('button', { name: 'List view' });
+        fireEvent.click(listBtn);
+        expect(listBtn.className).toContain('active');
+        expect(document.querySelector('.sg-ws-list')).not.toBeNull();
+
+        // Open Add Workstation form and test required field validation
+        fireEvent.click(screen.getByRole('button', { name: /Add Workstation/i }));
+        fireEvent.click(screen.getByRole('button', { name: /Review workstation/i }));
+        expect(await screen.findByText('Workstation ID is required.')).toBeInTheDocument();
+
+        fireEvent.change(screen.getByLabelText(/Workstation ID/), { target: { value: 'PC-11' } });
+        fireEvent.click(screen.getByRole('button', { name: /Review workstation/i }));
+        expect(await screen.findByText('Workstation name is required.')).toBeInTheDocument();
+
+        fireEvent.change(screen.getByLabelText(/Workstation name/), { target: { value: 'Chemistry Station 11' } });
+        fireEvent.change(screen.getByLabelText('Hostname'), { target: { value: 'CHEM-PC-11' } });
+        fireEvent.change(screen.getByLabelText('Details'), { target: { value: 'Row 2 seat 4' } });
+        fireEvent.click(screen.getByRole('button', { name: /Review workstation/i }));
+
+        expect(await screen.findByText('Registration review')).toBeInTheDocument();
+        expect(screen.getByText('CHEM-PC-11')).toBeInTheDocument();
+        expect(screen.getByText('Row 2 seat 4')).toBeInTheDocument();
+
+        // Cancel from Review closes without calling createWorkstation
+        fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        expect(createWorkstation).not.toHaveBeenCalled();
     });
 });

@@ -77,6 +77,14 @@ class ScheduleResponse(ScheduleCreate):
     model_config = ConfigDict(from_attributes=True)
     schedule_id: str
     created_by: str | None = None
+    teacher_name: str | None = None
+
+
+class ScheduleTeacherResponse(BaseModel):
+    admin_id: str
+    username: str
+    role: str
+    lab_ids: list[str] = Field(default_factory=list)
 
 
 class PolicyCreate(BaseModel):
@@ -93,6 +101,10 @@ class PolicyCreate(BaseModel):
     restricted_applications: list[str] = Field(default_factory=list, max_length=100)
     restricted_domains: list[str] = Field(default_factory=list, max_length=200)
     enforce_restrictions: bool = False
+    capture_full_url: bool = True
+    privacy_excluded_domains: list[str] = Field(default_factory=list, max_length=200)
+    web_retention_days: int = Field(default=30, ge=1, le=3650)
+    file_retention_days: int = Field(default=30, ge=1, le=3650)
     presence_required: bool = True
     enabled: bool = True
 
@@ -129,7 +141,7 @@ class PolicyCreate(BaseModel):
                 raise ValueError("Restricted applications must be process names such as game.exe")
         return sorted(names)
 
-    @field_validator("restricted_domains", mode="after")
+    @field_validator("restricted_domains", "privacy_excluded_domains", mode="after")
     @classmethod
     def normalize_domains(cls, value: list[str]) -> list[str]:
         domains = set()
@@ -184,6 +196,10 @@ class PolicyResponse(BaseModel):
     restricted_applications: str = ""
     restricted_domains: str = ""
     enforce_restrictions: bool = False
+    capture_full_url: bool = True
+    privacy_excluded_domains: str = ""
+    web_retention_days: int = 30
+    file_retention_days: int = 30
     presence_required: bool
     enabled: bool
     created_by: str

@@ -124,12 +124,12 @@ describe('SmartLab Guardian dashboard', () => {
         expect(screen.getAllByText('Admin admin-1')).toHaveLength(2);
         expect(screen.getAllByText('Super Admin')).toHaveLength(2);
         expect(screen.getByRole('navigation', { name: 'Sidebar navigation' })).toContainElement(
-            screen.getByRole('link', { name: 'Labs' }),
+            screen.getByRole('link', { name: 'Labs & Command Center' }),
         );
-        expect(screen.getByRole('link', { name: 'Activity' })).toHaveAttribute('href', '/activity');
-        expect(screen.getByRole('link', { name: 'Intelligence' })).toHaveAttribute('href', '/intelligence');
+        expect(screen.getByRole('link', { name: 'Monitoring & Activity' })).toHaveAttribute('href', '/activity');
+        expect(screen.getByRole('link', { name: 'Policies & App Control' })).toHaveAttribute('href', '/policies');
         expect(screen.getByRole('link', { name: 'Audit Logs' })).toHaveAttribute('href', '/audit-logs');
-        expect(screen.queryByRole('link', { name: 'Users' })).not.toBeInTheDocument();
+        expect(screen.getByRole('link', { name: 'Users' })).toHaveAttribute('href', '/users');
         expect(document.querySelector('.sidebar-admin-block')?.textContent).not.toContain('Online');
     });
 
@@ -481,22 +481,25 @@ describe('SmartLab Guardian dashboard', () => {
         }
     });
 
-    it('gates Restricted Applications sidebar link to SUPER_ADMIN/LAB_ADMIN while keeping Security & Activity visible to FACULTY', async () => {
+    it('gates Restricted Applications tab to SUPER_ADMIN/LAB_ADMIN while keeping Security & Alerts unified for FACULTY', async () => {
         window.localStorage.setItem('access_token', 'session-token');
         window.localStorage.setItem('role', 'FACULTY');
 
         const { unmount } = render(<AppRouter />);
         await screen.findByRole('button', { name: 'Sign out' });
-        expect(screen.getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
+        expect(screen.getByRole('link', { name: 'Security & Alerts' })).toHaveAttribute('href', '/alerts');
         expect(screen.queryByRole('link', { name: 'Restricted Applications' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: 'Security & Activity' })).not.toBeInTheDocument();
         unmount();
 
         window.localStorage.setItem('role', 'SUPER_ADMIN');
+        window.history.pushState({}, '', '/policies');
         render(<AppRouter />);
         await screen.findByRole('button', { name: 'Sign out' });
-        expect(screen.getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
-        expect(screen.getByRole('link', { name: 'Lab Assistant' })).toHaveAttribute('href', '/lab-assistant');
-        expect(screen.getByRole('link', { name: 'Restricted Applications' })).toHaveAttribute('href', '/restricted-applications');
+        expect(screen.getByRole('link', { name: 'Security & Alerts' })).toHaveAttribute('href', '/alerts');
+        expect(screen.getByRole('link', { name: 'Help Queue' })).toHaveAttribute('href', '/help-queue');
+        expect(screen.getByRole('link', { name: 'Policies & App Control' })).toHaveAttribute('href', '/policies');
+        expect(screen.getByRole('tab', { name: 'Restricted Applications' })).toBeInTheDocument();
     });
 
     it('hides all monitoring and admin navigation links and blocks dashboard outlet for STUDENT role', async () => {
@@ -528,11 +531,12 @@ describe('SmartLab Guardian dashboard', () => {
         unmount();
 
         window.localStorage.setItem('role', 'LAB_ADMIN');
-        window.history.pushState({}, '', '/dashboard');
+        window.history.pushState({}, '', '/policies?tab=restricted-apps');
         render(<AppRouter />);
         await screen.findByRole('button', { name: 'Sign out' });
-        expect(screen.getByRole('link', { name: 'Restricted Applications' })).toHaveAttribute('href', '/restricted-applications');
-        expect(screen.getByRole('link', { name: 'Subjects & Batches' })).toHaveAttribute('href', '/subjects-batches');
+        expect(screen.getByRole('link', { name: 'Policies & App Control' })).toHaveAttribute('href', '/policies');
+        expect(screen.getByRole('link', { name: 'Schedules & Subjects' })).toHaveAttribute('href', '/schedules');
+        expect(await screen.findByRole('tab', { name: 'Restricted Applications' })).toHaveAttribute('aria-selected', 'true');
     });
 
     it('restricts LAB_ASSISTANT and SUBJECT_TEACHER navigation and avoids alert polling 403s', async () => {
@@ -542,12 +546,14 @@ describe('SmartLab Guardian dashboard', () => {
 
         const { unmount } = render(<AppRouter />);
         await screen.findByRole('button', { name: 'Sign out' });
+        expect(window.location.pathname).toBe('/help-queue');
+        expect(window.location.search).toContain('tab=classroom');
         const labAssistantNav = screen.getByRole('navigation', { name: 'Sidebar navigation' });
-        expect(within(labAssistantNav).getByRole('link', { name: 'Lab Assistant' })).toHaveAttribute('href', '/lab-assistant');
         expect(within(labAssistantNav).getByRole('link', { name: 'Help Queue' })).toHaveAttribute('href', '/help-queue');
         expect(within(labAssistantNav).getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
-        expect(within(labAssistantNav).queryByRole('link', { name: 'Schedules' })).not.toBeInTheDocument();
-        expect(within(labAssistantNav).queryByRole('link', { name: 'Restricted Applications' })).not.toBeInTheDocument();
+        expect(within(labAssistantNav).queryByRole('link', { name: 'Schedules & Subjects' })).not.toBeInTheDocument();
+        expect(within(labAssistantNav).queryByRole('link', { name: 'Policies & App Control' })).not.toBeInTheDocument();
+        expect(within(labAssistantNav).queryByRole('link', { name: 'Copilot' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Open AI Lab Copilot' })).not.toBeInTheDocument();
         expect(document.querySelector('.notification-button')).not.toBeInTheDocument();
         expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/alerts'), expect.anything());
@@ -560,12 +566,14 @@ describe('SmartLab Guardian dashboard', () => {
 
         render(<AppRouter />);
         await screen.findByRole('button', { name: 'Sign out' });
+        expect(window.location.pathname).toBe('/schedules');
+        expect(window.location.search).toContain('tab=subjects-batches');
         const teacherNav = screen.getByRole('navigation', { name: 'Sidebar navigation' });
         expect(within(teacherNav).getByRole('link', { name: 'Security & Activity' })).toHaveAttribute('href', '/security-activity');
-        expect(within(teacherNav).getByRole('link', { name: 'Schedules' })).toHaveAttribute('href', '/schedules');
-        expect(within(teacherNav).getByRole('link', { name: 'Subjects & Batches' })).toHaveAttribute('href', '/subjects-batches');
+        expect(within(teacherNav).getByRole('link', { name: 'Schedules & Subjects' })).toHaveAttribute('href', '/schedules');
         expect(within(teacherNav).getByRole('link', { name: 'Attendance' })).toHaveAttribute('href', '/attendance');
-        expect(within(teacherNav).queryByRole('link', { name: 'Lab Assistant' })).not.toBeInTheDocument();
+        expect(within(teacherNav).queryByRole('link', { name: 'Help Queue' })).not.toBeInTheDocument();
+        expect(within(teacherNav).queryByRole('link', { name: 'Copilot' })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Open AI Lab Copilot' })).not.toBeInTheDocument();
         expect(document.querySelector('.notification-button')).not.toBeInTheDocument();
         expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining('/api/v1/alerts'), expect.anything());
@@ -620,28 +628,27 @@ describe('SmartLab Guardian classroom deployment', () => {
         expect(within(navigation).queryByText('Users')).toBeNull();
     });
 
-    it('opens Intelligence and renders the backend summary', async () => {
+    it('opens Monitoring & Activity on real workstation activity without AI summary panels', async () => {
         window.localStorage.setItem('access_token', 'token');
         const fetchMock = mockServer({
-            '/api/v1/intelligence/scheduled-activity': {
-                sessions: [{ schedule_id: 's-1', lab: 'Lab 1', batch: 'Batch A' }],
-                pages: [{ schedule_id: 's-1', lab: 'Lab 1', batch: 'Batch A', url: 'https://example.org/lesson', workstations: 1 }],
-            },
-            '/api/v1/intelligence/summary': {
-                summary: 'Check disk usage.', model: 'test-model', sampled_workstations: 2,
-                applications: [{ name: 'notepad.exe', workstations: 1 }], browsers: [{ name: 'Edge', workstations: 2 }],
-            },
+            '/api/v1/devices': [{
+                device_id: 'PC-01', pc_number: 'PC-01', device_name: 'PC-01',
+                lab_id: 'LAB-1', lab_name: 'Lab 1', last_seen_at: now(),
+                state: 'ACTIVE', telemetry: null, activity: null,
+            }],
+            '/api/v1/devices/PC-01/applications': [{
+                event_id: 'app-1', device_id: 'PC-01', device_session_id: 'session-1',
+                process_name: 'notepad.exe', started_at: now(), ended_at: null, duration_seconds: 120,
+            }],
         });
         render(<AppRouter />);
         await screen.findByText('Workstation Stats');
         const navigation = screen.getByRole('navigation', { name: 'Sidebar navigation' });
-        const intelligence = within(navigation).getByRole('link', { name: 'Intelligence' });
-        await userEvent.click(intelligence);
-        expect(await screen.findByText('https://example.org/lesson')).toBeInTheDocument();
-        await userEvent.click(screen.getByRole('button', { name: 'Generate summary' }));
-        expect(await screen.findByText('Check disk usage.')).toBeInTheDocument();
-        expect(screen.getByText('notepad.exe · 1 workstation')).toBeInTheDocument();
-        expect(fetchMock).toHaveBeenCalledWith('/api/v1/intelligence/summary', expect.objectContaining({ method: 'POST' }));
+        const monitoring = within(navigation).getByRole('link', { name: 'Monitoring & Activity' });
+        await userEvent.click(monitoring);
+        expect(await screen.findByText('notepad.exe')).toBeInTheDocument();
+        expect(screen.queryByText(/AI Decision|AI Summary|Generate summary/i)).not.toBeInTheDocument();
+        expect(fetchMock).toHaveBeenCalledWith('/api/v1/devices/PC-01/applications', expect.anything());
     });
 
     it('lists security events from the backend', async () => {
@@ -670,16 +677,28 @@ describe('SmartLab Guardian classroom deployment', () => {
         expect(await screen.findByRole('heading', { level: 1, name: 'Monitoring & Power Policies' })).toBeInTheDocument();
     });
 
-    it('asks Lab Copilot and runs a confirmed navigation action', async () => {
+    it('asks SmartLab Copilot on /copilot and runs a confirmed navigation action', async () => {
         window.localStorage.setItem('access_token', 'token');
         const fetchMock = mockServer({
             '/api/v1/admin/notifications': [],
-            '/api/v1/assistant/chat': { reply: '1 of 1 workstations are online.', source: 'built-in', actions: [{ type: 'navigate', label: 'Open Security Events', path: '/security-events' }] },
+            '/api/v1/assistant/status': { enabled: true, ready: true, documents_indexed: 5, chunks_indexed: 20, embedding_provider_configured: false, llm_provider_configured: false, provider_status: 'available', vector_store: 'SimpleVectorStore' },
+            '/api/v1/assistant/conversations': [],
+            '/api/v1/assistant/chat': {
+                conversation_id: 'conv-1',
+                conversation_title: 'any alerts?',
+                reply: '1 of 1 workstations are online.',
+                answer: '1 of 1 workstations are online.',
+                source: 'built-in',
+                actions: [{ type: 'navigate', label: 'Open Security Events', path: '/security-events' }],
+                sources: [],
+            },
             '/api/v1/admin/security-events': { items: [], total: 0, offset: 0, limit: 20 },
         });
         render(<AppRouter />);
-        await userEvent.click(await screen.findByRole('button', { name: 'Open AI Lab Copilot' }));
-        await userEvent.type(screen.getByRole('textbox', { name: 'Message Lab Copilot' }), 'any alerts?{Enter}');
+        const nav = await screen.findByRole('navigation', { name: 'Sidebar navigation' });
+        await userEvent.click(within(nav).getByRole('link', { name: 'Copilot' }));
+        expect(window.location.pathname).toBe('/copilot');
+        await userEvent.type(await screen.findByRole('textbox', { name: 'Message Lab Copilot' }), 'any alerts?{Enter}');
         expect(await screen.findByText('1 of 1 workstations are online.')).toBeInTheDocument();
         expect(fetchMock).toHaveBeenCalledWith('/api/v1/assistant/chat', expect.objectContaining({ method: 'POST' }));
         await userEvent.click(screen.getByRole('button', { name: /Open Security Events/ }));
@@ -806,5 +825,55 @@ describe('SmartLab Guardian classroom deployment', () => {
         expect(screen.getByRole('group', { name: 'Laboratory access' })).toBeInTheDocument();
         expect(screen.getAllByRole('option', { name: 'Lab Assistant' })).toHaveLength(2);
         expect(screen.getAllByRole('option', { name: 'Subject Teacher' })).toHaveLength(2);
+    });
+
+    it('redirects obsolete /lab-view, /notifications, and retired workspace routes without duplicate sidebar links', async () => {
+        window.localStorage.setItem('access_token', 'token');
+        window.history.pushState({}, '', '/lab-view');
+        mockServer({}, 'LAB_ADMIN');
+
+        const { unmount } = render(<AppRouter />);
+        expect(await screen.findByRole('heading', { level: 1, name: 'Workstations' })).toBeInTheDocument();
+        expect(window.location.pathname).toBe('/computers');
+        const navigation = screen.getByRole('navigation', { name: 'Sidebar navigation' });
+        expect(within(navigation).queryByRole('link', { name: 'Lab View' })).not.toBeInTheDocument();
+        expect(within(navigation).getByRole('link', { name: 'Workstations' })).toHaveAttribute('href', '/computers');
+        expect(within(navigation).getByRole('link', { name: 'Labs & Command Center' })).toHaveAttribute('href', '/labs');
+        unmount();
+
+        window.history.pushState({}, '', '/notifications');
+        mockServer({
+            '/api/v1/alerts': {
+                alerts: [],
+                summary: { critical_count: 0, warning_count: 0, info_count: 0, unresolved_count: 0, total_count: 0 },
+                filtered_count: 0,
+                limit: 15,
+                offset: 0,
+            },
+        }, 'LAB_ADMIN');
+        const { unmount: unmountAlerts } = render(<AppRouter />);
+        expect(await screen.findByRole('heading', { level: 1, name: /Alerts/i })).toBeInTheDocument();
+        expect(window.location.pathname).toBe('/alerts');
+        unmountAlerts();
+
+        window.history.pushState({}, '', '/shutdown');
+        mockServer({ '/api/v1/admin/shutdown-events': [] }, 'LAB_ADMIN');
+        render(<AppRouter />);
+        expect(await screen.findByRole('heading', { level: 1, name: 'Shutdown' })).toBeInTheDocument();
+        expect(window.location.pathname).toBe('/overrides');
+        expect(window.location.search).toContain('tab=shutdown');
+    });
+
+    it('redirects obsolete /enrollment route to /computers without duplicate sidebar link', async () => {
+        window.localStorage.setItem('access_token', 'token');
+        window.localStorage.setItem('role', 'LAB_ADMIN');
+        window.history.pushState({}, '', '/enrollment');
+        mockServer({}, 'LAB_ADMIN');
+
+        render(<AppRouter />);
+        expect(await screen.findByRole('heading', { level: 1, name: 'Workstations' })).toBeInTheDocument();
+        expect(window.location.pathname).toBe('/computers');
+        const navigation = screen.getByRole('navigation', { name: 'Sidebar navigation' });
+        expect(within(navigation).queryByRole('link', { name: 'Enroll Workstations' })).not.toBeInTheDocument();
     });
 });

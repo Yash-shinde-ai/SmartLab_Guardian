@@ -116,7 +116,7 @@ export default function EnergyAnalytics() {
     const requestId = ++analyticsRequestId.current;
     setLoading(true);
     setError(null);
-    setData(null);
+    let customEndIso: string | undefined;
     if (selectedRange === 'custom') {
       if (!customStartDate || !customEndDate) {
         setData(null);
@@ -125,13 +125,20 @@ export default function EnergyAnalytics() {
         return;
       }
       const start = new Date(`${customStartDate}T00:00:00`);
-      const end = new Date(`${customEndDate}T23:59:59.999`);
-      if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || start > end) {
+      const rawEnd = new Date(`${customEndDate}T23:59:59.999`);
+      if (!Number.isFinite(start.getTime()) || !Number.isFinite(rawEnd.getTime()) || start > rawEnd) {
         setData(null);
         setError('The custom reporting period is invalid. The end date must not precede the start date.');
         setLoading(false);
         return;
       }
+      if (start.getTime() > Date.now()) {
+        setData(null);
+        setError('The custom reporting start date cannot be in the future.');
+        setLoading(false);
+        return;
+      }
+      customEndIso = new Date(Math.min(Date.now(), rawEnd.getTime())).toISOString();
     }
     try {
       const response = await ApiClient.getEnergyAnalytics({
@@ -139,9 +146,7 @@ export default function EnergyAnalytics() {
         start_time: selectedRange === 'custom'
           ? new Date(`${customStartDate}T00:00:00`).toISOString()
           : undefined,
-        end_time: selectedRange === 'custom'
-          ? new Date(`${customEndDate}T23:59:59.999`).toISOString()
-          : undefined,
+        end_time: customEndIso,
         lab_id: selectedLabId === 'ALL' ? undefined : selectedLabId,
         device_id: selectedAnalyticsDeviceId === 'ALL' ? undefined : selectedAnalyticsDeviceId,
         granularity: selectedGranularity,
@@ -151,6 +156,7 @@ export default function EnergyAnalytics() {
       setLastUpdated(new Date());
     } catch (err) {
       if (requestId === analyticsRequestId.current) {
+        setData(null);
         setError(err instanceof Error ? err.message : 'Failed to retrieve energy analytics.');
       }
     } finally {
@@ -377,77 +383,77 @@ export default function EnergyAnalytics() {
           <label className="energy-dashboard__filter-field">
             <span>Laboratory</span>
             <div className="energy-dashboard__select-wrap">
-            <select
-              value={selectedLabId}
-              onChange={(e) => {
-                const nextLabId = e.target.value;
-                setSelectedLabId(nextLabId);
-                setSelectedAnalyticsDeviceId('ALL');
-                const labDevices = devices.filter(
-                  (device) => nextLabId === 'ALL' || device.lab_id === nextLabId,
-                );
-                const nextSelectedDeviceId = (
-                  labDevices.some((device) => device.device_id === selectedDeviceId)
-                    ? selectedDeviceId
-                    : labDevices[0]?.device_id ?? ''
-                );
-                setSelectedDeviceId(nextSelectedDeviceId);
-                if (nextSelectedDeviceId !== selectedDeviceId) {
-                  setEstimationResult(null);
-                  setEstimationError(null);
-                  setIsDemoCalculation(false);
-                }
-              }}
-              className="energy-dashboard__select"
-              aria-label="Filter by Laboratory"
-            >
-              <option value="ALL">All Authorized Labs</option>
-              {labs.map((l) => (
-                <option key={l.lab_id} value={l.lab_id}>
-                  {l.name}
-                </option>
-              ))}
-            </select>
-            <ChevronDown size={15} aria-hidden="true" />
+              <select
+                value={selectedLabId}
+                onChange={(e) => {
+                  const nextLabId = e.target.value;
+                  setSelectedLabId(nextLabId);
+                  setSelectedAnalyticsDeviceId('ALL');
+                  const labDevices = devices.filter(
+                    (device) => nextLabId === 'ALL' || device.lab_id === nextLabId,
+                  );
+                  const nextSelectedDeviceId = (
+                    labDevices.some((device) => device.device_id === selectedDeviceId)
+                      ? selectedDeviceId
+                      : labDevices[0]?.device_id ?? ''
+                  );
+                  setSelectedDeviceId(nextSelectedDeviceId);
+                  if (nextSelectedDeviceId !== selectedDeviceId) {
+                    setEstimationResult(null);
+                    setEstimationError(null);
+                    setIsDemoCalculation(false);
+                  }
+                }}
+                className="energy-dashboard__select"
+                aria-label="Filter by Laboratory"
+              >
+                <option value="ALL">All Authorized Labs</option>
+                {labs.map((l) => (
+                  <option key={l.lab_id} value={l.lab_id}>
+                    {l.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown size={15} aria-hidden="true" />
             </div>
           </label>
 
           <label className="energy-dashboard__filter-field">
             <span>Workstation</span>
             <div className="energy-dashboard__select-wrap">
-            <select
-              value={selectedAnalyticsDeviceId}
-              onChange={(e) => setSelectedAnalyticsDeviceId(e.target.value)}
-              className="energy-dashboard__select"
-              aria-label="Filter by Workstation"
-            >
-              <option value="ALL">All Workstations</option>
-              {devices
-                .filter((device) => selectedLabId === 'ALL' || device.lab_id === selectedLabId)
-                .map((device) => (
-                  <option key={device.device_id} value={device.device_id}>
-                    {device.device_id}
-                  </option>
-                ))}
-            </select>
-            <ChevronDown size={15} aria-hidden="true" />
+              <select
+                value={selectedAnalyticsDeviceId}
+                onChange={(e) => setSelectedAnalyticsDeviceId(e.target.value)}
+                className="energy-dashboard__select"
+                aria-label="Filter by Workstation"
+              >
+                <option value="ALL">All Workstations</option>
+                {devices
+                  .filter((device) => selectedLabId === 'ALL' || device.lab_id === selectedLabId)
+                  .map((device) => (
+                    <option key={device.device_id} value={device.device_id}>
+                      {device.device_id}
+                    </option>
+                  ))}
+              </select>
+              <ChevronDown size={15} aria-hidden="true" />
             </div>
           </label>
 
           <label className="energy-dashboard__filter-field">
             <span>Granularity</span>
             <div className="energy-dashboard__select-wrap">
-            <select
-              value={selectedGranularity}
-              onChange={(e) => setSelectedGranularity(e.target.value)}
-              className="energy-dashboard__select"
-              aria-label="Consumption granularity"
-            >
-              <option value="daily">Daily</option>
-              <option value="weekly">Weekly</option>
-              <option value="monthly">Monthly</option>
-            </select>
-            <ChevronDown size={15} aria-hidden="true" />
+              <select
+                value={selectedGranularity}
+                onChange={(e) => setSelectedGranularity(e.target.value)}
+                className="energy-dashboard__select"
+                aria-label="Consumption granularity"
+              >
+                <option value="daily">Daily</option>
+                <option value="weekly">Weekly</option>
+                <option value="monthly">Monthly</option>
+              </select>
+              <ChevronDown size={15} aria-hidden="true" />
             </div>
           </label>
 
@@ -455,17 +461,17 @@ export default function EnergyAnalytics() {
           <div className="energy-dashboard__period-field">
             <span>Period</span>
             <div className="energy-dashboard__period-options">
-            {rangeOptions.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setSelectedRange(opt.value)}
-                className={`energy-dashboard__period-option ${selectedRange === opt.value ? 'is-selected' : ''}`}
-                aria-pressed={selectedRange === opt.value}
-              >
-                {opt.label}
-              </button>
-            ))}
+              {rangeOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setSelectedRange(opt.value)}
+                  className={`energy-dashboard__period-option ${selectedRange === opt.value ? 'is-selected' : ''}`}
+                  aria-pressed={selectedRange === opt.value}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
           </div>
         </div>
@@ -531,7 +537,7 @@ export default function EnergyAnalytics() {
       {/* 4. Error State */}
       {!loading && error && (
         <div className="energy-dashboard__state-card energy-dashboard__state-card--error" data-testid="energy-error">
-          <AlertTriangle className="text-rose-400 mb-2.5" size={32} />
+          <AlertTriangle className="text-[#DC2626] mb-2.5" size={32} />
           <h3>Unable to load energy analytics</h3>
           <p>{error}</p>
           <button
@@ -568,8 +574,8 @@ export default function EnergyAnalytics() {
             />
             <KPICard
               title="Potential Estimated Energy Avoided"
-              value={`${data.total_energy_saved_kwh.toFixed(2)} kWh`}
-              subtitle={data.total_energy_saved_kwh > 0 ? 'Model estimate from OS-accepted shutdown commands; power-off is unverified' : '0.00 kWh (No eligible shutdown intervals)'}
+              value={`${(data.total_energy_saved_kwh ?? 0).toFixed(2)} kWh`}
+              subtitle={(data.total_energy_saved_kwh ?? 0) > 0 ? 'Model estimate from OS-accepted shutdown commands; power-off is unverified' : '0.00 kWh (No eligible shutdown intervals)'}
               icon={<Zap size={20} />}
               badge="Estimated"
               tone="green"
@@ -629,14 +635,14 @@ export default function EnergyAnalytics() {
                 {data.series?.length ? (
                   <ResponsiveContainer width="100%" height="100%">
                     <LineChart data={data.series}>
-                      <CartesianGrid stroke="#1e293b" strokeDasharray="4 4" />
-                      <XAxis dataKey="label" stroke="#64748b" tick={{ fontSize: 11 }} />
-                      <YAxis stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <CartesianGrid stroke="#E2E8F0" strokeDasharray="4 4" />
+                      <XAxis dataKey="label" stroke="#64748B" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="#64748B" tick={{ fontSize: 11 }} />
                       <Tooltip
-                        contentStyle={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 12 }}
+                        contentStyle={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 12, color: '#172033' }}
                         formatter={(value) => [`${Number(value).toFixed(3)} kWh`, consumptionProvenanceLabel]}
                       />
-                      <Line type="monotone" dataKey="energy_consumed_kwh" stroke="#22d3ee" strokeWidth={2} dot={false} />
+                      <Line type="monotone" dataKey="energy_consumed_kwh" stroke="#0D9488" strokeWidth={2} dot={false} />
                     </LineChart>
                   </ResponsiveContainer>
                 ) : (
@@ -651,14 +657,14 @@ export default function EnergyAnalytics() {
                 {data.labs.length ? (
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={data.labs}>
-                      <CartesianGrid stroke="#243449" strokeDasharray="4 4" />
-                      <XAxis dataKey="lab_name" stroke="#8292a8" tick={{ fontSize: 11 }} />
-                      <YAxis stroke="#8292a8" tick={{ fontSize: 11 }} />
+                      <CartesianGrid stroke="#E2E8F0" strokeDasharray="4 4" />
+                      <XAxis dataKey="lab_name" stroke="#64748B" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="#64748B" tick={{ fontSize: 11 }} />
                       <Tooltip
-                        contentStyle={{ background: '#0b1524', border: '1px solid #2a3c53', borderRadius: 12 }}
+                        contentStyle={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 12, color: '#172033' }}
                         formatter={(value) => [`${Number(value).toFixed(3)} kWh`, 'Estimated energy avoided']}
                       />
-                      <Bar dataKey="energy_saved_kwh" fill="#34d399" radius={[6, 6, 0, 0]} />
+                      <Bar dataKey="energy_saved_kwh" fill="#16A34A" radius={[6, 6, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 ) : (
@@ -675,14 +681,14 @@ export default function EnergyAnalytics() {
                 {data.devices?.length ? (
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={data.devices}>
-                      <CartesianGrid stroke="#1e293b" strokeDasharray="4 4" />
-                      <XAxis dataKey="device_id" stroke="#64748b" tick={{ fontSize: 11 }} />
-                      <YAxis stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <CartesianGrid stroke="#E2E8F0" strokeDasharray="4 4" />
+                      <XAxis dataKey="device_id" stroke="#64748B" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="#64748B" tick={{ fontSize: 11 }} />
                       <Tooltip
-                        contentStyle={{ background: '#0b1524', border: '1px solid #2a3c53', borderRadius: 12 }}
+                        contentStyle={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 12, color: '#172033' }}
                         formatter={(value) => [`${Number(value).toFixed(3)} kWh`, consumptionProvenanceLabel]}
                       />
-                      <Bar dataKey="energy_consumed_kwh" fill="#38bdf8" radius={[5, 5, 0, 0]} />
+                      <Bar dataKey="energy_consumed_kwh" fill="#4338E8" radius={[5, 5, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 ) : (
@@ -697,14 +703,14 @@ export default function EnergyAnalytics() {
                 {data.labs.length ? (
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={data.labs}>
-                      <CartesianGrid stroke="#1e293b" strokeDasharray="4 4" />
-                      <XAxis dataKey="lab_name" stroke="#64748b" tick={{ fontSize: 11 }} />
-                      <YAxis stroke="#64748b" tick={{ fontSize: 11 }} />
+                      <CartesianGrid stroke="#E2E8F0" strokeDasharray="4 4" />
+                      <XAxis dataKey="lab_name" stroke="#64748B" tick={{ fontSize: 11 }} />
+                      <YAxis stroke="#64748B" tick={{ fontSize: 11 }} />
                       <Tooltip
-                        contentStyle={{ background: '#0b1524', border: '1px solid #2a3c53', borderRadius: 12 }}
+                        contentStyle={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: 12, color: '#172033' }}
                         formatter={(value) => [`${Number(value).toFixed(3)} kWh`, consumptionProvenanceLabel]}
                       />
-                      <Bar dataKey="energy_consumed_kwh" fill="#a78bfa" radius={[5, 5, 0, 0]} />
+                      <Bar dataKey="energy_consumed_kwh" fill="#2563EB" radius={[5, 5, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
                 ) : (
@@ -715,35 +721,35 @@ export default function EnergyAnalytics() {
           </div>
 
           <section className="energy-dashboard__panel energy-dashboard__duration-panel">
-              <h2 className="energy-dashboard__panel-title">Usage Duration Breakdown</h2>
-              <div className="energy-dashboard__duration-grid">
-                {[
-                  ['Active', data.active_duration_seconds ?? 0, 'active'],
-                  ['Idle', data.idle_duration_seconds ?? 0, 'idle'],
-                  ['Background', data.background_work_duration_seconds ?? 0, 'background'],
-                ].map(([label, seconds, tone]) => (
-                  <div key={String(label)} className="energy-dashboard__duration-item">
-                    <div className="energy-dashboard__duration-label">{label}</div>
-                    <div className={`energy-dashboard__duration-value energy-dashboard__duration-value--${tone}`}>
-                      {((Number(seconds) / 3600)).toFixed(1)} hrs
-                    </div>
+            <h2 className="energy-dashboard__panel-title">Usage Duration Breakdown</h2>
+            <div className="energy-dashboard__duration-grid">
+              {[
+                ['Active', data.active_duration_seconds ?? 0, 'active'],
+                ['Idle', data.idle_duration_seconds ?? 0, 'idle'],
+                ['Background', data.background_work_duration_seconds ?? 0, 'background'],
+              ].map(([label, seconds, tone]) => (
+                <div key={String(label)} className="energy-dashboard__duration-item">
+                  <div className="energy-dashboard__duration-label">{label}</div>
+                  <div className={`energy-dashboard__duration-value energy-dashboard__duration-value--${tone}`}>
+                    {((Number(seconds) / 3600)).toFixed(1)} hrs
                   </div>
-                ))}
-              </div>
-              <p className="energy-dashboard__helper-text">
-                Active, background, and idle intervals are clipped to this reporting period and reconciled as disjoint
-                sets. Active takes precedence, then background work; only remaining evidenced time is modeled as idle.
-              </p>
+                </div>
+              ))}
+            </div>
+            <p className="energy-dashboard__helper-text">
+              Active, background, and idle intervals are clipped to this reporting period and reconciled as disjoint
+              sets. Active takes precedence, then background work; only remaining evidenced time is modeled as idle.
+            </p>
           </section>
 
           {/* Baseline Consumption Availability Disclosure Notice */}
           <div className="energy-dashboard__notice energy-dashboard__notice--caution">
             <Gauge size={19} aria-hidden="true" />
             <div>
-              <span className="font-bold text-amber-300">
+              <span className="font-bold text-[#B45309]">
                 {isConsumptionMeasured ? 'Shutdown Verification: Unavailable' : 'Physical Meter Readings and Shutdown Verification: Unavailable'}
               </span>
-              <p className="mt-0.5 text-amber-200/80 leading-relaxed">
+              <p className="mt-0.5 text-[#92400E] leading-relaxed">
                 {isConsumptionMeasured
                   ? 'Consumption is supported by trusted meter evidence. Shutdown savings remain modeled estimates, not realized financial savings. OS-accepted shutdown commands do not independently confirm physical power-off.'
                   : 'Workstations in SmartLab Guardian do not have independent hardware power meters, smart PDUs, or current sensors installed. Consumption and savings are model estimates, not measured energy or realized financial savings. OS-accepted shutdown commands do not independently confirm physical power-off.'}
@@ -893,9 +899,9 @@ export default function EnergyAnalytics() {
                   <div className="energy-dashboard__methodology-card">
                     <div className="energy-dashboard__methodology-card-title">Formulas & Computation</div>
                     <ul>
-                        <li><strong className="text-slate-200">Estimated Energy Avoided:</strong> <code>ΔE (kWh) = (Idle W - Standby W) × Eligible Seconds / 3,600,000</code></li>
-                        <li><strong className="text-slate-200">Potential Cost Avoided:</strong> <code>Estimate = ΔE (kWh) × Tariff per kWh</code></li>
-                      <li><strong className="text-slate-200">Interval Merging:</strong> Non-overlapping intervals merged to prevent double-counting.</li>
+                      <li><strong className="text-[#172033]">Estimated Energy Avoided:</strong> <code>ΔE (kWh) = (Idle W - Standby W) × Eligible Seconds / 3,600,000</code></li>
+                      <li><strong className="text-[#172033]">Potential Cost Avoided:</strong> <code>Estimate = ΔE (kWh) × Tariff per kWh</code></li>
+                      <li><strong className="text-[#172033]">Interval Merging:</strong> Non-overlapping intervals merged to prevent double-counting.</li>
                     </ul>
                   </div>
 
@@ -1056,20 +1062,20 @@ export default function EnergyAnalytics() {
                   {devices
                     .filter((device) => selectedLabId === 'ALL' || device.lab_id === selectedLabId)
                     .map((d) => (
-                    <option key={d.device_id} value={d.device_id}>
-                      {d.pc_number} ({d.lab_name || d.device_name}) [{d.state}]
-                    </option>
+                      <option key={d.device_id} value={d.device_id}>
+                        {d.pc_number} ({d.lab_name || d.device_name}) [{d.state}]
+                      </option>
                     ))}
                 </select>
                 {selectedDevice && (
                   <div className={`energy-dashboard__telemetry ${isSelectedDeviceStale ? 'is-stale' : 'is-fresh'}`}>
                     <span />
                     <span>
-                      State: <strong className="text-slate-200">{selectedDevice.state}</strong> | Telemetry:{' '}
+                      State: <strong className="text-[#172033]">{selectedDevice.state}</strong> | Telemetry:{' '}
                       {isSelectedDeviceStale ? (
-                        <span className="text-amber-400 font-semibold">Stale/Offline</span>
+                        <span className="text-[#D97706] font-semibold">Stale/Offline</span>
                       ) : (
-                        <span className="text-emerald-400 font-semibold">Fresh (Load Model)</span>
+                        <span className="text-[#16A34A] font-semibold">Fresh (Load Model)</span>
                       )}
                     </span>
                   </div>
@@ -1164,20 +1170,19 @@ export default function EnergyAnalytics() {
                     </span>
                     <span
                       data-testid="estimation-measurement-provenance"
-                      className={`energy-dashboard__badge ${
-                        estimationResult.consumption.is_energy_measured
-                          ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-500/40'
-                          : 'bg-cyan-950/80 text-cyan-300 border border-cyan-500/40'
-                      }`}
+                      className={`energy-dashboard__badge ${estimationResult.consumption.is_energy_measured
+                        ? 'bg-[#DCFCE7] text-[#16A34A] border border-[#16A34A]/30'
+                        : 'bg-[#E8EAFE] text-[#3730A3] border border-[#4338E8]/25'
+                        }`}
                     >
                       {estimationResult.consumption.is_energy_measured
                         ? 'MEASURED ENERGY'
                         : 'ESTIMATED ENERGY · NON-METERED'}
                     </span>
                   </div>
-                    <span className="energy-dashboard__method">
-                      Method: {estimationResult.consumption.power_method}
-                    </span>
+                  <span className="energy-dashboard__method">
+                    Method: {estimationResult.consumption.power_method}
+                  </span>
                 </div>
 
                 <div className="energy-dashboard__estimator-metrics">
